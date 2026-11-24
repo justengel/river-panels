@@ -1,0 +1,495 @@
+//! Fixture adapter for river-window-management-v1.
+//!
+//! The compositor is a list of reports. The layout engine stays the source
+//! of truth, and the adapter answers a manage or render sequence with the
+//! proposals that protocol already has: content size, content position, and
+//! hide or show. Nothing here opens a socket or a display.
+//!
+//! A live second copy of one window is not proposed. Pin is not protocol
+//! state. A zero size is not used for a collapsed tiled window. A parent
+//! announced after the window is already tiled is left as the layout has it.
+
+const std = @import("std");
+const layout = @import("layout.zig");
+
+pub const Id = u32;
+
+pub const Report = union(enum) {
+    output: struct {
+        id: Id,
+        x: i32 = 0,
+        y: i32 = 0,
+        width: u32,
+        height: u32,
+    },
+    window: Id,
+    title: struct { window: Id, text: []const u8 },
+    parent: struct { window: Id, parent: ?Id },
+    closed: Id,
+    dimensions: struct { window: Id, width: u32, height: u32 },
+    manage_start,
+    render_start,
+};
+
+const Tracked = struct {
+    protocol: Id,
+    layout_id: ?layout.WindowId = null,
+    title: []u8,
+    parent: ?Id = null,
+    admitted: bool = false,
+    proposed_w: ?u32 = null,
+    proposed_h: ?u32 = null,
+    close_requested: bool = false,
+};
+
+pub const Adapter = struct {
+    gpa: std.mem.Allocator,
+    session: layout.Session,
+    windows: std.ArrayList(Tracked) = .empty,
+    output: ?layout.Rect = null,
+    origin_x: i32 = 0,
+    origin_y: i32 = 0,
+    text: std.ArrayList(u8) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) !Adapter {
+        return .{
+            .gpa = gpa,
+            .session = try layout.Session.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *Adapter) void {
+        for (self.windows.items) |item| self.gpa.free(item.title);
+        self.windows.deinit(self.gpa);
+        self.text.deinit(self.gpa);
+        self.session.deinit();
+    }
+
+    pub fn proposals(self: *const Adapter) []const u8 {
+        return self.text.items;
+    }
+
+    pub fn apply(self: *Adapter, command: layout.Command) !void {
+        try self.session.apply(command);
+    }
+
+    /// Ask the window to close on the next manage sequence.
+    /// A pinned window, or the parent of a pinned dialog, is refused here
+    /// and no close request is queued.
+    pub fn requestClose(self: *Adapter, window: Id) !void {
+        const index = self.indexOf(window) orelse return error.UnknownWindow;
+        const id = self.windows.items[index].layout_id orelse return error.UnknownWindow;
+        if (try self.session.closeRefused(.{ .id = id })) return error.Pinned;
+        self.windows.items[index].close_requested = true;
+    }
+
+    pub fn push(self: *Adapter, report: Report) !void {
+        switch (report) {
+            .output => |event| {
+                if (self.output != null) return;
+                self.origin_x = event.x;
+                self.origin_y = event.y;
+                self.output = .{
+                    .x = 0,
+                    .y = 0,
+                    .width = event.width,
+                    .height = event.height,
+                };
+            },
+            .window => |id| {
+                if (self.indexOf(id) != null) return;
+                try self.windows.append(self.gpa, .{
+                    .protocol = id,
+                    .title = try self.gpa.dupe(u8, ""),
+                });
+            },
+            .title => |event| {
+                const index = self.indexOf(event.window) orelse return error.UnknownWindow;
+                const copy = try self.gpa.dupe(u8, event.text);
+                self.gpa.free(self.windows.items[index].title);
+                self.windows.items[index].title = copy;
+                if (self.windows.items[index].layout_id) |id| {
+                    try self.session.apply(.{ .retitle = .{ .target = .{ .id = id }, .title = copy } });
+                }
+            },
+            .parent => |event| {
+                const index = self.indexOf(event.window) orelse return error.UnknownWindow;
+                if (self.windows.items[index].admitted) return;
+                self.windows.items[index].parent = event.parent;
+            },
+            .closed => |id| {
+                const index = self.indexOf(id) orelse return;
+                if (self.windows.items[index].layout_id) |layout_id| {
+                    try self.session.release(.{ .id = layout_id });
+                }
+                self.gpa.free(self.windows.items[index].title);
+                _ = self.windows.orderedRemove(index);
+            },
+            // A snapped size is not proposed again. The next proposal waits
+            // until the layout's content size changes.
+            .dimensions => {},
+            .manage_start => try self.respond(true),
+            .render_start => try self.respond(false),
+        }
+    }
+
+    fn respond(self: *Adapter, manage: bool) !void {
+        self.text.clearRetainingCapacity();
+        if (manage) try self.admit();
+
+        const output = self.output orelse layout.default_output;
+        var arranged = try self.session.arrange(output, self.gpa);
+        defer arranged.deinit();
+
+        if (manage) try self.emitCloses();
+
+        const order = try self.gpa.alloc(usize, self.windows.items.len);
+        defer self.gpa.free(order);
+        self.sortIndices(order);
+
+        const focused = self.session.focusedId();
+        var focus_protocol: ?Id = null;
+        var fallback: ?Id = null;
+        var fallback_z: u32 = 0;
+
+        for (order) |index| {
+            const layout_id = self.windows.items[index].layout_id orelse continue;
+            const protocol = self.windows.items[index].protocol;
+            const parent = self.windows.items[index].parent;
+            const proposed_w = self.windows.items[index].proposed_w;
+            const proposed_h = self.windows.items[index].proposed_h;
+            const placed = arranged.placement(layout_id);
+            const tiled_collapse = if (placed) |p| p.collapsed and !p.floating else false;
+
+            if (placed) |p| {
+                if (!tiled_collapse and p.rect.width > 0 and p.rect.height > 0) {
+                    if (manage and (proposed_w != p.rect.width or proposed_h != p.rect.height)) {
+                        try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, p.rect.width, p.rect.height });
+                        self.windows.items[index].proposed_w = p.rect.width;
+                        self.windows.items[index].proposed_h = p.rect.height;
+                    }
+                    try self.write("set_position {d} {d} {d}\n", .{
+                        protocol,
+                        p.rect.x + self.origin_x,
+                        p.rect.y + self.origin_y,
+                    });
+                }
+            }
+
+            const visible = if (placed) |p| p.visible and !tiled_collapse else false;
+            try self.write("{s} {d}\n", .{ if (visible) "show" else "hide", protocol });
+
+            if (parent) |above| {
+                if (self.indexOf(above) != null) {
+                    try self.write("place_above {d} {d}\n", .{ protocol, above });
+                }
+            }
+            // Keyboard focus follows the layout when that window is in this
+            // arrangement. A window on another workspace is hidden, so focus
+            // falls to a visible window here.
+            if (focused == layout_id and placed != null) focus_protocol = protocol;
+            if (visible) {
+                const depth = if (placed) |p| p.z else 0;
+                if (fallback == null or depth >= fallback_z) {
+                    fallback = protocol;
+                    fallback_z = depth;
+                }
+            }
+        }
+        if (focus_protocol == null) focus_protocol = fallback;
+
+        if (manage) {
+            if (focus_protocol) |id| try self.write("focus {d}\n", .{id});
+            try self.write("manage_finish\n", .{});
+        } else {
+            try self.write("render_finish\n", .{});
+        }
+    }
+
+    fn emitCloses(self: *Adapter) !void {
+        var index: usize = 0;
+        while (index < self.windows.items.len) : (index += 1) {
+            if (!self.windows.items[index].close_requested) continue;
+            const layout_id = self.windows.items[index].layout_id orelse continue;
+            if (try self.session.closeRefused(.{ .id = layout_id })) {
+                self.windows.items[index].close_requested = false;
+                continue;
+            }
+            try self.write("close {d}\n", .{self.windows.items[index].protocol});
+            self.windows.items[index].close_requested = false;
+        }
+    }
+
+    fn admit(self: *Adapter) !void {
+        while (true) {
+            var admitted: usize = 0;
+            var index: usize = 0;
+            while (index < self.windows.items.len) : (index += 1) {
+                if (self.windows.items[index].admitted) continue;
+                var parent_id: ?layout.WindowId = null;
+                if (self.windows.items[index].parent) |protocol| {
+                    const parent_index = self.indexOf(protocol) orelse continue;
+                    if (!self.windows.items[parent_index].admitted) continue;
+                    parent_id = self.windows.items[parent_index].layout_id;
+                }
+                const owned = self.windows.items[index].title;
+                var fallback: []u8 = &.{};
+                const title: []const u8 = if (owned.len > 0) owned else blk: {
+                    fallback = try std.fmt.allocPrint(self.gpa, "window {d}", .{self.windows.items[index].protocol});
+                    break :blk fallback;
+                };
+                defer if (fallback.len > 0) self.gpa.free(fallback);
+                try self.session.apply(.{ .new_window = .{
+                    .title = title,
+                    .parent = if (parent_id) |id| layout.Target{ .id = id } else null,
+                } });
+                self.windows.items[index].layout_id = self.session.next_window_id - 1;
+                self.windows.items[index].admitted = true;
+                admitted += 1;
+            }
+            if (admitted == 0) break;
+        }
+    }
+
+    fn sortIndices(self: *const Adapter, order: []usize) void {
+        for (order, 0..) |*slot, index| slot.* = index;
+        var index: usize = 1;
+        while (index < order.len) : (index += 1) {
+            var cursor = index;
+            while (cursor > 0 and self.windows.items[order[cursor - 1]].protocol > self.windows.items[order[cursor]].protocol) : (cursor -= 1) {
+                std.mem.swap(usize, &order[cursor - 1], &order[cursor]);
+            }
+        }
+    }
+
+    fn indexOf(self: *const Adapter, id: Id) ?usize {
+        for (self.windows.items, 0..) |item, index| {
+            if (item.protocol == id) return index;
+        }
+        return null;
+    }
+
+    fn write(self: *Adapter, comptime fmt: []const u8, args: anytype) !void {
+        var buf: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, fmt, args) catch return error.OutOfMemory;
+        try self.text.appendSlice(self.gpa, line);
+    }
+};
+
+const screen = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+
+fn fresh() !Adapter {
+    return Adapter.init(std.testing.allocator);
+}
+
+fn expectHas(text: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, text, needle) != null);
+}
+
+fn expectMissing(text: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, text, needle) == null);
+}
+
+fn twoTabs(adapter: *Adapter) !void {
+    try adapter.push(.{ .output = .{ .id = 1, .width = screen.width, .height = screen.height } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.{ .window = 11 });
+    try adapter.push(.{ .title = .{ .window = 11, .text = "Terminal" } });
+    try adapter.push(.manage_start);
+}
+
+test "two tabs propose the content size and hide the one that is not selected" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try std.testing.expectEqualStrings(
+        \\propose_dimensions 10 800 572
+        \\set_position 10 0 28
+        \\hide 10
+        \\propose_dimensions 11 800 572
+        \\set_position 11 0 28
+        \\show 11
+        \\focus 11
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "positions are added to the output origin" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .x = 100, .y = 40, .width = 800, .height = 600 } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\propose_dimensions 10 800 572
+        \\set_position 10 100 68
+        \\show 10
+        \\focus 10
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a dialog floats over its parent" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = 800, .height = 600 } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.manage_start);
+    try adapter.push(.{ .window = 12 });
+    try adapter.push(.{ .title = .{ .window = 12, .text = "Save" } });
+    try adapter.push(.{ .parent = .{ .window = 12, .parent = 10 } });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\set_position 10 0 28
+        \\show 10
+        \\propose_dimensions 12 400 300
+        \\set_position 12 200 164
+        \\show 12
+        \\place_above 12 10
+        \\focus 12
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a window on another workspace is hidden" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .move_to_workspace = .{ .target = .{ .title = "Terminal" }, .workspace = 2 } });
+    try adapter.apply(.{ .focus_workspace = 1 });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\set_position 10 0 28
+        \\show 10
+        \\hide 11
+        \\focus 10
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a collapsed tiled window is hidden and is not given a zero size" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .collapse = .{ .title = "Terminal" } });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\hide 10
+        \\hide 11
+        \\focus 11
+        \\manage_finish
+        \\
+    , adapter.proposals());
+    try expectMissing(adapter.proposals(), "propose_dimensions");
+    try expectMissing(adapter.proposals(), " 0 0");
+}
+
+test "a render sequence repeats position and visibility and does not propose a size" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 800, .height = 560 } });
+    try adapter.push(.render_start);
+    try std.testing.expectEqualStrings(
+        \\set_position 10 0 28
+        \\hide 10
+        \\set_position 11 0 28
+        \\show 11
+        \\render_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a size already proposed is not proposed again" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 800, .height = 560 } });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\set_position 10 0 28
+        \\hide 10
+        \\set_position 11 0 28
+        \\show 11
+        \\focus 11
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a parent announced after the window is tiled stays tiled" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = 10 } });
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "place_above");
+    try expectMissing(adapter.proposals(), "400 300");
+    try expectHas(adapter.proposals(), "set_position 11 0 28\n");
+}
+
+test "pinned close is refused and emits no close request" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .pin = .{ .title = "Terminal" } });
+    try std.testing.expectError(error.Pinned, adapter.requestClose(11));
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "close ");
+    try std.testing.expect(adapter.session.findTitle("Terminal") != null);
+}
+
+test "a pinned dialog refuses close of itself and of its parent" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = 800, .height = 600 } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.{ .window = 12 });
+    try adapter.push(.{ .title = .{ .window = 12, .text = "Save" } });
+    try adapter.push(.{ .parent = .{ .window = 12, .parent = 10 } });
+    try adapter.push(.manage_start);
+    try adapter.apply(.{ .pin = .{ .title = "Save" } });
+    try std.testing.expectError(error.Pinned, adapter.requestClose(12));
+    try std.testing.expectError(error.Pinned, adapter.requestClose(10));
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "close ");
+    try std.testing.expect(adapter.session.findTitle("Save") != null);
+    try std.testing.expect(adapter.session.findTitle("Firefox") != null);
+}
+
+test "an unpinned close is proposed and the window stays until the compositor closes it" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.requestClose(10);
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "close 10\n");
+    try std.testing.expect(adapter.session.findTitle("Firefox") != null);
+    try adapter.push(.{ .closed = 10 });
+    try std.testing.expect(adapter.session.findTitle("Firefox") == null);
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), " 10");
+}
+
+test "a pinned window leaves the layout when the compositor reports it closed" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .pin = .{ .title = "Terminal" } });
+    try adapter.push(.{ .closed = 11 });
+    try std.testing.expect(adapter.session.findTitle("Terminal") == null);
+}
+
+test "closing an unknown window is an error" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try std.testing.expectError(error.UnknownWindow, adapter.requestClose(99));
+}
