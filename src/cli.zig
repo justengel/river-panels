@@ -19,6 +19,7 @@ pub const Action = union(enum) {
 pub const Invocation = struct {
     session: ?[]const u8 = null,
     json: bool = false,
+    live: bool = false,
     script: ?[]const u8 = null,
     action: ?Action = null,
     command: []const []const u8 = &.{},
@@ -38,6 +39,11 @@ pub fn parseInvocation(args: []const []const u8, buf: []u8) error{ BadCommand, M
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--json")) {
             invocation.json = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--live")) {
+            invocation.live = true;
             i += 1;
             continue;
         }
@@ -460,6 +466,11 @@ test "an invocation is a script, a saved session, or one command" {
     try std.testing.expectEqualStrings("desk.log", command.session.?);
     try std.testing.expectEqualStrings("My Notes", command.action.?.layout.new_window.title);
     try std.testing.expectEqual(layout.TabEdge.left, command.action.?.layout.new_window.edge.?);
+
+    const live = [_][]const u8{ "--live", "split", "--direction", "right" };
+    const sent = try parseInvocation(&live, &buf);
+    try std.testing.expect(sent.live);
+    try std.testing.expectEqual(layout.SplitToward.right, sent.action.?.layout.split.toward);
 
     const bare = [_][]const u8{"list"};
     try std.testing.expect((try parseInvocation(&bare, &buf)).action.? == .list);

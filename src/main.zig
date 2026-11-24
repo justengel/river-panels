@@ -26,6 +26,32 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
+    if (invocation.live) {
+        if (invocation.action == null) {
+            try writeUsage(init.io);
+            std.process.exit(1);
+        }
+        const runtime = init.environ_map.get("XDG_RUNTIME_DIR") orelse {
+            try report(init.io, init.gpa, "no XDG_RUNTIME_DIR\n", .{});
+            std.process.exit(1);
+        };
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(init.gpa);
+        for (invocation.command, 0..) |token, index| {
+            if (index != 0) try line.append(init.gpa, ' ');
+            try writeQuoted(&line, init.gpa, token);
+        }
+        try line.append(init.gpa, '\n');
+        var reply: [128]u8 = undefined;
+        const n = wire.sendControl(runtime, line.items, &reply) catch {
+            try report(init.io, init.gpa, "no river-panels session\n", .{});
+            std.process.exit(1);
+        };
+        try std.Io.File.stdout().writeStreamingAll(init.io, reply[0..n]);
+        if (!std.mem.eql(u8, reply[0..n], "ok\n")) std.process.exit(1);
+        return;
+    }
+
     var session = try layout.Session.init(init.gpa);
     defer session.deinit();
 
@@ -197,6 +223,7 @@ fn writeUsage(io: std.Io) !void {
     try std.Io.File.stderr().writeStreamingAll(io,
         \\usage: river-panels run <file> [--json]
         \\       river-panels [--json] [--session <file>] <command>
+        \\       river-panels --live <command>
         \\       river-panels session [--fixture <file>]
         \\
         \\panel add|open --name NAME [--edge top|bottom|left|right] [--float]
