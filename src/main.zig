@@ -1,8 +1,10 @@
-//! Print a layout after structured commands. There is no display.
+//! Print a layout after structured commands, or run the River session.
+//! The session reads a fixture connection. It does not open a display.
 
 const std = @import("std");
 const layout = @import("layout.zig");
 const cli = @import("cli.zig");
+const session_mod = @import("session.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
@@ -11,6 +13,11 @@ pub fn main(init: std.process.Init) !void {
     defer argv.deinit(init.gpa);
     _ = args.next();
     while (args.next()) |arg| try argv.append(init.gpa, arg);
+
+    if (argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "session")) {
+        try runSession(init, argv.items[1..]);
+        return;
+    }
 
     var buf: [4096]u8 = undefined;
     const invocation = cli.parseInvocation(argv.items, &buf) catch {
@@ -141,10 +148,52 @@ fn report(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: an
     try std.Io.File.stderr().writeStreamingAll(io, allocating.written());
 }
 
+fn runSession(init: std.process.Init, args: []const []const u8) !void {
+    var fixture: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < args.len) {
+        if (std.mem.eql(u8, args[index], "--fixture")) {
+            if (index + 1 >= args.len) {
+                try writeUsage(init.io);
+                std.process.exit(1);
+            }
+            fixture = args[index + 1];
+            index += 2;
+            continue;
+        }
+        try writeUsage(init.io);
+        std.process.exit(1);
+    }
+
+    // River sets WAYLAND_DISPLAY before it execs the window manager. This
+    // build reads a fixture. It does not speak the Wayland wire, so it cannot
+    // join that display.
+    if (fixture == null) {
+        if (init.environ_map.get("WAYLAND_DISPLAY")) |name| if (name.len > 0) {
+            try report(init.io, init.gpa, "river-panels session reads a fixture connection and does not speak the Wayland wire.\n", .{});
+            std.process.exit(1);
+        };
+    }
+
+    const text = if (fixture) |path|
+        try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(1 << 20))
+    else blk: {
+        var buffer: [8192]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+        break :blk try reader.interface.allocRemaining(init.gpa, .limited(1 << 20));
+    };
+    defer init.gpa.free(text);
+
+    const out = try session_mod.run(init.gpa, text);
+    defer init.gpa.free(out);
+    try std.Io.File.stdout().writeStreamingAll(init.io, out);
+}
+
 fn writeUsage(io: std.Io) !void {
     try std.Io.File.stderr().writeStreamingAll(io,
         \\usage: river-panels run <file> [--json]
         \\       river-panels [--json] [--session <file>] <command>
+        \\       river-panels session [--fixture <file>]
         \\
         \\panel add|open --name NAME [--edge top|bottom|left|right] [--float]
         \\panel close|pin|unpin|collapse|expand|maximize [--name NAME]

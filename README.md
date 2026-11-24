@@ -152,6 +152,18 @@ Alt+Tab and Shift+Alt+Tab are Tab with mod1, and Tab with shift and mod1. They a
 
 The shell draws the focused workspace. A window on another workspace is not given a second bar. A collapsed pane's content rectangle is empty, and the window adapter still hides that window instead of proposing a zero size.
 
+## The session
+
+`river-panels session` is the process River starts. River's init runs it, usually `river -c "river-panels session"`. The program reads a `river-window-management-v1` connection, admits the windows, and writes the proposals and the shell geometry this repo already computes. Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up apply the bindings from the shell.
+
+The connection here is a fixture, one event per line. `examples/session.fixture` is two windows on an 800 by 600 output.
+
+    river-panels session --fixture examples/session.fixture
+
+A line may also be `key <keysym> <modifiers> press`, `close <id>`, or `command` followed by a layout command. A pinned close prints `refused` and the session continues.
+
+This machine has no River binary and no `WAYLAND_DISPLAY`. A nested River session is not something this build can join: the Wayland wire needs a generated client and a compositor, and neither is linked. If `WAYLAND_DISPLAY` is set and no fixture is given, the program says so and exits. A live copy of one window and a zero-size collapsed window stay where the earlier slices left them.
+
 ## Try the panels
 
 `zig build demo` writes `zig-out/river-panels.html`. Open that file. The page draws the panel chrome and asks this layout engine for every rectangle. It does not start River, and it does not listen on a port.
