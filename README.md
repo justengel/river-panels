@@ -83,3 +83,48 @@ Your panel system is the window manager River starts. It is not a GNOME extensio
 As of 23 November 2026, Ubuntu's official archives do not ship River. River 0.4.0 is the release that split off the window manager. An unofficial PPA has 0.4.x packages aimed at Ubuntu 26.04, and Flathub has `org.riverwm.river`. A login session is simpler with a normal build installed on the system than with Flatpak. Building from source needs Zig, wlroots, and the Wayland libraries. `river-classic` is the older 0.3 compositor, the one that still tiles by itself. That is a different program from this plan.
 
 The spare laptop can run Ubuntu the same way. Install Ubuntu, add River, and keep the Ubuntu session in the login menu until the new one is trustworthy.
+
+## The layout engine
+
+This tree is the layout. Panes, tabs, and floats are data. A dialog is a float whose parent is another window. One pane can hold a tab bar on more than one edge. A label is an icon, a name, or vertical text, and the name can run horizontal or vertical on its own. A new panel tabs into the focused pane, splits that pane, or floats. A pin refuses to close. Collapse, maximize, and moving between workspaces are the same edits. Undo puts the previous layout back.
+
+The command line is flags, so a person and an assistant emit the same edits. `river-panels run examples/desk.panels` reads that script. `river-panels [--json] [--session <file>] <command>` runs one command, and `--session` replays a saved command log before it. `list` prints one row per panel:
+
+    id workspace pane edge x y w h pinned collapsed floating focused name
+
+`--json` prints the same fields as a JSON array. A name may contain spaces, so it is the last column.
+
+    panel add --name Firefox
+    panel add --name Terminal
+    tabs place --edge left --name Terminal
+    split --direction right
+    panel pin --name Notes
+    panel float --name Save --x 100 --y 80 --width 400 --height 280
+    panel move --workspace 2 --name Terminal
+    workspace use --id 2
+    list
+
+Zig 0.17.1 builds it.
+
+    zig build test
+    zig build run -- run examples/desk.panels
+
+The first line runs the tests. The second prints the desk described in `examples/desk.panels`. Closing the pinned Notes window is refused, and the columns are printed anyway. There is no compositor here, and nothing speaks Wayland yet.
+
+## Try the panels
+
+`zig build demo` writes `zig-out/river-panels.html`. Open that file. The page draws the panel chrome and asks this layout engine for every rectangle. It does not start River, and it does not listen on a port.
+
+Zig 0.17.1 is at <https://ziglang.org/download/>.
+
+On Windows, in this folder:
+
+    zig build demo
+    start zig-out\river-panels.html
+
+On Linux:
+
+    zig build demo
+    xdg-open zig-out/river-panels.html
+
+Double-clicking the file does the same thing. The buttons are new panel, split, the four tab edges, name or icon or vertical text, pin, collapse, maximize, and undo. Each button sends the same command the CLI accepts. A pinned panel will not close. Placing the focused tab on another edge leaves the other tabs where they are, so one pane can show more than one bar.

@@ -1,0 +1,15 @@
+# A desk, built without a display.
+panel add --name Firefox
+panel add --name Terminal
+tabs place --edge left --name Terminal
+split --direction right
+panel add --name Notes
+tabs label --mode vertical-text
+tabs names --orientation vertical
+panel pin --name Notes
+panel close --name Notes
+panel collapse --name Notes
+panel add --name Save --float
+panel float --name Save --x 100 --y 80 --width 400 --height 280
+panel move --workspace 2 --name Terminal
+panel focus --name Firefox

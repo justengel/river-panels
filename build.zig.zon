@@ -1,0 +1,14 @@
+.{
+    .name = .river_panels,
+    .fingerprint = 0x74a791d45bd38379,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "examples",
+        "demo",
+        "README.md",
+    },
+}

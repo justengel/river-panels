@@ -1,0 +1,436 @@
+//! Structured commands for the layout.
+//!
+//! Flags are stable and the list is columns or JSON. Titles keep the case
+//! they are given. This file does not call a model.
+
+const std = @import("std");
+const layout = @import("layout.zig");
+
+pub const Action = union(enum) {
+    layout: layout.Command,
+    list,
+};
+
+pub const Invocation = struct {
+    session: ?[]const u8 = null,
+    json: bool = false,
+    script: ?[]const u8 = null,
+    action: ?Action = null,
+    command: []const []const u8 = &.{},
+};
+
+pub fn parseLine(line: []const u8, buf: []u8) error{ BadCommand, MissingFlag, BadFlag }!Action {
+    var tokens: [24][]const u8 = undefined;
+    const n = try tokenize(std.mem.trim(u8, line, " \t\r"), buf, &tokens);
+    if (n == 0) return error.BadCommand;
+    return parseTokens(tokens[0..n]);
+}
+
+pub fn parseInvocation(args: []const []const u8, buf: []u8) error{ BadCommand, MissingFlag, BadFlag }!Invocation {
+    _ = buf;
+    var invocation = Invocation{};
+    var i: usize = 0;
+    while (i < args.len) {
+        if (std.mem.eql(u8, args[i], "--json")) {
+            invocation.json = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--session")) {
+            if (i + 1 >= args.len) return error.MissingFlag;
+            invocation.session = args[i + 1];
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "run")) {
+            if (i + 1 >= args.len) return error.MissingFlag;
+            invocation.script = args[i + 1];
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if (invocation.script != null and i != args.len) return error.BadCommand;
+    if (invocation.script == null and i == args.len) return error.BadCommand;
+    if (i != args.len) {
+        invocation.command = args[i..];
+        invocation.action = try parseTokens(invocation.command);
+    }
+    return invocation;
+}
+
+pub fn writeList(session: *const layout.Session, output: layout.Rect, json: bool, gpa: std.mem.Allocator) ![]u8 {
+    return session.writePanels(output, json, gpa);
+}
+
+fn tokenize(text: []const u8, buf: []u8, out: *[24][]const u8) error{BadCommand}!usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    var used: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and text[i] == ' ') i += 1;
+        if (i >= text.len) break;
+        if (n == out.len) return error.BadCommand;
+        if (text[i] == '"') {
+            i += 1;
+            const start = used;
+            while (i < text.len and text[i] != '"') {
+                var byte = text[i];
+                if (byte == '\\') {
+                    if (i + 1 >= text.len) return error.BadCommand;
+                    i += 1;
+                    byte = text[i];
+                }
+                if (used >= buf.len) return error.BadCommand;
+                buf[used] = byte;
+                used += 1;
+                i += 1;
+            }
+            if (i >= text.len) return error.BadCommand;
+            i += 1;
+            out[n] = buf[start..used];
+            n += 1;
+        } else {
+            const start = i;
+            while (i < text.len and text[i] != ' ') i += 1;
+            out[n] = text[start..i];
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag }!Action {
+    if (toks.len == 0) return error.BadCommand;
+    if (eql(toks[0], "undo")) {
+        if (toks.len != 1) return error.BadCommand;
+        return .{ .layout = .undo };
+    }
+    if (eql(toks[0], "list")) {
+        try only(toks[1..], &.{ "json" });
+        return .list;
+    }
+    if (eql(toks[0], "split")) {
+        try only(toks[1..], &.{ "direction" });
+        const dir = try required(toks[1..], "direction");
+        return .{ .layout = .{ .split = .{ .toward = splitDir(dir) orelse return error.BadFlag } } };
+    }
+    if (eql(toks[0], "tabs")) {
+        if (toks.len < 2) return error.BadCommand;
+        const rest = toks[2..];
+        if (eql(toks[1], "place")) {
+            try only(rest, &.{ "edge", "name" });
+            const edge = tabEdge(try required(rest, "edge")) orelse return error.BadFlag;
+            return .{ .layout = .{ .place_tab = .{ .target = try targetOf(rest), .edge = edge } } };
+        }
+        if (eql(toks[1], "label")) {
+            try only(rest, &.{ "mode" });
+            return .{ .layout = .{ .change_label_mode = labelMode(try required(rest, "mode")) orelse return error.BadFlag } };
+        }
+        if (eql(toks[1], "names")) {
+            try only(rest, &.{ "orientation" });
+            const mode = nameOrientation(try required(rest, "orientation")) orelse return error.BadFlag;
+            return .{ .layout = .{ .change_name_orientation = mode } };
+        }
+        return error.BadCommand;
+    }
+    if (eql(toks[0], "workspace")) {
+        if (toks.len < 2 or !eql(toks[1], "use")) return error.BadCommand;
+        try only(toks[2..], &.{ "id" });
+        return .{ .layout = .{ .focus_workspace = try number(try required(toks[2..], "id")) } };
+    }
+    if (!eql(toks[0], "panel") or toks.len < 2) return error.BadCommand;
+    const verb = toks[1];
+    const rest = toks[2..];
+    if (eql(verb, "add") or eql(verb, "open")) {
+        try only(rest, &.{ "name", "edge", "float" });
+        const edge_text = try flag(rest, "edge");
+        const edge = if (edge_text) |text| tabEdge(text) orelse return error.BadFlag else null;
+        return .{ .layout = .{ .new_window = .{
+            .title = try required(rest, "name"),
+            .edge = edge,
+            .floating = boolean(rest, "float"),
+        } } };
+    }
+    if (eql(verb, "close")) return .{ .layout = .{ .close = try plainTarget(rest) } };
+    if (eql(verb, "pin")) return .{ .layout = .{ .pin = try plainTarget(rest) } };
+    if (eql(verb, "unpin")) return .{ .layout = .{ .unpin = try plainTarget(rest) } };
+    if (eql(verb, "collapse")) return .{ .layout = .{ .collapse = try plainTarget(rest) } };
+    if (eql(verb, "expand")) return .{ .layout = .{ .expand = try plainTarget(rest) } };
+    if (eql(verb, "maximize")) return .{ .layout = .{ .maximize = try plainTarget(rest) } };
+    if (eql(verb, "focus")) {
+        try only(rest, &.{ "name" });
+        return .{ .layout = .{ .focus = .{ .title = try required(rest, "name") } } };
+    }
+    if (eql(verb, "restore")) {
+        try only(rest, &.{});
+        return .{ .layout = .unmaximize };
+    }
+    if (eql(verb, "move")) {
+        try only(rest, &.{ "workspace", "name" });
+        return .{ .layout = .{ .move_to_workspace = .{
+            .target = try targetOf(rest),
+            .workspace = try number(try required(rest, "workspace")),
+        } } };
+    }
+    if (eql(verb, "float")) {
+        try only(rest, &.{ "name", "x", "y", "width", "height" });
+        const x = try flag(rest, "x");
+        const y = try flag(rest, "y");
+        const width = try flag(rest, "width");
+        const height = try flag(rest, "height");
+        const rect = if (x == null and y == null and width == null and height == null)
+            layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 320 }
+        else if (x != null and y != null and width != null and height != null)
+            layout.Rect{
+                .x = intOf(i32, x.?) catch return error.BadFlag,
+                .y = intOf(i32, y.?) catch return error.BadFlag,
+                .width = intOf(u32, width.?) catch return error.BadFlag,
+                .height = intOf(u32, height.?) catch return error.BadFlag,
+            }
+        else
+            return error.BadFlag;
+        return .{ .layout = .{ .place = .{ .target = try targetOf(rest), .rect = rect } } };
+    }
+    return error.BadCommand;
+}
+
+fn plainTarget(rest: []const []const u8) !layout.Target {
+    try only(rest, &.{ "name" });
+    return targetOf(rest);
+}
+
+fn targetOf(toks: []const []const u8) !layout.Target {
+    if (try flag(toks, "name")) |name| {
+        if (name.len == 0) return error.BadFlag;
+        return .{ .title = name };
+    }
+    return .focused;
+}
+
+fn required(toks: []const []const u8, name: []const u8) ![]const u8 {
+    return (try flag(toks, name)) orelse error.MissingFlag;
+}
+
+fn flag(toks: []const []const u8, name: []const u8) error{BadFlag}!?[]const u8 {
+    var found: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        if (!std.mem.startsWith(u8, toks[i], "--")) continue;
+        if (!eql(toks[i][2..], name)) continue;
+        if (i + 1 >= toks.len or std.mem.startsWith(u8, toks[i + 1], "--")) return error.BadFlag;
+        if (found != null) return error.BadFlag;
+        found = toks[i + 1];
+        i += 1;
+    }
+    return found;
+}
+
+fn boolean(toks: []const []const u8, name: []const u8) bool {
+    for (toks) |tok| {
+        if (tok.len < 3 or !std.mem.startsWith(u8, tok, "--")) continue;
+        if (eql(tok[2..], name)) return true;
+    }
+    return false;
+}
+
+fn only(toks: []const []const u8, allowed: []const []const u8) error{ BadCommand, BadFlag }!void {
+    var i: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        if (!std.mem.startsWith(u8, toks[i], "--") or toks[i].len == 2) return error.BadCommand;
+        const key = toks[i][2..];
+        if (!allowedHas(allowed, key)) return error.BadFlag;
+        if (eql(key, "float") or eql(key, "json")) continue;
+        if (i + 1 >= toks.len or std.mem.startsWith(u8, toks[i + 1], "--")) return error.BadFlag;
+        i += 1;
+    }
+}
+
+fn allowedHas(allowed: []const []const u8, key: []const u8) bool {
+    for (allowed) |item| if (eql(item, key)) return true;
+    return false;
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn splitDir(text: []const u8) ?layout.SplitToward {
+    if (eql(text, "up")) return .above;
+    if (eql(text, "down")) return .below;
+    if (eql(text, "left")) return .left;
+    if (eql(text, "right")) return .right;
+    return null;
+}
+
+fn tabEdge(text: []const u8) ?layout.TabEdge {
+    if (eql(text, "top")) return .top;
+    if (eql(text, "bottom")) return .bottom;
+    if (eql(text, "left")) return .left;
+    if (eql(text, "right")) return .right;
+    return null;
+}
+
+fn labelMode(text: []const u8) ?layout.LabelMode {
+    if (eql(text, "name")) return .name;
+    if (eql(text, "icon")) return .icon;
+    if (eql(text, "vertical-text")) return .vertical_text;
+    return null;
+}
+
+fn nameOrientation(text: []const u8) ?layout.NameOrientation {
+    if (eql(text, "horizontal")) return .horizontal;
+    if (eql(text, "vertical")) return .vertical;
+    return null;
+}
+
+fn number(text: []const u8) error{BadFlag}!u32 {
+    return intOf(u32, text);
+}
+
+fn intOf(comptime T: type, text: []const u8) error{BadFlag}!T {
+    if (text.len == 0) return error.BadFlag;
+    return std.fmt.parseInt(T, text, 10) catch error.BadFlag;
+}
+
+const screen = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+
+fn applyLine(session: *layout.Session, line: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    const action = try parseLine(line, &buf);
+    switch (action) {
+        .list => {},
+        .layout => |cmd| try session.apply(cmd),
+    }
+}
+
+test "flags add, open, split, and place a tab" {
+    var buf: [128]u8 = undefined;
+    const added = try parseLine("panel add --name Firefox", &buf);
+    try std.testing.expectEqualStrings("Firefox", added.layout.new_window.title);
+    try std.testing.expect(added.layout.new_window.edge == null);
+
+    const opened = try parseLine("panel open --name \"My Notes\" --edge left", &buf);
+    try std.testing.expectEqualStrings("My Notes", opened.layout.new_window.title);
+    try std.testing.expectEqual(layout.TabEdge.left, opened.layout.new_window.edge.?);
+
+    const split = try parseLine("split --direction up", &buf);
+    try std.testing.expectEqual(layout.SplitToward.above, split.layout.split.toward);
+    const down = try parseLine("split --direction down", &buf);
+    try std.testing.expectEqual(layout.SplitToward.below, down.layout.split.toward);
+
+    const placed = try parseLine("tabs place --edge bottom --name Terminal", &buf);
+    try std.testing.expectEqualStrings("Terminal", placed.layout.place_tab.target.title);
+    try std.testing.expectEqual(layout.TabEdge.bottom, placed.layout.place_tab.edge);
+
+    try std.testing.expectError(error.BadCommand, parseLine("new window Firefox", &buf));
+    try std.testing.expectError(error.MissingFlag, parseLine("panel add", &buf));
+    try std.testing.expectError(error.BadFlag, parseLine("split --direction sideways", &buf));
+}
+
+test "two edges of one pane show up in the column list and in json" {
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try applyLine(&session, "panel add --name Firefox");
+    try applyLine(&session, "panel add --name Terminal");
+    try applyLine(&session, "tabs place --edge left --name Terminal");
+
+    const columns = try writeList(&session, screen, false, std.testing.allocator);
+    defer std.testing.allocator.free(columns);
+    try std.testing.expect(std.mem.startsWith(u8, columns, "id workspace pane edge x y w h pinned collapsed floating focused name\n"));
+    try std.testing.expect(std.mem.indexOf(u8, columns, "1 1 1 top 28 28 772 572 0 0 0 0 Firefox\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "2 1 1 left 28 28 772 572 0 0 0 1 Terminal\n") != null);
+
+    const json = try writeList(&session, screen, true, std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"Terminal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"edge\":\"left\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"focused\":true") != null);
+}
+
+test "pin, float, collapse, and workspace are flagged commands" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("Notes", (try parseLine("panel pin --name Notes", &buf)).layout.pin.title);
+    try std.testing.expect((try parseLine("panel close", &buf)).layout.close == .focused);
+    try std.testing.expect((try parseLine("panel expand", &buf)).layout.expand == .focused);
+    try std.testing.expect((try parseLine("panel collapse --name Notes", &buf)).layout.collapse.title.len > 0);
+    try std.testing.expect((try parseLine("undo", &buf)).layout == .undo);
+    try std.testing.expect((try parseLine("list", &buf)) == .list);
+    try std.testing.expect((try parseLine("list --json", &buf)) == .list);
+
+    const floated = try parseLine("panel float --name Save --x 100 --y 80 --width 400 --height 280", &buf);
+    try std.testing.expectEqual(layout.Rect{ .x = 100, .y = 80, .width = 400, .height = 280 }, floated.layout.place.rect);
+    try std.testing.expectEqualStrings("Save", floated.layout.place.target.title);
+
+    const moved = try parseLine("panel move --workspace 2 --name Terminal", &buf);
+    try std.testing.expectEqual(@as(layout.WorkspaceId, 2), moved.layout.move_to_workspace.workspace);
+    try std.testing.expectEqualStrings("Terminal", moved.layout.move_to_workspace.target.title);
+
+    const made = try parseLine("panel add --name Save --float", &buf);
+    try std.testing.expect(made.layout.new_window.floating);
+    try std.testing.expectEqualStrings("Save", made.layout.new_window.title);
+
+    try std.testing.expectEqual(@as(layout.WorkspaceId, 2), (try parseLine("workspace use --id 2", &buf)).layout.focus_workspace);
+    try std.testing.expectEqual(layout.LabelMode.vertical_text, (try parseLine("tabs label --mode vertical-text", &buf)).layout.change_label_mode);
+    try std.testing.expectEqual(layout.LabelMode.icon, (try parseLine("tabs label --mode icon", &buf)).layout.change_label_mode);
+}
+
+test "a script pins, floats, collapses, and moves between workspaces" {
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const script =
+        \\panel add --name Firefox
+        \\panel add --name Terminal
+        \\tabs place --edge left --name Terminal
+        \\panel pin --name Terminal
+        \\panel close --name Terminal
+        \\panel collapse --name Firefox
+        \\panel add --name Save --float
+        \\panel float --name Save --x 100 --y 80 --width 400 --height 280
+        \\workspace use --id 2
+        \\panel add --name Notes
+        \\panel move --workspace 1 --name Notes
+    ;
+    var refused: usize = 0;
+    var start: usize = 0;
+    while (start < script.len) {
+        const end = std.mem.indexOfScalar(u8, script[start..], '\n') orelse script.len - start;
+        const line = std.mem.trim(u8, script[start..][0..end], " \t\r");
+        start += end + 1;
+        if (line.len == 0) continue;
+        applyLine(&session, line) catch |err| switch (err) {
+            error.Pinned => {
+                refused += 1;
+                continue;
+            },
+            else => return err,
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 1), refused);
+    try std.testing.expect(session.findTitle("Terminal") != null);
+    const columns = try writeList(&session, screen, false, std.testing.allocator);
+    defer std.testing.allocator.free(columns);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "100 80 400 280") != null);
+    try std.testing.expect(std.mem.indexOf(u8, columns, " 1 Notes\n") != null);
+    try std.testing.expect(session.findTitle("Terminal") != null);
+}
+
+test "an invocation is a script, a saved session, or one command" {
+    var buf: [64]u8 = undefined;
+    const script = [_][]const u8{ "--json", "run", "examples/desk.panels" };
+    const from_file = try parseInvocation(&script, &buf);
+    try std.testing.expect(from_file.json);
+    try std.testing.expectEqualStrings("examples/desk.panels", from_file.script.?);
+    try std.testing.expect(from_file.action == null);
+
+    const once = [_][]const u8{ "--session", "desk.log", "panel", "add", "--name", "My Notes", "--edge", "left" };
+    const command = try parseInvocation(&once, &buf);
+    try std.testing.expectEqualStrings("desk.log", command.session.?);
+    try std.testing.expectEqualStrings("My Notes", command.action.?.layout.new_window.title);
+    try std.testing.expectEqual(layout.TabEdge.left, command.action.?.layout.new_window.edge.?);
+
+    const bare = [_][]const u8{"list"};
+    try std.testing.expect((try parseInvocation(&bare, &buf)).action.? == .list);
+    try std.testing.expectError(error.BadCommand, parseInvocation(&[_][]const u8{}, &buf));
+    try std.testing.expectError(error.BadCommand, parseInvocation(&[_][]const u8{ "run", "desk.panels", "list" }, &buf));
+}

@@ -1,0 +1,223 @@
+//! Print a layout after structured commands. There is no display.
+
+const std = @import("std");
+const layout = @import("layout.zig");
+const cli = @import("cli.zig");
+
+pub fn main(init: std.process.Init) !void {
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(init.gpa);
+    _ = args.next();
+    while (args.next()) |arg| try argv.append(init.gpa, arg);
+
+    var buf: [4096]u8 = undefined;
+    const invocation = cli.parseInvocation(argv.items, &buf) catch {
+        try writeUsage(init.io);
+        std.process.exit(1);
+    };
+
+    var session = try layout.Session.init(init.gpa);
+    defer session.deinit();
+
+    if (invocation.script) |path| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(1 << 20));
+        defer init.gpa.free(text);
+        try applyScript(&session, text, init.io, init.gpa);
+        try printList(&session, invocation.json, init.io, init.gpa);
+        return;
+    }
+
+    const loaded: ?[]u8 = if (invocation.session) |path| try readSession(init.io, init.gpa, path) else null;
+    defer if (loaded) |text| init.gpa.free(text);
+    if (invocation.session != null) try applyScript(&session, loaded orelse "", init.io, init.gpa);
+
+    const action = invocation.action orelse {
+        try writeUsage(init.io);
+        std.process.exit(1);
+    };
+    switch (action) {
+        .list => {},
+        .layout => |cmd| session.apply(cmd) catch |err| {
+            if (err == error.Pinned) {
+                try report(init.io, init.gpa, "refused to close (pinned)\n", .{});
+            } else {
+                try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+            }
+            std.process.exit(1);
+        },
+    }
+
+    if (invocation.session) |path| {
+        if (action != .list) try saveCommand(init.io, init.gpa, path, loaded orelse "", invocation.command);
+    }
+    try printList(&session, invocation.json, init.io, init.gpa);
+}
+
+fn readSession(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |left| return left,
+    };
+}
+
+fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.mem.Allocator) !void {
+    var start: usize = 0;
+    var line_no: usize = 1;
+    while (start < text.len) {
+        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[start..end], " \t\r");
+        const current = line_no;
+        start = end + 1;
+        line_no += 1;
+        if (line.len == 0 or line[0] == '#') continue;
+
+        var buf: [4096]u8 = undefined;
+        const action = cli.parseLine(line, &buf) catch |err| {
+            try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+            return err;
+        };
+        switch (action) {
+            .list => {},
+            .layout => |cmd| session.apply(cmd) catch |err| switch (err) {
+                error.Pinned => try report(io, gpa, "line {}: refused to close (pinned)\n", .{current}),
+                else => |left| {
+                    try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(left), line });
+                    return left;
+                },
+            },
+        }
+    }
+}
+
+fn saveCommand(io: std.Io, gpa: std.mem.Allocator, path: []const u8, previous: []const u8, tokens: []const []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, previous);
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(gpa, '\n');
+    for (tokens, 0..) |token, index| {
+        if (index != 0) try out.append(gpa, ' ');
+        try writeQuoted(&out, gpa, token);
+    }
+    try out.append(gpa, '\n');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+}
+
+fn writeQuoted(out: *std.ArrayList(u8), gpa: std.mem.Allocator, token: []const u8) !void {
+    var plain = true;
+    for (token) |byte| if (byte == ' ' or byte == '"' or byte == '\\' or byte == '\n') {
+        plain = false;
+    };
+    if (plain) {
+        try out.appendSlice(gpa, token);
+        return;
+    }
+    try out.append(gpa, '"');
+    for (token) |byte| {
+        if (byte == '"' or byte == '\\') try out.append(gpa, '\\');
+        try out.append(gpa, byte);
+    }
+    try out.append(gpa, '"');
+}
+
+fn printList(session: *const layout.Session, json: bool, io: std.Io, gpa: std.mem.Allocator) !void {
+    const text = try cli.writeList(session, layout.default_output, json, gpa);
+    defer gpa.free(text);
+    try std.Io.File.stdout().writeStreamingAll(io, text);
+}
+
+fn report(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+    var allocating: std.Io.Writer.Allocating = .init(gpa);
+    defer allocating.deinit();
+    try allocating.writer.print(fmt, args);
+    try std.Io.File.stderr().writeStreamingAll(io, allocating.written());
+}
+
+fn writeUsage(io: std.Io) !void {
+    try std.Io.File.stderr().writeStreamingAll(io,
+        \\usage: river-panels run <file> [--json]
+        \\       river-panels [--json] [--session <file>] <command>
+        \\
+        \\panel add|open --name NAME [--edge top|bottom|left|right] [--float]
+        \\panel close|pin|unpin|collapse|expand|maximize [--name NAME]
+        \\panel restore
+        \\panel focus --name NAME
+        \\panel float [--name NAME] [--x N --y N --width N --height N]
+        \\panel move --workspace ID [--name NAME]
+        \\split --direction up|down|left|right
+        \\tabs place --edge top|bottom|left|right [--name NAME]
+        \\tabs label --mode name|icon|vertical-text
+        \\tabs names --orientation horizontal|vertical
+        \\workspace use --id ID
+        \\list [--json]
+        \\undo
+        \\
+    );
+}
+
+test "sample script keeps the pinned window and builds both workspaces" {
+    const text = @import("desk").text;
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+
+    var start: usize = 0;
+    var refused: usize = 0;
+    while (start < text.len) {
+        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[start..end], " \t\r");
+        start = end + 1;
+        if (line.len == 0 or line[0] == '#') continue;
+        var buf: [256]u8 = undefined;
+        const action = try cli.parseLine(line, &buf);
+        switch (action) {
+            .list => {},
+            .layout => |cmd| session.apply(cmd) catch |err| switch (err) {
+                error.Pinned => {
+                    refused += 1;
+                    continue;
+                },
+                else => return err,
+            },
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), refused);
+    try std.testing.expect(session.findTitle("Notes") != null);
+    try std.testing.expect(session.findTitle("Terminal") != null);
+
+    const columns = try cli.writeList(&session, layout.default_output, false, std.testing.allocator);
+    defer std.testing.allocator.free(columns);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "100 80 400 280") != null);
+
+    var notes = false;
+    var terminal = false;
+    var firefox = false;
+    var line_start: usize = 0;
+    while (line_start < columns.len) {
+        const line_end = std.mem.findScalarPos(u8, columns, line_start, '\n') orelse columns.len;
+        const line = columns[line_start..line_end];
+        line_start = line_end + 1;
+        var fields: [12][]const u8 = undefined;
+        var rest = line;
+        var count: usize = 0;
+        while (count < fields.len and rest.len > 0) {
+            const cut = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+            fields[count] = rest[0..cut];
+            count += 1;
+            rest = if (cut == rest.len) "" else rest[cut + 1 ..];
+        }
+        if (count < 12) continue;
+        if (std.mem.eql(u8, rest, "Notes")) {
+            notes = true;
+            try std.testing.expectEqualStrings("1", fields[8]);
+            try std.testing.expectEqualStrings("1", fields[9]);
+        } else if (std.mem.eql(u8, rest, "Terminal")) {
+            terminal = true;
+            try std.testing.expectEqualStrings("2", fields[1]);
+        } else if (std.mem.eql(u8, rest, "Firefox")) {
+            firefox = true;
+            try std.testing.expectEqualStrings("1", fields[11]);
+        }
+    }
+    try std.testing.expect(notes and terminal and firefox);
+}
