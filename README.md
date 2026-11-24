@@ -116,7 +116,32 @@ Zig 0.17.1 builds it.
     zig build test
     zig build run -- run examples/desk.panels
 
-The first line runs the tests. The second prints the desk described in `examples/desk.panels`. Closing the pinned Notes window is refused, and the columns are printed anyway. There is no compositor here, and nothing speaks Wayland yet.
+The first line runs the tests. The second prints the desk described in `examples/desk.panels`. Closing the pinned Notes window is refused, and the columns are printed anyway.
+
+## The River adapter
+
+`src/river.zig` is the first `river-window-management-v1` slice. The layout engine stays the source of truth. A test hands the adapter the windows a compositor would report: an output, a window, its title, a parent, a close, a dimensions event, and `manage_start` or `render_start`. The adapter answers with the proposals that protocol already has.
+
+- `propose_dimensions` is the content size, and it is sent only in a manage sequence. A hidden tab still gets that size.
+- `set_position` is the content origin, in the output's global coordinates.
+- `hide` and `show` follow `Placement.visible`. A tab that is not selected is hidden. A window on another workspace is hidden.
+- A window whose parent is known before the first manage sequence is a dialog. The layout engine floats it over the parent, and the adapter asks for `place_above` so it draws above that parent.
+- `focus` names the layout's focused window, during manage only.
+- Pin is enforced by the layout engine. `requestClose` on a pinned window, or on the parent of a pinned dialog, returns the pin error and the next manage sequence contains no `close` for it.
+
+The fixture is the whole test. It does not open a Wayland socket, start River, or need a display.
+
+A few facts stop at the protocol, and this slice leaves them there:
+
+- One window has one position and one size. A live copy on a second workspace is not proposed.
+- The protocol has no pin. The refusal is local, by not sending `close`. A `closed` event means the surface is already gone, so the window leaves the layout.
+- `propose_dimensions` of zero means the window chooses its own size. A collapsed tiled window is hidden, and its pane rectangle is not proposed as content.
+- Position is write-only. The adapter does not read it back.
+- A size the compositor has already been asked for is not proposed again, including when the window snaps to a different size. The next proposal waits until the layout's content size changes.
+- A parent event that arrives after the window is already in a pane is left as the layout has it.
+- This slice arranges the first output. Further outputs are a later slice; the protocol can name them.
+- Tab bars stay in the layout engine. Drawing one takes a shell surface, and these tests have no display.
+- Key bindings are `river-xkb-bindings-v1`. This slice does not bind keys.
 
 ## Try the panels
 

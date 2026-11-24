@@ -1,13 +1,13 @@
 //! Layout tree for a River window manager.
 //!
 //! Panes, tabs, and floats are plain data. Nothing in this file is a Wayland
-//! type: a later `river-window-management-v1` client can turn `Placement`
-//! into a size and a position. Dialogs ignore the new-window rule and float
-//! over their parent. `place` on a tiled window is a drag-out: the window
-//! leaves its pane and floats at the given rectangle. Hidden tabs still
-//! receive the content size, so the window manager can propose it and then
-//! hide them. A pinned window, or a pinned dialog of that window, refuses
-//! to close, and that refusal is not an undo entry.
+//! type. `src/river.zig` turns `Placement` into the protocol's position, size,
+//! and hide requests. Dialogs ignore the new-window rule and float over their
+//! parent. `place` on a tiled window is a drag-out: the window leaves its pane
+//! and floats at the given rectangle. Hidden tabs still receive the content
+//! size, so the window manager can propose it and then hide them. A pinned
+//! window, or a pinned dialog of that window, refuses to close, and that
+//! refusal is not an undo entry.
 
 const std = @import("std");
 
@@ -276,6 +276,28 @@ pub const Session = struct {
             var old = self.undo_stack.orderedRemove(0);
             self.destroySnapshot(&old);
         }
+    }
+
+    /// The focused window of the focused workspace.
+    pub fn focusedId(self: *const Session) ?WindowId {
+        return self.focusedWindow();
+    }
+
+    /// True when this window, or a pinned dialog of it, refuses the window
+    /// manager's own close request.
+    pub fn closeRefused(self: *const Session, target: Target) !bool {
+        return self.closeBlocked(try self.resolve(target));
+    }
+
+    /// The compositor already destroyed this surface. Pin refuses a close
+    /// this window manager asked for. It does not keep a surface that is gone.
+    pub fn release(self: *Session, target: Target) !void {
+        const id = try self.resolve(target);
+        self.atMut(id).pinned = false;
+        for (self.windows.items) |*window| {
+            if (self.isDescendant(window.id, id)) window.pinned = false;
+        }
+        try self.apply(.{ .close = .{ .id = id } });
     }
 
     pub fn arrange(self: *const Session, output: Rect, gpa: std.mem.Allocator) !Arrangement {
@@ -1794,11 +1816,11 @@ fn rootArea(node: Node, output: Rect) Rect {
 }
 
 fn edgeSlot(edge: TabEdge) usize {
-    return @intFromEnum(edge);
+    return @backingInt(edge);
 }
 
 fn slotEdge(slot: usize) TabEdge {
-    return @enumFromInt(slot);
+    return @fromBackingInt(@intCast(slot));
 }
 
 fn tabTotal(pane: Pane) usize {
