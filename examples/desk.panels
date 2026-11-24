@@ -1,0 +1,15 @@
+# A desk, built without a display.
+new window Firefox
+new window Terminal
+split right
+new window Notes
+tab bar on the left
+vertical text
+names vertical
+pin Notes
+close Notes
+collapse Notes
+new dialog Save of Firefox
+place Save at 100 80 400 280
+move Terminal to workspace 2
+focus Firefox

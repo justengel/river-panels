@@ -83,3 +83,16 @@ Your panel system is the window manager River starts. It is not a GNOME extensio
 As of 23 November 2026, Ubuntu's official archives do not ship River. River 0.4.0 is the release that split off the window manager. An unofficial PPA has 0.4.x packages aimed at Ubuntu 26.04, and Flathub has `org.riverwm.river`. A login session is simpler with a normal build installed on the system than with Flatpak. Building from source needs Zig, wlroots, and the Wayland libraries. `river-classic` is the older 0.3 compositor, the one that still tiles by itself. That is a different program from this plan.
 
 The spare laptop can run Ubuntu the same way. Install Ubuntu, add River, and keep the Ubuntu session in the login menu until the new one is trustworthy.
+
+## The layout engine
+
+This tree is the layout. Panes, tabs, and floats are data. A dialog is a float whose parent is another window. Tab bars sit on the top, bottom, left, or right, and a label is an icon, a name, or vertical text. The name can run horizontal or vertical on its own. A new window tabs into the focused pane, splits that pane, or floats. A pin refuses to close. Collapse, maximize, and moving between workspaces are the same edits. Undo puts the previous layout back.
+
+The commands are the edits a drag would make. The sentence list in `src/parse.zig` is fixed. It does not call a model.
+
+Zig 0.17.1 builds it.
+
+    zig build test
+    zig build run -- examples/desk.panels
+
+The first line runs the tests. The second prints the desk described in `examples/desk.panels`. Closing the pinned Notes window is refused, and the layout is printed anyway. There is no compositor here, and nothing speaks Wayland yet.
