@@ -3,7 +3,10 @@
 //! `Conn` reads compositor events and writes the requests the layout,
 //! the adapter, and the key bindings already decided. Tests feed it bytes.
 //! `runWayland` is the socket hook `river-panels session` uses when
-//! `WAYLAND_DISPLAY` is set.
+//! `WAYLAND_DISPLAY` is set. The same process listens on the unix socket
+//! `$XDG_RUNTIME_DIR/river-panels.sock`. `river-panels --live` writes one
+//! layout command there. The session applies it and sends `manage_dirty`
+//! so the next manage sequence proposes the new layout.
 //!
 //! A bar is one `wl_surface` with the `river_shell_surface_v1` role. Its
 //! node is `set_position`ed to the shell rectangle, and the buffer is that
@@ -15,12 +18,14 @@ const std = @import("std");
 const linux = std.os.linux;
 const river = @import("river.zig");
 const chrome = @import("chrome.zig");
+const cli = @import("cli.zig");
 
 const display_id: u32 = 1;
 const op_sync: u16 = 0;
 const op_get_registry: u16 = 1;
 const op_bind: u16 = 0;
 const op_manage_finish: u16 = 2;
+const op_manage_dirty: u16 = 3;
 const op_render_finish: u16 = 4;
 const op_get_shell: u16 = 5;
 const op_window_event: u16 = 6;
@@ -327,6 +332,46 @@ pub const Conn = struct {
         }
     }
 
+    fn readControl(self: *Conn, fd: linux.fd_t) !void {
+        var buf: [1024]u8 = undefined;
+        var used: usize = 0;
+        while (used < buf.len) {
+            const n = linux.read(fd, buf[used..].ptr, buf.len - used);
+            const err = linux.errno(n);
+            if (err == .AGAIN) break;
+            if (err != .SUCCESS) return error.Socket;
+            if (n == 0) break;
+            used += n;
+            if (std.mem.findScalar(u8, buf[0..used], '\n') != null) break;
+        }
+        const newline = std.mem.findScalar(u8, buf[0..used], '\n') orelse {
+            try writeAll(fd, "bad\n");
+            return;
+        };
+        const line = std.mem.trim(u8, buf[0..newline], " \t\r");
+        var scratch: [4096]u8 = undefined;
+        const action = cli.parseLine(line, &scratch) catch {
+            try writeAll(fd, "bad\n");
+            return;
+        };
+        switch (action) {
+            .list => try writeAll(fd, "ok\n"),
+            .layout => |cmd| {
+                self.adapter.apply(cmd) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                if (self.manager != 0) {
+                    const at = try begin(&self.out, self.gpa, self.manager, op_manage_dirty);
+                    end(&self.out, at);
+                }
+                try writeAll(fd, "ok\n");
+            },
+        }
+    }
+
     fn answer(self: *Conn, manage: bool) !void {
         if (manage) try self.ensureBindings();
         try self.adapter.push(if (manage) .manage_start else .render_start);
@@ -630,15 +675,92 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     var sent: usize = 0;
     try conn.flush(fd, &sent);
 
+    const listener: ?linux.fd_t = if (runtime) |dir| try openControl(dir) else null;
+    defer {
+        if (listener) |control| _ = linux.close(control);
+        if (runtime) |dir| unlinkControl(dir);
+    }
+
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = linux.read(fd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS) return error.Socket;
-        if (n == 0) return;
-        try conn.push(buf[0..n]);
+        var fds = [_]linux.pollfd{
+            .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = listener orelse -1, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const polled = linux.poll(&fds, if (listener == null) 1 else 2, -1);
+        if (linux.errno(polled) != .SUCCESS) return error.Socket;
+        if ((fds[0].revents & linux.POLL.HUP) != 0 and (fds[0].revents & linux.POLL.IN) == 0) return;
+        if ((fds[0].revents & linux.POLL.IN) != 0) {
+            const n = linux.read(fd, &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) return error.Socket;
+            if (n == 0) return;
+            try conn.push(buf[0..n]);
+        }
+        if (listener != null and (fds[1].revents & linux.POLL.IN) != 0) {
+            const client = linux.accept4(listener.?, null, null, linux.SOCK.CLOEXEC);
+            if (linux.errno(client) == .SUCCESS) {
+                const control: linux.fd_t = @intCast(client);
+                defer _ = linux.close(control);
+                try conn.readControl(control);
+            }
+        }
         if (conn.out.items.len > sent) try conn.flush(fd, &sent);
         if (conn.finished) return;
     }
+}
+
+const control_name = "/river-panels.sock";
+
+fn controlAddress(runtime: []const u8) !linux.sockaddr.un {
+    if (runtime.len + control_name.len >= 108) return error.PathTooLong;
+    var addr = std.mem.zeroes(linux.sockaddr.un);
+    addr.family = linux.AF.UNIX;
+    @memcpy(addr.path[0..runtime.len], runtime);
+    @memcpy(addr.path[runtime.len..][0..control_name.len], control_name);
+    return addr;
+}
+
+fn controlLength(runtime: []const u8) linux.socklen_t {
+    return @intCast(@offsetOf(linux.sockaddr.un, "path") + runtime.len + control_name.len + 1);
+}
+
+fn unlinkControl(runtime: []const u8) void {
+    var addr = controlAddress(runtime) catch return;
+    _ = linux.unlink(@ptrCast(&addr.path));
+}
+
+fn openControl(runtime: []const u8) !linux.fd_t {
+    var addr = try controlAddress(runtime);
+    unlinkControl(runtime);
+    const opened = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.Socket;
+    const fd: linux.fd_t = @intCast(opened);
+    errdefer _ = linux.close(fd);
+    const bound = linux.bind(fd, @ptrCast(&addr), controlLength(runtime));
+    if (linux.errno(bound) != .SUCCESS) return error.Socket;
+    if (linux.errno(linux.fchmod(fd, 0o600)) != .SUCCESS) return error.Socket;
+    if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.Socket;
+    return fd;
+}
+
+pub fn sendControl(runtime: []const u8, line: []const u8, reply: []u8) !usize {
+    const addr = try controlAddress(runtime);
+    const opened = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.Socket;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const connected = linux.connect(fd, @ptrCast(&addr), controlLength(runtime));
+    if (linux.errno(connected) != .SUCCESS) return error.Socket;
+    try writeAll(fd, line);
+    var used: usize = 0;
+    while (used < reply.len) {
+        const n = linux.read(fd, reply[used..].ptr, reply.len - used);
+        if (linux.errno(n) != .SUCCESS) return error.Socket;
+        if (n == 0) break;
+        used += n;
+        if (std.mem.findScalar(u8, reply[0..used], '\n') != null) break;
+    }
+    return used;
 }
 
 fn writeAll(fd: linux.fd_t, bytes: []const u8) !void {
@@ -1442,6 +1564,49 @@ fn commitFollowsSync(conn: *const Conn, shell: u32, surface: u32) bool {
         index = item.next;
     }
     return false;
+}
+
+test "a control line splits the pane the wire proposes" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+
+    var pair: [2]linux.fd_t = undefined;
+    const opened = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair);
+    try std.testing.expect(linux.errno(opened) == .SUCCESS);
+    defer _ = linux.close(pair[0]);
+    defer _ = linux.close(pair[1]);
+    const line = "split --direction right\n";
+    const wrote = linux.write(pair[0], line, line.len);
+    try std.testing.expect(linux.errno(wrote) == .SUCCESS);
+    try std.testing.expectEqual(line.len, wrote);
+    try conn.readControl(pair[1]);
+
+    var follow: std.ArrayList(u8) = .empty;
+    defer follow.deinit(std.testing.allocator);
+    const again = try server(&follow, std.testing.allocator, 4, op_manage_start);
+    end(&follow, again);
+    try conn.push(follow.items);
+
+    var dirty = false;
+    var width: i32 = -1;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == conn.manager and item.view.opcode == op_manage_dirty and item.view.body.len == 0) dirty = true;
+        if (item.view.object == 10 and item.view.opcode == op_propose and item.view.body.len >= 8) {
+            width = std.mem.readInt(i32, item.view.body[0..4], .little);
+        }
+        index = item.next;
+    }
+    try std.testing.expect(dirty);
+    try std.testing.expectEqual(@as(i32, 400), width);
 }
 
 test "the display path is the runtime directory plus the name" {
