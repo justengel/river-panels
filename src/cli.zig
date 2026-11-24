@@ -205,6 +205,11 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         return .{ .layout = .unmaximize };
     }
     if (eql(verb, "move")) {
+        if (try flag(rest, "pane")) |pane| {
+            try only(rest, &.{ "pane", "name" });
+            if (!eql(pane, "focused")) return error.BadFlag;
+            return .{ .layout = .{ .move_to_pane = .{ .target = try targetOf(rest) } } };
+        }
         try only(rest, &.{ "workspace", "name" });
         return .{ .layout = .{ .move_to_workspace = .{
             .target = try targetOf(rest),
@@ -403,6 +408,8 @@ test "pin, float, collapse, and workspace are flagged commands" {
     const moved = try parseLine("panel move --workspace 2 --name Terminal", &buf);
     try std.testing.expectEqual(@as(layout.WorkspaceId, 2), moved.layout.move_to_workspace.workspace);
     try std.testing.expectEqualStrings("Terminal", moved.layout.move_to_workspace.target.title);
+    try std.testing.expectEqualStrings("Terminal", (try parseLine("panel move --pane focused --name Terminal", &buf)).layout.move_to_pane.target.title);
+    try std.testing.expectError(error.BadFlag, parseLine("panel move --pane left --name Terminal", &buf));
 
     const made = try parseLine("panel add --name Save --float", &buf);
     try std.testing.expect(made.layout.new_window.floating);

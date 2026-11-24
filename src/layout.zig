@@ -87,6 +87,10 @@ pub const Command = union(enum) {
         target: Target,
         workspace: WorkspaceId,
     },
+    /// Move one window into the focused pane. Split still opens an empty sibling.
+    move_to_pane: struct {
+        target: Target,
+    },
     focus: Target,
     /// Zero-based index in the focused pane.
     select_tab: usize,
@@ -728,6 +732,12 @@ pub const Session = struct {
                 }
             },
             .move_to_workspace => |spec| _ = try self.resolve(spec.target),
+            .move_to_pane => |spec| {
+                _ = try self.resolve(spec.target);
+                const pane = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
+                const node = self.nodes.items[pane] orelse return error.NoFocusedPane;
+                if (node != .pane) return error.NoFocusedPane;
+            },
             .select_tab => |index| {
                 const pane = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
                 if (index >= self.tabCount(pane)) return error.BadTab;
@@ -757,6 +767,7 @@ pub const Session = struct {
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
+            .move_to_pane => |spec| try self.cmdMoveToPane(try self.resolve(spec.target)),
             .focus => |target| self.focusWindow(try self.resolve(target)),
             .select_tab => |index| self.cmdSelect(index),
             .cycle_panel => |step| try self.cmdCyclePanel(step),
@@ -1072,6 +1083,22 @@ pub const Session = struct {
         // The new split lists pane_id as a child. Leave that link alone.
         self.retarget(pane_id, split_id, split_id);
         return new_pane;
+    }
+
+    fn cmdMoveToPane(self: *Session, id: WindowId) !void {
+        const dest = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
+        const node = self.nodes.items[dest] orelse return error.NoFocusedPane;
+        if (node != .pane) return error.NoFocusedPane;
+        if (self.at(id).?.pane == dest) {
+            self.focusWindow(id);
+            return;
+        }
+        if (self.at(id).?.pane) |source| {
+            self.removeTab(source, id);
+            self.atMut(id).pane = null;
+            self.atMut(id).floating = false;
+        }
+        try self.addTab(dest, id, self.defaultEdge(dest));
     }
 
     fn moveTo(self: *Session, id: WindowId, dest: WorkspaceId) !void {
@@ -2236,6 +2263,29 @@ test "split command opens an empty sibling and the next window fills it" {
     const notes = arranged.placement(titled(&session, "Notes")).?;
     try std.testing.expect(notes.rect.y >= 300);
     try std.testing.expect(notes.visible);
+}
+
+test "a named window moves into the empty sibling" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    const empty = session.workspaces.items[0].focused_pane.?;
+    try std.testing.expectEqual(@as(usize, 0), session.tabCount(empty));
+
+    try session.apply(.{ .move_to_pane = .{ .target = .{ .title = "Terminal" } } });
+
+    try std.testing.expectEqual(empty, session.at(titled(&session, "Terminal")).?.pane.?);
+    try std.testing.expect(session.at(titled(&session, "Firefox")).?.pane.? != empty);
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    const terminal = arranged.placement(titled(&session, "Terminal")).?;
+    const firefox = arranged.placement(titled(&session, "Firefox")).?;
+    try std.testing.expect(terminal.visible);
+    try std.testing.expect(firefox.visible);
+    try std.testing.expect(terminal.rect.x >= 400);
+    try std.testing.expectEqual(@as(i32, 0), firefox.rect.x);
 }
 
 test "one pane can show tab bars on two edges" {
