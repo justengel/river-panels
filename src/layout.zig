@@ -283,6 +283,15 @@ pub const Session = struct {
         return self.focusedWindow();
     }
 
+    pub fn focusedWorkspace(self: *const Session) WorkspaceId {
+        return self.workspaces.items[self.focused_workspace].id;
+    }
+
+    pub fn windowTitle(self: *const Session, id: WindowId) ?[]const u8 {
+        const window = self.at(id) orelse return null;
+        return window.title;
+    }
+
     /// True when this window, or a pinned dialog of it, refuses the window
     /// manager's own close request.
     pub fn closeRefused(self: *const Session, target: Target) !bool {

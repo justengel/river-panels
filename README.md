@@ -140,8 +140,17 @@ A few facts stop at the protocol, and this slice leaves them there:
 - A size the compositor has already been asked for is not proposed again, including when the window snaps to a different size. The next proposal waits until the layout's content size changes.
 - A parent event that arrives after the window is already in a pane is left as the layout has it.
 - This slice arranges the first output. Further outputs are a later slice; the protocol can name them.
-- Tab bars stay in the layout engine. Drawing one takes a shell surface, and these tests have no display.
-- Key bindings are `river-xkb-bindings-v1`. This slice does not bind keys.
+- Shell geometry and the four session keys are `src/chrome.zig`, below. Neither slice opens a display.
+
+## The shell
+
+`src/chrome.zig` is the tab chrome a River session would draw. It reads the layout engine. One `shell` line is a bar, with its edge, rectangle, label mode, and name direction. `tab` lines are the slots inside that bar. `content` is the rectangle the bars leave for the window. A pane can have a bar on more than one edge, including all four. The label mode is `name`, `icon`, or `vertical-text`, and names run `horizontal` or `vertical`.
+
+The bar's x and y are the `set_position` a `river_shell_surface_v1` node would get. The width and height are the buffer that session would commit. Creating the surface needs a `wl_surface`, and committing the buffer needs a display, so this slice does not call `get_shell_surface` or `sync_next_commit`.
+
+Alt+Tab and Shift+Alt+Tab are Tab with mod1, and Tab with shift and mod1. They apply `panel next` and `panel previous`. Alt+Down and Alt+Up are Down and Up with mod1. They apply `workspace next` and `workspace previous`. A press cycles. A release of the same key does not.
+
+The shell draws the focused workspace. A window on another workspace is not given a second bar. A collapsed pane's content rectangle is empty, and the window adapter still hides that window instead of proposing a zero size.
 
 ## Try the panels
 
