@@ -96,3 +96,21 @@ Zig 0.17.1 builds it.
     zig build run -- examples/desk.panels
 
 The first line runs the tests. The second prints the desk described in `examples/desk.panels`. Closing the pinned Notes window is refused, and the layout is printed anyway. There is no compositor here, and nothing speaks Wayland yet.
+
+## Try the panels
+
+`zig build demo` writes `zig-out/river-panels.html`. Open that file. The page draws the panel chrome and asks this layout engine for every rectangle. It does not start River, and it does not listen on a port.
+
+Zig 0.17.1 is at <https://ziglang.org/download/>.
+
+On Windows, in this folder:
+
+    zig build demo
+    start zig-out\river-panels.html
+
+On Linux:
+
+    zig build demo
+    xdg-open zig-out/river-panels.html
+
+Double-clicking the file does the same thing. The buttons are new panel, split, the four tab edges, name or icon or vertical text, pin, collapse, maximize, and undo. A pinned panel will not close.

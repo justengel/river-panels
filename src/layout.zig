@@ -373,6 +373,108 @@ pub const Session = struct {
         }
     }
 
+    /// Text scene for the panel demo. Rectangles come from `arrange`.
+    ///
+    /// `M focused undo tabs maximized collapsed pane bar`. A missing id is
+    /// -1. `pane` is 1 when a pane is focused. `bar` is the tab thickness.
+    /// Each pane is an `F` line: pane, outer, bar, content, edge, label,
+    /// name orientation, collapsed, focused. Its tabs follow as `T` lines:
+    /// pane, id, selected, focused, pinned, icon byte length, icon, title.
+    /// Each placement is a `W` line: id, rectangle, visible, floating,
+    /// collapsed, pinned, z, title. A maximized window fills the output.
+    /// A newline inside a title or an icon is written as a space.
+    pub fn writeScene(self: *const Session, output: Rect, writer: *std.Io.Writer) !void {
+        var arranged = try self.arrange(output, self.gpa);
+        defer arranged.deinit();
+
+        const ws = self.workspaces.items[self.focused_workspace];
+        const focused_i: i64 = if (ws.focused_window) |id| @intCast(id) else -1;
+        const max_i: i64 = if (ws.maximized) |id| @intCast(id) else -1;
+        const tabs: usize = if (ws.focused_pane) |id| self.tabCount(id) else 0;
+        const collapsed: u8 = blk: {
+            const id = ws.focused_pane orelse break :blk 0;
+            const node = self.nodes.items[id] orelse break :blk 0;
+            break :blk switch (node) {
+                .pane => |item| @intFromBool(item.collapsed),
+                .split => 0,
+            };
+        };
+        try writer.print("M {} {} {} {} {} {} {}\n", .{
+            focused_i,
+            self.undoDepth(),
+            tabs,
+            max_i,
+            collapsed,
+            @intFromBool(ws.focused_pane != null),
+            bar_thickness,
+        });
+
+        for (arranged.frames) |frame| {
+            const focused_pane = ws.focused_pane != null and ws.focused_pane.? == frame.pane;
+            try writer.print("F {} {} {} {} {} {} {} {} {} {} {} {} {} {s} {s} {s} {} {}\n", .{
+                frame.pane,
+                frame.outer.x,
+                frame.outer.y,
+                frame.outer.width,
+                frame.outer.height,
+                frame.bar.x,
+                frame.bar.y,
+                frame.bar.width,
+                frame.bar.height,
+                frame.content.x,
+                frame.content.y,
+                frame.content.width,
+                frame.content.height,
+                @tagName(frame.edge),
+                labelName(frame.label_mode),
+                @tagName(frame.name_orientation),
+                @intFromBool(frame.collapsed),
+                @intFromBool(focused_pane),
+            });
+            for (frame.tabs) |tab| {
+                const win = self.at(tab) orelse continue;
+                const icon = try plain(self.gpa, win.icon);
+                defer self.gpa.free(icon);
+                const title = try plain(self.gpa, win.title);
+                defer self.gpa.free(title);
+                const selected = frame.selected != null and frame.selected.? == win.id;
+                const focused_tab = ws.focused_window != null and ws.focused_window.? == win.id;
+                try writer.print("T {} {} {} {} {} {} ", .{
+                    frame.pane,
+                    win.id,
+                    @intFromBool(selected),
+                    @intFromBool(focused_tab),
+                    @intFromBool(win.pinned),
+                    icon.len,
+                });
+                try writer.writeAll(icon);
+                try writer.writeByte(' ');
+                try writer.writeAll(title);
+                try writer.writeByte('\n');
+            }
+        }
+
+        for (arranged.placements) |item| {
+            const win = self.at(item.window) orelse continue;
+            const title = try plain(self.gpa, win.title);
+            defer self.gpa.free(title);
+            try writer.print("W {} {} {} {} {} {} {} {} {} {} ", .{
+                item.window,
+                item.rect.x,
+                item.rect.y,
+                item.rect.width,
+                item.rect.height,
+                @intFromBool(item.visible),
+                @intFromBool(item.floating),
+                @intFromBool(item.collapsed),
+                @intFromBool(win.pinned),
+                item.z,
+            });
+            try writer.writeAll(title);
+            try writer.writeByte('\n');
+        }
+    }
+
     pub fn dump(self: *const Session, output: Rect) ![]u8 {
         var allocating: std.Io.Writer.Allocating = .init(self.gpa);
         defer allocating.deinit();
@@ -1270,6 +1372,14 @@ fn labelName(mode: LabelMode) []const u8 {
     };
 }
 
+fn plain(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    const copy = try gpa.dupe(u8, text);
+    for (copy) |*c| {
+        if (c.* == '\n' or c.* == '\r') c.* = ' ';
+    }
+    return copy;
+}
+
 fn writeIndent(indent: usize, writer: *std.Io.Writer) !void {
     var left = indent;
     while (left > 0) : (left -= 1) try writer.writeAll("  ");
@@ -1701,4 +1811,40 @@ test "split command opens an empty sibling and the next window fills it" {
     const notes = arranged.placement(titled(&session, "Notes")).?;
     try std.testing.expect(notes.rect.y >= 300);
     try std.testing.expect(notes.visible);
+}
+
+test "scene lists the chrome and the maximized rectangle" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try session.apply(.{ .new_window = .{ .title = "Notes" } });
+    try session.apply(.{ .change_edge = .left });
+    try session.apply(.{ .change_label_mode = .vertical_text });
+
+    var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer allocating.deinit();
+    try session.writeScene(screen, &allocating.writer);
+    const text = allocating.written();
+    try std.testing.expect(std.mem.startsWith(u8, text, "M "));
+    try std.testing.expect(std.mem.endsWith(u8, text[0..std.mem.findScalar(u8, text, '\n').?], " 28"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "left vertical-text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Firefox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Notes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "800 600") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "1 1\n") == null);
+
+    try session.apply(.{ .collapse = .focused });
+    allocating.clearRetainingCapacity();
+    try session.writeScene(screen, &allocating.writer);
+    try std.testing.expect(std.mem.indexOf(u8, allocating.written(), "1 1\n") != null);
+
+    try session.apply(.undo);
+    try session.apply(.{ .maximize = .focused });
+    allocating.clearRetainingCapacity();
+    try session.writeScene(screen, &allocating.writer);
+    var needle: [64]u8 = undefined;
+    const want = try std.fmt.bufPrint(&needle, "W {} 0 0 800 600 1 ", .{titled(&session, "Notes")});
+    try std.testing.expect(std.mem.indexOf(u8, allocating.written(), want) != null);
 }

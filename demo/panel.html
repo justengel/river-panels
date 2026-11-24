@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>River panels</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      flex-direction: column;
+      color: #241f1c;
+      background: #d7d0c4;
+      font: 14px/1.3 "Segoe UI", system-ui, sans-serif;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+      padding: 8px;
+      background: #f4efe6;
+      border-bottom: 1px solid #cfc6b8;
+    }
+    .sep { width: 1px; align-self: stretch; background: #cfc6b8; margin: 2px; }
+    input, button { font: inherit; color: #241f1c; }
+    input {
+      width: 8rem;
+      padding: 4px 8px;
+      border: 1px solid #b7ad9e;
+      background: #fffdf8;
+    }
+    button {
+      padding: 4px 8px;
+      border: 1px solid #b7ad9e;
+      background: #fffdf8;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] {
+      background: #241f1c;
+      color: #f4efe6;
+      border-color: #241f1c;
+    }
+    button:focus-visible, input:focus-visible { outline: 2px solid #3d6b8c; outline-offset: 1px; }
+    #status {
+      margin: 0;
+      padding: 2px 10px 8px;
+      min-height: 1.3em;
+      background: #f4efe6;
+      color: #3f3a34;
+    }
+    #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+    .hint {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0;
+      color: #5c564e;
+    }
+    .pane { position: absolute; overflow: hidden; }
+    .pane.focused { box-shadow: inset 0 0 0 2px #241f1c; z-index: 2; }
+    .bar { position: absolute; background: #241f1c; color: #efe8dc; overflow: hidden; }
+    .tabs { display: flex; width: 100%; height: 100%; }
+    .bar.top .tabs, .bar.bottom .tabs { flex-direction: row; }
+    .bar.left .tabs, .bar.right .tabs { flex-direction: column; }
+    .tab {
+      flex: 1 1 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-width: 0;
+      min-height: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: #efe8dc;
+      padding: 0 8px;
+      overflow: hidden;
+    }
+    .bar.top .tab, .bar.bottom .tab, .tab.flat { white-space: nowrap; }
+    .tab.on { color: #fffdf8; }
+    .tab.vertical { writing-mode: vertical-rl; text-orientation: mixed; }
+    .tab.pinned::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      flex: 0 0 auto;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .mark {
+      width: 16px;
+      height: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid currentColor;
+      border-radius: 2px;
+      font-size: 11px;
+    }
+    .content {
+      position: absolute;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .content::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: rgba(255, 252, 247, 0.78);
+    }
+    .title { position: relative; z-index: 1; margin: 0; font-size: 22px; }
+  </style>
+</head>
+<body>
+  <header>
+    <input id="name" placeholder="Name" aria-label="Panel name" autocomplete="off">
+    <button type="button" id="new">New panel</button>
+    <span class="sep"></span>
+    <button type="button" id="split-right">Split right</button>
+    <button type="button" id="split-below">Split below</button>
+    <span class="sep"></span>
+    <button type="button" data-edge="top">Top</button>
+    <button type="button" data-edge="bottom">Bottom</button>
+    <button type="button" data-edge="left">Left</button>
+    <button type="button" data-edge="right">Right</button>
+    <span class="sep"></span>
+    <button type="button" data-label="name">Name</button>
+    <button type="button" data-label="icon">Icon</button>
+    <button type="button" data-label="vertical">Vertical text</button>
+    <span class="sep"></span>
+    <button type="button" id="pin">Pin</button>
+    <button type="button" id="collapse">Collapse</button>
+    <button type="button" id="maximize">Maximize</button>
+    <button type="button" id="undo">Undo</button>
+    <button type="button" id="close">Close</button>
+  </header>
+  <p id="status" role="status"></p>
+  <div id="stage"></div>
+  <script>
+    const WASM_B64 = "__WASM_BASE64__";
+    const errors = {
+      1: "Pinned. It will not close.",
+      2: "No focused panel.",
+      3: "No pane to change.",
+      4: "Nothing to undo.",
+      5: "No panel with that name.",
+      6: "Unknown edit.",
+      7: "That edit is not complete.",
+      8: "No such tab.",
+      9: "Out of memory.",
+      10: "The layout engine refused the edit."
+    };
+    const ink = ["#c4554a", "#3d6b8c", "#c4a15a", "#4f7d62", "#7a5b8c", "#b86b45", "#3f6f6a", "#8c4f5e"];
+    const status = document.getElementById("status");
+    const stage = document.getElementById("stage");
+    const nameInput = document.getElementById("name");
+    let inst = null;
+    let scratchPtr = 0;
+    let scratchLen = 0;
+    let nextSerial = 1;
+    let model = emptyModel();
+
+    function emptyModel() {
+      return {
+        focused: -1, undo: 0, tabs: 0, maximized: -1,
+        collapsed: false, pane: false, bar: 28, frames: [], placements: []
+      };
+    }
+
+    function setStatus(text) { status.textContent = text; }
+
+    function b64ToBytes(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function inkOf(id) {
+      const n = Number(id);
+      return ink[(n > 0 ? n - 1 : 0) % ink.length];
+    }
+
+    function take(line, count) {
+      let rest = line;
+      const fields = [];
+      for (let i = 0; i < count; i++) {
+        const sp = rest.indexOf(" ");
+        if (sp < 0) {
+          if (i === count - 1) {
+            fields.push(rest);
+            return { fields, rest: "" };
+          }
+          return null;
+        }
+        fields.push(rest.slice(0, sp));
+        rest = rest.slice(sp + 1);
+      }
+      return { fields, rest };
+    }
+
+    function sliceBytes(text, byteLen) {
+      const bytes = new TextEncoder().encode(text);
+      const end = Math.min(byteLen, bytes.length);
+      const icon = new TextDecoder().decode(bytes.slice(0, end));
+      let i = end;
+      if (bytes[i] === 32) i += 1;
+      return { icon, title: new TextDecoder().decode(bytes.slice(i)) };
+    }
+
+    function parseF(line) {
+      const p = line.split(/\s+/);
+      if (p.length < 19) return null;
+      const n = (i) => Number(p[i]);
+      return {
+        pane: n(1),
+        outer: { x: n(2), y: n(3), w: n(4), h: n(5) },
+        bar: { x: n(6), y: n(7), w: n(8), h: n(9) },
+        content: { x: n(10), y: n(11), w: n(12), h: n(13) },
+        edge: p[14], label: p[15], orient: p[16],
+        collapsed: p[17] === "1", focused: p[18] === "1", tabs: []
+      };
+    }
+
+    function parseT(line) {
+      const taken = take(line, 7);
+      if (!taken) return null;
+      const parts = sliceBytes(taken.rest, Number(taken.fields[6]));
+      return {
+        pane: Number(taken.fields[1]),
+        id: Number(taken.fields[2]),
+        sel: taken.fields[3] === "1",
+        foc: taken.fields[4] === "1",
+        pin: taken.fields[5] === "1",
+        icon: parts.icon,
+        title: parts.title
+      };
+    }
+
+    function parseW(line) {
+      const taken = take(line, 11);
+      if (!taken) return null;
+      const n = (i) => Number(taken.fields[i]);
+      return {
+        id: n(1),
+        rect: { x: n(2), y: n(3), w: n(4), h: n(5) },
+        visible: taken.fields[6] === "1",
+        floating: taken.fields[7] === "1",
+        collapsed: taken.fields[8] === "1",
+        pin: taken.fields[9] === "1",
+        z: n(10),
+        title: taken.rest
+      };
+    }
+
+    function parseScene(text) {
+      const next = emptyModel();
+      const byPane = new Map();
+      for (const line of text.split("\n")) {
+        if (line.startsWith("M ")) {
+          const p = line.split(/\s+/);
+          next.focused = Number(p[1]);
+          next.undo = Number(p[2]);
+          next.tabs = Number(p[3]);
+          next.maximized = Number(p[4]);
+          next.collapsed = p[5] === "1";
+          next.pane = p[6] === "1";
+          next.bar = Number(p[7]);
+        } else if (line.startsWith("F ")) {
+          const frame = parseF(line);
+          if (!frame) continue;
+          next.frames.push(frame);
+          byPane.set(frame.pane, frame);
+        } else if (line.startsWith("T ")) {
+          const tab = parseT(line);
+          const frame = tab && byPane.get(tab.pane);
+          if (frame) frame.tabs.push(tab);
+        } else if (line.startsWith("W ")) {
+          const place = parseW(line);
+          if (place) next.placements.push(place);
+        }
+      }
+      return next;
+    }
+
+    function focusedTab() {
+      for (const frame of model.frames) {
+        for (const tab of frame.tabs) if (tab.foc) return tab;
+      }
+      return null;
+    }
+
+    function allTitles() {
+      const titles = [];
+      for (const frame of model.frames) for (const tab of frame.tabs) titles.push(tab.title);
+      for (const place of model.placements) titles.push(place.title);
+      return titles;
+    }
+
+    function uniqueName(raw) {
+      const titles = new Set(allTitles());
+      let base = raw.replace(/[\r\n]/g, " ").trim();
+      if (!base) {
+        while (titles.has("Panel " + nextSerial)) nextSerial += 1;
+        base = "Panel " + nextSerial;
+        nextSerial += 1;
+      }
+      if (!titles.has(base)) return base;
+      let n = 2;
+      while (titles.has(base + " " + n)) n += 1;
+      return base + " " + n;
+    }
+
+    function box(el, rect) {
+      el.style.left = rect.x + "px";
+      el.style.top = rect.y + "px";
+      el.style.width = Math.max(0, rect.w) + "px";
+      el.style.height = Math.max(0, rect.h) + "px";
+    }
+
+    function rel(rect, origin) {
+      return { x: rect.x - origin.x, y: rect.y - origin.y, w: rect.w, h: rect.h };
+    }
+
+    function edgeBar(edge, w, h, thick) {
+      const t = Math.min(thick, w, h);
+      if (edge === "bottom") return { x: 0, y: h - t, w: w, h: t };
+      if (edge === "left") return { x: 0, y: 0, w: t, h: h };
+      if (edge === "right") return { x: w - t, y: 0, w: t, h: h };
+      return { x: 0, y: 0, w: w, h: t };
+    }
+
+    function edgeContent(edge, w, h, thick) {
+      const t = Math.min(thick, w, h);
+      if (edge === "bottom") return { x: 0, y: 0, w: w, h: h - t };
+      if (edge === "left") return { x: t, y: 0, w: w - t, h: h };
+      if (edge === "right") return { x: 0, y: 0, w: w - t, h: h };
+      return { x: 0, y: t, w: w, h: h - t };
+    }
+
+    function tabButton(tab, frame, flat) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "tab" + (tab.sel ? " on" : "") + (tab.pin ? " pinned" : "") + (flat ? " flat" : "");
+      button.title = tab.title;
+      const vertical = !flat && (frame.label === "vertical-text" || (frame.label === "name" && frame.orient === "vertical"));
+      if (frame.label === "icon") {
+        const mark = document.createElement("span");
+        mark.className = "mark";
+        const src = (tab.icon || tab.title || "?").trim();
+        mark.textContent = Array.from(src)[0] || "?";
+        button.append(mark);
+      } else {
+        button.textContent = tab.title;
+        if (vertical) button.classList.add("vertical");
+      }
+      if (tab.sel) button.style.background = inkOf(tab.id);
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        focusTitle(tab.title);
+      });
+      return button;
+    }
+
+    function drawPane(frame, full) {
+      const pane = document.createElement("div");
+      pane.className = "pane" + (frame.focused ? " focused" : "");
+      const outer = full
+        ? { x: 0, y: 0, w: stage.clientWidth, h: stage.clientHeight }
+        : frame.outer;
+      box(pane, outer);
+      const bar = full
+        ? edgeBar(frame.edge, outer.w, outer.h, model.bar || 28)
+        : rel(frame.bar, frame.outer);
+      const content = full
+        ? edgeContent(frame.edge, outer.w, outer.h, model.bar || 28)
+        : rel(frame.content, frame.outer);
+      const barEl = document.createElement("div");
+      barEl.className = "bar " + frame.edge;
+      box(barEl, bar);
+      const tabs = document.createElement("div");
+      tabs.className = "tabs";
+      const flat = bar.h > 0 && bar.h <= 36 && bar.w > bar.h + 8;
+      for (const tab of frame.tabs) tabs.append(tabButton(tab, frame, flat));
+      barEl.append(tabs);
+      pane.append(barEl);
+      const showContent = content.w > 0 && content.h > 0 && (full || !frame.collapsed);
+      if (showContent) {
+        const selected = frame.tabs.find((tab) => tab.sel) || null;
+        const body = document.createElement("div");
+        body.className = "content";
+        body.style.background = selected ? inkOf(selected.id) : "#efe8dc";
+        box(body, content);
+        const title = document.createElement("p");
+        title.className = "title";
+        title.textContent = selected ? selected.title : "Empty";
+        body.append(title);
+        if (selected) body.addEventListener("click", () => focusTitle(selected.title));
+        pane.append(body);
+      }
+      stage.append(pane);
+    }
+
+    function drawFloats() {
+      const floats = model.placements.filter((place) => place.floating && place.visible && place.id !== model.maximized);
+      floats.sort((a, b) => a.z - b.z);
+      for (const place of floats) {
+        const pane = document.createElement("div");
+        pane.className = "pane float";
+        pane.style.zIndex = String(30 + place.z);
+        box(pane, place.rect);
+        const thick = Math.min(model.bar || 28, place.rect.h);
+        const bar = document.createElement("div");
+        bar.className = "bar top";
+        box(bar, { x: 0, y: 0, w: place.rect.w, h: thick });
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tab on" + (place.pin ? " pinned" : "");
+        button.textContent = place.title;
+        button.style.background = inkOf(place.id);
+        button.addEventListener("click", () => focusTitle(place.title));
+        bar.append(button);
+        pane.append(bar);
+        if (place.rect.h > thick) {
+          const body = document.createElement("div");
+          body.className = "content";
+          body.style.background = inkOf(place.id);
+          box(body, { x: 0, y: thick, w: place.rect.w, h: place.rect.h - thick });
+          const title = document.createElement("p");
+          title.className = "title";
+          title.textContent = place.title;
+          body.append(title);
+          pane.append(body);
+        }
+        stage.append(pane);
+      }
+    }
+
+    function draw() {
+      const focused = focusedTab();
+      const frame = model.frames.find((item) => item.focused) || null;
+      stage.dataset.focused = focused ? focused.title : "";
+      stage.dataset.edge = frame ? frame.edge : "";
+      stage.dataset.label = frame ? frame.label : "";
+      stage.dataset.pinned = focused && focused.pin ? "1" : "0";
+      stage.dataset.collapsed = model.collapsed ? "1" : "0";
+      stage.dataset.maximized = model.maximized >= 0 ? "1" : "0";
+      stage.dataset.undo = String(model.undo);
+      stage.dataset.panes = String(model.frames.length);
+      let tabCount = 0;
+      for (const item of model.frames) tabCount += item.tabs.length;
+      stage.dataset.tabs = String(tabCount);
+      document.getElementById("pin").textContent = focused && focused.pin ? "Unpin" : "Pin";
+      document.getElementById("collapse").textContent = model.collapsed ? "Expand" : "Collapse";
+      document.getElementById("maximize").textContent = model.maximized >= 0 ? "Restore" : "Maximize";
+      for (const button of document.querySelectorAll("[data-edge]")) {
+        button.setAttribute("aria-pressed", frame && button.dataset.edge === frame.edge ? "true" : "false");
+      }
+      const labelKey = !frame ? "" : frame.label === "vertical-text" ? "vertical" : frame.label;
+      for (const button of document.querySelectorAll("[data-label]")) {
+        button.setAttribute("aria-pressed", button.dataset.label === labelKey ? "true" : "false");
+      }
+      stage.replaceChildren();
+      if (model.maximized >= 0) {
+        const host = model.frames.find((item) => item.tabs.some((tab) => tab.id === model.maximized)) || frame;
+        if (host) drawPane(host, true);
+      } else if (model.frames.length === 0) {
+        const hint = document.createElement("p");
+        hint.className = "hint";
+        hint.textContent = "New panel starts the desk.";
+        stage.append(hint);
+      } else {
+        for (const item of model.frames) drawPane(item, false);
+      }
+      drawFloats();
+    }
+
+    function describe() {
+      const focused = focusedTab();
+      if (!focused) return "Empty desk.";
+      const frame = model.frames.find((item) => item.focused);
+      const bits = [focused.title];
+      if (focused.pin) bits.push("pinned");
+      if (model.maximized === focused.id) bits.push("maximized");
+      if (frame) {
+        bits.push("tabs on the " + frame.edge);
+        bits.push(frame.label === "vertical-text" ? "vertical text" : frame.label);
+        if (frame.collapsed) bits.push("collapsed");
+      }
+      return bits.join(" · ");
+    }
+
+    function refresh() {
+      const w = stage.clientWidth;
+      const h = stage.clientHeight;
+      if (!inst || w < 1 || h < 1) return;
+      inst.exports.demo_scene(w, h);
+      const ptr = inst.exports.demo_scene_ptr();
+      const len = inst.exports.demo_scene_len();
+      const bytes = new Uint8Array(inst.exports.memory.buffer, ptr, len);
+      model = parseScene(new TextDecoder().decode(bytes));
+      draw();
+    }
+
+    function run(sentence) {
+      const bytes = new TextEncoder().encode(sentence);
+      if (bytes.length > scratchLen) {
+        setStatus("That name is too long.");
+        return false;
+      }
+      new Uint8Array(inst.exports.memory.buffer, scratchPtr, scratchLen).set(bytes);
+      const rc = inst.exports.demo_cmd(bytes.length);
+      refresh();
+      if (rc !== 0) {
+        setStatus(errors[rc] || errors[10]);
+        return false;
+      }
+      setStatus(describe());
+      return true;
+    }
+
+    function focusTitle(title) {
+      if (title) run("focus " + title);
+    }
+
+    function createPanel() {
+      const name = uniqueName(nameInput.value);
+      if (run("new window " + name)) nameInput.value = "";
+    }
+
+    function split(toward) {
+      const name = uniqueName(nameInput.value);
+      if (!model.pane || model.tabs === 0) {
+        if (run("new window " + name)) nameInput.value = "";
+        return;
+      }
+      if (!run("split " + toward)) return;
+      if (run("new window " + name)) nameInput.value = "";
+    }
+
+    document.getElementById("new").addEventListener("click", createPanel);
+    nameInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        createPanel();
+      }
+    });
+    document.getElementById("split-right").addEventListener("click", () => split("right"));
+    document.getElementById("split-below").addEventListener("click", () => split("below"));
+    for (const button of document.querySelectorAll("[data-edge]")) {
+      button.addEventListener("click", () => run("edge " + button.dataset.edge));
+    }
+    for (const button of document.querySelectorAll("[data-label]")) {
+      button.addEventListener("click", () => {
+        run(button.dataset.label === "vertical" ? "vertical text" : "label mode " + button.dataset.label);
+      });
+    }
+    document.getElementById("pin").addEventListener("click", () => {
+      const focused = focusedTab();
+      if (!focused) { setStatus("No focused panel."); return; }
+      run(focused.pin ? "unpin" : "pin");
+    });
+    document.getElementById("collapse").addEventListener("click", () => run(model.collapsed ? "expand" : "collapse"));
+    document.getElementById("maximize").addEventListener("click", () => run(model.maximized >= 0 ? "restore" : "maximize"));
+    document.getElementById("undo").addEventListener("click", () => run("undo"));
+    document.getElementById("close").addEventListener("click", () => run("close"));
+
+    async function boot() {
+      if (WASM_B64.length < 100) {
+        setStatus("Run zig build demo, then open zig-out/river-panels.html.");
+        return;
+      }
+      try {
+        inst = (await WebAssembly.instantiate(b64ToBytes(WASM_B64), {})).instance;
+      } catch (err) {
+        setStatus("The layout engine did not start.");
+        return;
+      }
+      if (inst.exports.demo_init() !== 0) {
+        setStatus("The layout engine did not start.");
+        return;
+      }
+      scratchPtr = inst.exports.demo_scratch();
+      scratchLen = inst.exports.demo_scratch_len();
+      refresh();
+      setStatus("New panel starts the desk.");
+      new ResizeObserver(() => refresh()).observe(stage);
+    }
+    boot();
+  </script>
+</body>
+</html>
