@@ -1,0 +1,7 @@
+# The connection a compositor would report, as a fixture.
+output 1 0 0 800 600
+window 10
+title 10 Firefox
+window 11
+title 11 Terminal
+manage
