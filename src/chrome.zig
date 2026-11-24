@@ -44,6 +44,12 @@ const bindings = [_]Binding{
     .{ .keysym = Keysym.up, .modifiers = Mod.alt, .action = "workspace previous", .command = .{ .cycle_workspace = .previous } },
 };
 
+pub const binding_count: usize = bindings.len;
+
+pub fn bindingSpec(index: usize) struct { keysym: u32, modifiers: u32 } {
+    return .{ .keysym = bindings[index].keysym, .modifiers = bindings[index].modifiers };
+}
+
 pub fn bindingText(gpa: std.mem.Allocator) ![]u8 {
     var allocating: std.Io.Writer.Allocating = .init(gpa);
     defer allocating.deinit();

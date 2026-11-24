@@ -162,7 +162,9 @@ The connection here is a fixture, one event per line. `examples/session.fixture`
 
 A line may also be `key <keysym> <modifiers> press`, `close <id>`, or `command` followed by a layout command. A pinned close prints `refused` and the session continues.
 
-This machine has no River binary and no `WAYLAND_DISPLAY`. A nested River session is not something this build can join: the Wayland wire needs a generated client and a compositor, and neither is linked. If `WAYLAND_DISPLAY` is set and no fixture is given, the program says so and exits. A live copy of one window and a zero-size collapsed window stay where the earlier slices left them.
+When `WAYLAND_DISPLAY` is set and no fixture is given, the same process speaks `river-window-management-v1` on the Wayland socket: it binds the manager and the xkb bindings, admits each window, and writes the proposals and the four keys. `--fixture` still reads the line connection, including when a display name is set. A shell surface needs a `wl_surface` and a buffer, so the socket path does not send `get_shell_surface`. The fixture path still prints the shell geometry. A live copy of one window and a zero-size collapsed window stay where the earlier slices left them.
+
+This machine has no `river` package and no `river` binary, so a nested River was not started.
 
 ## Try the panels
 

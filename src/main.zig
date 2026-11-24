@@ -5,6 +5,7 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const cli = @import("cli.zig");
 const session_mod = @import("session.zig");
+const wire = @import("wire.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
@@ -165,14 +166,17 @@ fn runSession(init: std.process.Init, args: []const []const u8) !void {
         std.process.exit(1);
     }
 
-    // River sets WAYLAND_DISPLAY before it execs the window manager. This
-    // build reads a fixture. It does not speak the Wayland wire, so it cannot
-    // join that display.
     if (fixture == null) {
-        if (init.environ_map.get("WAYLAND_DISPLAY")) |name| if (name.len > 0) {
-            try report(init.io, init.gpa, "river-panels session reads a fixture connection and does not speak the Wayland wire.\n", .{});
-            std.process.exit(1);
-        };
+        if (init.environ_map.get("WAYLAND_DISPLAY")) |name| {
+            if (name.len > 0) {
+                const runtime = init.environ_map.get("XDG_RUNTIME_DIR");
+                wire.runWayland(init.gpa, name, runtime) catch |err| {
+                    try report(init.io, init.gpa, "could not join the Wayland display: {s}\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                return;
+            }
+        }
     }
 
     const text = if (fixture) |path|
