@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
         const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(1 << 20));
         defer init.gpa.free(text);
         try applyScript(&session, text, init.io, init.gpa);
-        try printList(&session, invocation.json, init.io, init.gpa);
+        try printListing(&session, .{ .json = invocation.json }, init.io, init.gpa);
         return;
     }
 
@@ -37,8 +37,12 @@ pub fn main(init: std.process.Init) !void {
         try writeUsage(init.io);
         std.process.exit(1);
     };
+    var listing = cli.ListRequest{ .json = invocation.json };
     switch (action) {
-        .list => {},
+        .list => |spec| {
+            listing.workspaces = spec.workspaces;
+            listing.json = listing.json or spec.json;
+        },
         .layout => |cmd| session.apply(cmd) catch |err| {
             if (err == error.Pinned) {
                 try report(init.io, init.gpa, "refused to close (pinned)\n", .{});
@@ -52,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
     if (invocation.session) |path| {
         if (action != .list) try saveCommand(init.io, init.gpa, path, loaded orelse "", invocation.command);
     }
-    try printList(&session, invocation.json, init.io, init.gpa);
+    try printListing(&session, listing, init.io, init.gpa);
 }
 
 fn readSession(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !?[]u8 {
@@ -121,8 +125,11 @@ fn writeQuoted(out: *std.ArrayList(u8), gpa: std.mem.Allocator, token: []const u
     try out.append(gpa, '"');
 }
 
-fn printList(session: *const layout.Session, json: bool, io: std.Io, gpa: std.mem.Allocator) !void {
-    const text = try cli.writeList(session, layout.default_output, json, gpa);
+fn printListing(session: *const layout.Session, listing: cli.ListRequest, io: std.Io, gpa: std.mem.Allocator) !void {
+    const text = if (listing.workspaces)
+        try cli.writeWorkspaces(session, listing.json, gpa)
+    else
+        try cli.writeList(session, layout.default_output, listing.json, gpa);
     defer gpa.free(text);
     try std.Io.File.stdout().writeStreamingAll(io, text);
 }
@@ -149,7 +156,12 @@ fn writeUsage(io: std.Io) !void {
         \\tabs place --edge top|bottom|left|right [--name NAME]
         \\tabs label --mode name|icon|vertical-text
         \\tabs names --orientation horizontal|vertical
+        \\panel next
+        \\panel previous
         \\workspace use --id ID
+        \\workspace list [--json]
+        \\workspace next
+        \\workspace previous
         \\list [--json]
         \\undo
         \\

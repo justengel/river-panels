@@ -90,8 +90,14 @@ pub const Command = union(enum) {
     focus: Target,
     /// Zero-based index in the focused pane.
     select_tab: usize,
+    /// Next or previous panel in the current workspace.
+    cycle_panel: Step,
+    /// Next or previous workspace, by id.
+    cycle_workspace: Step,
     undo,
 };
+
+pub const Step = enum { next, previous };
 
 pub const Placement = struct {
     window: WindowId,
@@ -391,8 +397,9 @@ pub const Session = struct {
 
     /// Text scene for the panel demo. Rectangles come from `arrange`.
     ///
-    /// `M focused undo tabs maximized collapsed pane bar`. A missing id is
-    /// -1. `pane` is 1 when a pane is focused. `bar` is the tab thickness.
+    /// `M focused undo tabs maximized collapsed pane bar workspace`. A missing
+    /// id is -1. `pane` is 1 when a pane is focused. `bar` is the tab thickness.
+    /// `workspace` is the current workspace id.
     /// Each pane is an `F` line: pane, outer, bar, content, edge, label,
     /// name orientation, collapsed, focused. Its tabs follow as `T` lines:
     /// pane, id, selected, focused, pinned, icon byte length, icon, title.
@@ -415,7 +422,7 @@ pub const Session = struct {
                 .split => 0,
             };
         };
-        try writer.print("M {} {} {} {} {} {} {}\n", .{
+        try writer.print("M {} {} {} {} {} {} {} {}\n", .{
             focused_i,
             self.undoDepth(),
             tabs,
@@ -423,6 +430,7 @@ pub const Session = struct {
             collapsed,
             @intFromBool(ws.focused_pane != null),
             bar_thickness,
+            ws.id,
         });
 
         for (arranged.frames) |frame| {
@@ -595,6 +603,56 @@ pub const Session = struct {
         return window.collapsed;
     }
 
+    /// One row per workspace. An empty workspace stays in the list.
+    pub fn writeWorkspaces(self: *const Session, json: bool, gpa: std.mem.Allocator) ![]u8 {
+        var order = try gpa.alloc(usize, self.workspaces.items.len);
+        defer gpa.free(order);
+        for (order, 0..) |*slot, index| slot.* = index;
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            var j = i;
+            while (j > 0 and self.workspaces.items[order[j - 1]].id > self.workspaces.items[order[j]].id) : (j -= 1) {
+                const tmp = order[j - 1];
+                order[j - 1] = order[j];
+                order[j] = tmp;
+            }
+        }
+
+        var allocating: std.Io.Writer.Allocating = .init(gpa);
+        errdefer allocating.deinit();
+        const writer = &allocating.writer;
+        if (json) {
+            try writer.writeByte('[');
+        } else {
+            try writer.writeAll("id current panels\n");
+        }
+        for (order, 0..) |index, row| {
+            const ws = self.workspaces.items[index];
+            const current = index == self.focused_workspace;
+            const panels = self.workspaceWindowCount(ws.id);
+            if (json) {
+                if (row != 0) try writer.writeByte(',');
+                try writer.print("{{\"id\":{},\"current\":{s},\"panels\":{}}}", .{
+                    ws.id,
+                    if (current) "true" else "false",
+                    panels,
+                });
+            } else {
+                try writer.print("{} {} {}\n", .{ ws.id, @intFromBool(current), panels });
+            }
+        }
+        if (json) try writer.writeAll("]\n");
+        return try allocating.toOwnedSlice();
+    }
+
+    fn workspaceWindowCount(self: *const Session, id: WorkspaceId) usize {
+        var count: usize = 0;
+        for (self.windows.items) |window| {
+            if (window.workspace == id) count += 1;
+        }
+        return count;
+    }
+
     fn windowEdge(self: *const Session, window: Window) ?TabEdge {
         const pane_id = window.pane orelse return null;
         const node = self.nodes.items[pane_id] orelse return null;
@@ -625,7 +683,12 @@ pub const Session = struct {
             },
             .place => |spec| _ = try self.resolve(spec.target),
             .place_tab => |spec| _ = try self.resolve(spec.target),
-            .focus_workspace => {},
+            .focus_workspace, .cycle_workspace => {},
+            .cycle_panel => {
+                if (!self.workspaceHasWindow(self.workspaces.items[self.focused_workspace].id)) {
+                    return error.NoFocusedWindow;
+                }
+            },
             .retitle => |spec| _ = try self.resolve(spec.target),
             .set_icon => |spec| _ = try self.resolve(spec.target),
             .split, .change_edge, .change_label_mode, .change_name_orientation => {
@@ -665,6 +728,8 @@ pub const Session = struct {
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
             .focus => |target| self.focusWindow(try self.resolve(target)),
             .select_tab => |index| self.cmdSelect(index),
+            .cycle_panel => |step| try self.cmdCyclePanel(step),
+            .cycle_workspace => |step| try self.cmdCycleWorkspace(step),
         }
     }
 
@@ -763,6 +828,87 @@ pub const Session = struct {
 
     fn cmdFocusWorkspace(self: *Session, id: WorkspaceId) !void {
         self.focused_workspace = try self.ensureWorkspace(id);
+    }
+
+    fn cmdCyclePanel(self: *Session, step: Step) !void {
+        const ws = self.workspaces.items[self.focused_workspace];
+        var ids: std.ArrayList(WindowId) = .empty;
+        defer ids.deinit(self.gpa);
+        if (ws.root) |root| try self.collectTree(root, &ids);
+        var float_ids: std.ArrayList(WindowId) = .empty;
+        defer float_ids.deinit(self.gpa);
+        for (self.windows.items) |window| {
+            if (window.workspace == ws.id and window.pane == null) try float_ids.append(self.gpa, window.id);
+        }
+        var i: usize = 1;
+        while (i < float_ids.items.len) : (i += 1) {
+            var j = i;
+            while (j > 0 and float_ids.items[j - 1] > float_ids.items[j]) : (j -= 1) {
+                const tmp = float_ids.items[j - 1];
+                float_ids.items[j - 1] = float_ids.items[j];
+                float_ids.items[j] = tmp;
+            }
+        }
+        try ids.appendSlice(self.gpa, float_ids.items);
+        if (ids.items.len == 0) return error.NoFocusedWindow;
+
+        var index: usize = if (step == .previous) ids.items.len - 1 else 0;
+        if (ws.focused_window) |current| {
+            for (ids.items, 0..) |id, slot| {
+                if (id != current) continue;
+                index = switch (step) {
+                    .next => (slot + 1) % ids.items.len,
+                    .previous => (slot + ids.items.len - 1) % ids.items.len,
+                };
+                break;
+            }
+        }
+        self.focusWindow(ids.items[index]);
+    }
+
+    fn cmdCycleWorkspace(self: *Session, step: Step) !void {
+        var order = try self.gpa.alloc(usize, self.workspaces.items.len);
+        defer self.gpa.free(order);
+        for (order, 0..) |*slot, index| slot.* = index;
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            var j = i;
+            while (j > 0 and self.workspaces.items[order[j - 1]].id > self.workspaces.items[order[j]].id) : (j -= 1) {
+                const tmp = order[j - 1];
+                order[j - 1] = order[j];
+                order[j] = tmp;
+            }
+        }
+        var slot: usize = 0;
+        for (order, 0..) |index, n| if (index == self.focused_workspace) {
+            slot = n;
+            break;
+        };
+        slot = switch (step) {
+            .next => (slot + 1) % order.len,
+            .previous => (slot + order.len - 1) % order.len,
+        };
+        try self.cmdFocusWorkspace(self.workspaces.items[order[slot]].id);
+    }
+
+    fn collectTree(self: *const Session, id: NodeId, into: *std.ArrayList(WindowId)) !void {
+        const node = self.nodes.items[id] orelse return;
+        switch (node) {
+            .split => |split| {
+                try self.collectTree(split.first, into);
+                try self.collectTree(split.second, into);
+            },
+            .pane => |pane| {
+                for (pane.bars) |bar| try into.appendSlice(self.gpa, bar.items);
+            },
+        }
+    }
+
+    fn workspaceHasWindow(self: *const Session, id: WorkspaceId) bool {
+        for (self.windows.items) |window| {
+            if (window.workspace == id) return true;
+        }
+        return false;
     }
 
     fn setPinned(self: *Session, id: WindowId, pinned: bool) void {
@@ -2101,7 +2247,7 @@ test "scene lists the chrome and the maximized rectangle" {
     try session.writeScene(screen, &allocating.writer);
     const text = allocating.written();
     try std.testing.expect(std.mem.startsWith(u8, text, "M "));
-    try std.testing.expect(std.mem.endsWith(u8, text[0..std.mem.findScalar(u8, text, '\n').?], " 28"));
+    try std.testing.expect(std.mem.endsWith(u8, text[0..std.mem.findScalar(u8, text, '\n').?], " 28 1"));
     try std.testing.expect(std.mem.indexOf(u8, text, "left vertical-text") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Firefox") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Notes") != null);
@@ -2120,4 +2266,16 @@ test "scene lists the chrome and the maximized rectangle" {
     var needle: [64]u8 = undefined;
     const want = try std.fmt.bufPrint(&needle, "W {} 0 0 800 600 1 ", .{titled(&session, "Notes")});
     try std.testing.expect(std.mem.indexOf(u8, allocating.written(), want) != null);
+}
+
+test "the scene names the current workspace" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .focus_workspace = 2 });
+    var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer allocating.deinit();
+    try session.writeScene(screen, &allocating.writer);
+    const text = allocating.written();
+    const end = std.mem.findScalar(u8, text, '\n').?;
+    try std.testing.expect(std.mem.endsWith(u8, text[0..end], " 28 2"));
 }
