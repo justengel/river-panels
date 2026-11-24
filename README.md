@@ -1,0 +1,85 @@
+# Panels instead of windows
+
+Notes from November 2026. This is the River plan, and how it fits on Ubuntu.
+
+## The idea
+
+The goal is a desktop where an app is a panel, not a floating window. Panels can be split, tabbed on any edge, labeled with icons or vertical text, pinned, collapsed, and moved between workspaces. A sentence should be able to make the same edits a drag makes. Pins refuse to close, and undo puts the layout back.
+
+Windows cannot host this. Its window manager is the operating system. macOS is the same kind of wall. A Linux session can, because the program that places windows is replaceable.
+
+## What Ply was
+
+Ply is a website that pretends to be that desk. It places its own notes, terminal, reader, and agenda into panes and tabs. It does not install on a computer, and it cannot take Firefox's window. Pages Ply owns can sit in a frame. A site that refuses to be framed stays blank on purpose. A real session would never put an application inside a browser frame.
+
+## Apps keep the toolkits they already have
+
+GTK, Qt, Electron, and the rest do not need to be rewritten. Each one already hands the display server a surface: a buffer and a size. The program you replace is the one that decides every surface is a floating window with a title bar.
+
+You receive the whole window. Firefox as a panel is one surface. Firefox's own tab strip stays Firefox's. There is no supported way to pull another app's buttons into your widget tree.
+
+## Why River
+
+A Wayland session is two jobs.
+
+- The compositor drives the monitor, the keyboard, the mouse, and the protocol those apps already speak. It also runs XWayland so older programs still show up.
+- The window manager decides where each window sits, which one is focused, and what the tab bar looks like.
+
+River 0.4, released 15 March 2026, split those into two programs. River stays the compositor. Your program speaks the `river-window-management-v1` protocol. It proposes a size, hides the windows that are not the selected tab, places the rest, and draws the tab bar as its own decoration. Upstream River keeps the fixes for hardware, scaling, and suspend.
+
+You do not fork River unless the protocol cannot say something you need. The feature that will hit that wall first is a live borrow: one Firefox window drawn in two workspaces at once. The protocol gives each window one position and one size. A hidden tab is already a request. A second live copy is a compositor change.
+
+Sway already has tabbed containers, and Niri can group a column into tabs. Both are someone else's layout. Hyprland moves too fast to fork. Forking any of them means rebasing their display server forever. Writing the window manager against River avoids that.
+
+Small window managers already exist on this protocol. `tinyrwm` is a few hundred lines and can focus, move, and resize. `rijan` is under 600 lines and has been used as a daily tiling setup. The herdr-style chrome is the part those do not include: four edges, vertical labels, pins, undo, and a socket a sentence can drive.
+
+## What you would write
+
+Your window manager, as its own program:
+
+- A tree of panes, tabs, and floating windows.
+- Tab bars on the top, bottom, left, or right, with icons, names, or vertical text.
+- A rule for a new window: tab in the focused pane, a split, or a float.
+- Dialogs float over their parent.
+- Shortcuts belong to the session first, so a pin can refuse to close.
+- A socket so a sentence or an assistant emits the same edits a drag would, with undo.
+
+River already provides the session underneath: rendering, input, XWayland, and hot-swapping the window manager. If your program crashes, River can still be there and you start it again from the tty.
+
+## How long, with AI, using River
+
+The display server is the multi-year part, and you are not writing it.
+
+For one person who already knows the layout, with AI writing most of the code, and you testing it on a real screen:
+
+- Real apps placed, focused, split, and tabbed on one monitor: about one to two weeks, once River itself is running.
+- The herdr-shaped shell: tabs on any edge, workspaces, float, pin, undo, and the sentence socket. About one to two months of focused work.
+- A machine you log into every day, with a lock screen, extra monitors, scaling, file dialogs, and screen sharing: several more months of using it and fixing what apps do. That part does not have a clean end.
+
+The first week is setup. River 0.4 is new, and building it wants a recent Zig. If a GTK app and an Electron app are not on screen after that, the rest of the schedule has not started.
+
+Stop and reassess if a hidden tab or a popup is wrong in a way the protocol cannot express. That is the moment a fork becomes the project.
+
+## Developing this from Windows
+
+Write the layout tree and the sentence parser on Windows. Those are ordinary tests and do not need Linux.
+
+WSL can compile the code. It cannot be the desktop. WSL already has its own display bridge onto the Windows desktop. River can run nested inside that, as one window among your Windows windows, and that is only a sketch. It will not own the keyboard or the screen the way a session does.
+
+A virtual machine is optional. VirtualBox is enough for "did this window land in that tab." Skip seamless or enhanced-session modes. Those are a remote desktop, and they hide the thing you are testing. The picture may be software-rendered and slow. That is fine for layout and useless for judging smoothness.
+
+The spare laptop is the real test. Install Linux, leave the desktop unselected or leave it as a second choice, and turn SSH on so you can edit from Windows. A 64-bit machine with Intel graphics from roughly the last fifteen years is the easy case. If the installer lights the screen, it is good enough. Very old NVIDIA cards turn this into a driver project.
+
+## Ubuntu
+
+Yes. Ubuntu can be the base. You do not need a raw Debian install.
+
+Ubuntu already has firmware, networking, sound, and the portals that file dialogs and screen sharing use. That is the tedious part of a raw Debian setup, and Ubuntu has done it.
+
+Ubuntu's normal session is GNOME. River does not take that over from the inside. You install River beside it. At the login screen, the session menu lets you choose River instead of Ubuntu. Logging out brings the menu back, so GNOME stays available. For day-to-day development you can also start River nested inside the Ubuntu desktop. That is the sketch. Choosing River at login is the real session.
+
+Your panel system is the window manager River starts. It is not a GNOME extension, and it is not a theme on top of Ubuntu's windows.
+
+As of 23 November 2026, Ubuntu's official archives do not ship River. River 0.4.0 is the release that split off the window manager. An unofficial PPA has 0.4.x packages aimed at Ubuntu 26.04, and Flathub has `org.riverwm.river`. A login session is simpler with a normal build installed on the system than with Flatpak. Building from source needs Zig, wlroots, and the Wayland libraries. `river-classic` is the older 0.3 compositor, the one that still tiles by itself. That is a different program from this plan.
+
+The spare laptop can run Ubuntu the same way. Install Ubuntu, add River, and keep the Ubuntu session in the login menu until the new one is trustworthy.
