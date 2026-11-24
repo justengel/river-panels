@@ -92,7 +92,11 @@ The command line is flags, so a person and an assistant emit the same edits. `ri
 
     id workspace pane edge x y w h pinned collapsed floating focused name
 
-`--json` prints the same fields as a JSON array. A name may contain spaces, so it is the last column.
+`--json` prints the same fields as a JSON array. A name may contain spaces, so it is the last column. `workspace list` prints each workspace, including one with no panels:
+
+    id current panels
+
+`panel next` and `panel previous` move focus through the panels in the current workspace. `workspace next` and `workspace previous` move through workspaces by id, and wrap.
 
     panel add --name Firefox
     panel add --name Terminal
@@ -102,6 +106,9 @@ The command line is flags, so a person and an assistant emit the same edits. `ri
     panel float --name Save --x 100 --y 80 --width 400 --height 280
     panel move --workspace 2 --name Terminal
     workspace use --id 2
+    workspace list
+    panel next
+    workspace next
     list
 
 Zig 0.17.1 builds it.
@@ -127,4 +134,4 @@ On Linux:
     zig build demo
     xdg-open zig-out/river-panels.html
 
-Double-clicking the file does the same thing. The buttons are new panel, split, the four tab edges, name or icon or vertical text, pin, collapse, maximize, and undo. Each button sends the same command the CLI accepts. A pinned panel will not close. Placing the focused tab on another edge leaves the other tabs where they are, so one pane can show more than one bar.
+Double-clicking the file does the same thing. The buttons are new panel, split, the four tab edges, name or icon or vertical text, pin, collapse, maximize, and undo. Each button sends the same command the CLI accepts. A pinned panel will not close. Placing the focused tab on another edge leaves the other tabs where they are, so one pane can show more than one bar. Alt+Tab focuses the next panel, and Shift+Alt+Tab focuses the previous one. Alt+Down focuses the next workspace, and Alt+Up focuses the previous one.

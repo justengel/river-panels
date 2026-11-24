@@ -6,9 +6,14 @@
 const std = @import("std");
 const layout = @import("layout.zig");
 
+pub const ListRequest = struct {
+    workspaces: bool = false,
+    json: bool = false,
+};
+
 pub const Action = union(enum) {
     layout: layout.Command,
-    list,
+    list: ListRequest,
 };
 
 pub const Invocation = struct {
@@ -63,6 +68,10 @@ pub fn writeList(session: *const layout.Session, output: layout.Rect, json: bool
     return session.writePanels(output, json, gpa);
 }
 
+pub fn writeWorkspaces(session: *const layout.Session, json: bool, gpa: std.mem.Allocator) ![]u8 {
+    return session.writeWorkspaces(json, gpa);
+}
+
 fn tokenize(text: []const u8, buf: []u8, out: *[24][]const u8) error{BadCommand}!usize {
     var i: usize = 0;
     var n: usize = 0;
@@ -108,7 +117,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     }
     if (eql(toks[0], "list")) {
         try only(toks[1..], &.{ "json" });
-        return .list;
+        return .{ .list = .{ .json = boolean(toks[1..], "json") } };
     }
     if (eql(toks[0], "split")) {
         try only(toks[1..], &.{ "direction" });
@@ -135,9 +144,24 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         return error.BadCommand;
     }
     if (eql(toks[0], "workspace")) {
-        if (toks.len < 2 or !eql(toks[1], "use")) return error.BadCommand;
-        try only(toks[2..], &.{ "id" });
-        return .{ .layout = .{ .focus_workspace = try number(try required(toks[2..], "id")) } };
+        if (toks.len < 2) return error.BadCommand;
+        if (eql(toks[1], "list")) {
+            try only(toks[2..], &.{ "json" });
+            return .{ .list = .{ .workspaces = true, .json = boolean(toks[2..], "json") } };
+        }
+        if (eql(toks[1], "use")) {
+            try only(toks[2..], &.{ "id" });
+            return .{ .layout = .{ .focus_workspace = try number(try required(toks[2..], "id")) } };
+        }
+        if (eql(toks[1], "next")) {
+            try only(toks[2..], &.{});
+            return .{ .layout = .{ .cycle_workspace = .next } };
+        }
+        if (eql(toks[1], "previous")) {
+            try only(toks[2..], &.{});
+            return .{ .layout = .{ .cycle_workspace = .previous } };
+        }
+        return error.BadCommand;
     }
     if (!eql(toks[0], "panel") or toks.len < 2) return error.BadCommand;
     const verb = toks[1];
@@ -158,6 +182,14 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     if (eql(verb, "collapse")) return .{ .layout = .{ .collapse = try plainTarget(rest) } };
     if (eql(verb, "expand")) return .{ .layout = .{ .expand = try plainTarget(rest) } };
     if (eql(verb, "maximize")) return .{ .layout = .{ .maximize = try plainTarget(rest) } };
+    if (eql(verb, "next")) {
+        try only(rest, &.{});
+        return .{ .layout = .{ .cycle_panel = .next } };
+    }
+    if (eql(verb, "previous")) {
+        try only(rest, &.{});
+        return .{ .layout = .{ .cycle_panel = .previous } };
+    }
     if (eql(verb, "focus")) {
         try only(rest, &.{ "name" });
         return .{ .layout = .{ .focus = .{ .title = try required(rest, "name") } } };
@@ -433,4 +465,131 @@ test "an invocation is a script, a saved session, or one command" {
     try std.testing.expect((try parseInvocation(&bare, &buf)).action.? == .list);
     try std.testing.expectError(error.BadCommand, parseInvocation(&[_][]const u8{}, &buf));
     try std.testing.expectError(error.BadCommand, parseInvocation(&[_][]const u8{ "run", "desk.panels", "list" }, &buf));
+}
+
+fn focusedTitle(columns: []const u8) ?[]const u8 {
+    var line_start: usize = 0;
+    while (line_start < columns.len) {
+        const line_end = std.mem.findScalarPos(u8, columns, line_start, '\n') orelse columns.len;
+        const line = columns[line_start..line_end];
+        line_start = line_end + 1;
+        var rest = line;
+        var count: usize = 0;
+        var focused: []const u8 = "";
+        while (count < 12 and rest.len > 0) {
+            const cut = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+            if (count == 11) focused = rest[0..cut];
+            count += 1;
+            rest = if (cut == rest.len) "" else rest[cut + 1 ..];
+        }
+        if (count == 12 and std.mem.eql(u8, focused, "1")) return rest;
+    }
+    return null;
+}
+
+test "workspace list names every workspace, including an empty one" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expect((try parseLine("workspace list", &buf)) == .list);
+    try std.testing.expect((try parseLine("workspace list --json", &buf)) == .list);
+    try std.testing.expectEqual(@as(layout.WorkspaceId, 2), (try parseLine("workspace use --id 2", &buf)).layout.focus_workspace);
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const empty = try writeWorkspaces(&session, false, std.testing.allocator);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqualStrings("id current panels\n1 1 0\n", empty);
+
+    try applyLine(&session, "panel add --name Firefox");
+    try applyLine(&session, "panel add --name Terminal");
+    try applyLine(&session, "workspace use --id 2");
+    try applyLine(&session, "panel add --name Notes");
+    try applyLine(&session, "workspace use --id 3");
+    const columns = try writeWorkspaces(&session, false, std.testing.allocator);
+    defer std.testing.allocator.free(columns);
+    try std.testing.expect(std.mem.startsWith(u8, columns, "id current panels\n"));
+    try std.testing.expect(std.mem.indexOf(u8, columns, "1 0 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "2 0 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "3 1 0\n") != null);
+
+    const json = try writeWorkspaces(&session, true, std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\":3,\"current\":true,\"panels\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"id\":1,\"current\":false,\"panels\":2") != null);
+
+    try applyLine(&session, "panel move --workspace 1 --name Notes");
+    const moved = try writeWorkspaces(&session, false, std.testing.allocator);
+    defer std.testing.allocator.free(moved);
+    try std.testing.expect(std.mem.indexOf(u8, moved, "2 0 0\n") != null);
+}
+
+test "panel next and previous stay in the current workspace" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expect((try parseLine("panel next", &buf)).layout == .cycle_panel);
+    try std.testing.expect((try parseLine("panel previous", &buf)).layout.cycle_panel == .previous);
+    try std.testing.expect((try parseLine("workspace next", &buf)).layout == .cycle_workspace);
+    try std.testing.expect((try parseLine("workspace previous", &buf)).layout.cycle_workspace == .previous);
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try applyLine(&session, "panel add --name Firefox");
+    try applyLine(&session, "panel add --name Terminal");
+    try applyLine(&session, "tabs place --edge left --name Terminal");
+    try applyLine(&session, "panel add --name Save --float");
+
+    var columns = try writeList(&session, screen, false, std.testing.allocator);
+    try std.testing.expectEqualStrings("Save", focusedTitle(columns).?);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "panel next");
+    columns = try writeList(&session, screen, false, std.testing.allocator);
+    try std.testing.expectEqualStrings("Firefox", focusedTitle(columns).?);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "panel previous");
+    columns = try writeList(&session, screen, false, std.testing.allocator);
+    try std.testing.expectEqualStrings("Save", focusedTitle(columns).?);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "panel previous");
+    columns = try writeList(&session, screen, false, std.testing.allocator);
+    try std.testing.expectEqualStrings("Terminal", focusedTitle(columns).?);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "workspace use --id 2");
+    try applyLine(&session, "panel add --name Notes");
+    try applyLine(&session, "workspace use --id 1");
+    try applyLine(&session, "panel next");
+    columns = try writeList(&session, screen, false, std.testing.allocator);
+    const focused = focusedTitle(columns).?;
+    try std.testing.expect(!std.mem.eql(u8, focused, "Notes"));
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "workspace use --id 3");
+    try std.testing.expectError(error.NoFocusedWindow, applyLine(&session, "panel next"));
+}
+
+test "workspace next and previous wrap by id" {
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try applyLine(&session, "workspace use --id 2");
+    try applyLine(&session, "workspace use --id 4");
+    try applyLine(&session, "workspace previous");
+    var columns = try writeWorkspaces(&session, false, std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "2 1 0\n") != null);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "workspace next");
+    columns = try writeWorkspaces(&session, false, std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "4 1 0\n") != null);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "workspace next");
+    columns = try writeWorkspaces(&session, false, std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "1 1 0\n") != null);
+    std.testing.allocator.free(columns);
+
+    try applyLine(&session, "workspace previous");
+    columns = try writeWorkspaces(&session, false, std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "4 1 0\n") != null);
+    std.testing.allocator.free(columns);
 }

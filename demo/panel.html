@@ -170,7 +170,7 @@
     function emptyModel() {
       return {
         focused: -1, undo: 0, tabs: 0, maximized: -1,
-        collapsed: false, pane: false, bar: 28, frames: [], placements: []
+        collapsed: false, pane: false, bar: 28, workspace: 1, frames: [], placements: []
       };
     }
 
@@ -273,6 +273,7 @@
           next.collapsed = p[5] === "1";
           next.pane = p[6] === "1";
           next.bar = Number(p[7]);
+          next.workspace = p.length > 8 ? Number(p[8]) : 1;
         } else if (line.startsWith("F ")) {
           const frame = parseF(line);
           if (!frame) continue;
@@ -508,6 +509,7 @@
       stage.dataset.collapsed = model.collapsed ? "1" : "0";
       stage.dataset.maximized = model.maximized >= 0 ? "1" : "0";
       stage.dataset.undo = String(model.undo);
+      stage.dataset.workspace = String(model.workspace);
       stage.dataset.panes = String(new Set(model.frames.map((item) => item.pane)).size);
       let tabCount = 0;
       for (const item of model.frames) tabCount += item.tabs.length;
@@ -540,7 +542,7 @@
 
     function describe() {
       const focused = focusedTab();
-      if (!focused) return "Empty desk.";
+      if (!focused) return "Empty desk. workspace " + model.workspace;
       const frame = focusedFrame();
       const bits = [focused.title];
       if (focused.pin) bits.push("pinned");
@@ -550,6 +552,7 @@
         bits.push(frame.label === "vertical-text" ? "vertical text" : frame.label);
         if (frame.collapsed) bits.push("collapsed");
       }
+      bits.push("workspace " + model.workspace);
       return bits.join(" · ");
     }
 
@@ -632,6 +635,18 @@
     document.getElementById("maximize").addEventListener("click", () => run(model.maximized >= 0 ? "panel restore" : "panel maximize"));
     document.getElementById("undo").addEventListener("click", () => run("undo"));
     document.getElementById("close").addEventListener("click", () => run("panel close"));
+    window.riverRun = run;
+    window.addEventListener("keydown", (event) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      let command = "";
+      if (event.key === "Tab") command = event.shiftKey ? "panel previous" : "panel next";
+      else if (event.key === "ArrowUp") command = "workspace previous";
+      else if (event.key === "ArrowDown") command = "workspace next";
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      run(command);
+    }, true);
 
     async function boot() {
       if (WASM_B64.length < 100) {
