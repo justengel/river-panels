@@ -146,7 +146,7 @@ A few facts stop at the protocol, and this slice leaves them there:
 
 `src/chrome.zig` is the tab chrome a River session would draw. It reads the layout engine. One `shell` line is a bar, with its edge, rectangle, label mode, and name direction. `tab` lines are the slots inside that bar. `content` is the rectangle the bars leave for the window. A pane can have a bar on more than one edge, including all four. The label mode is `name`, `icon`, or `vertical-text`, and names run `horizontal` or `vertical`.
 
-The bar's x and y are the `set_position` a `river_shell_surface_v1` node would get. The width and height are the buffer that session would commit. Creating the surface needs a `wl_surface`, and committing the buffer needs a display, so this slice does not call `get_shell_surface` or `sync_next_commit`.
+The bar's x and y are the `set_position` of its `river_shell_surface_v1` node. The width and height are the buffer committed on the render sequence. Tab slots are painted into that buffer. The content rectangle is the window, not another surface.
 
 Alt+Tab and Shift+Alt+Tab are Tab with mod1, and Tab with shift and mod1. They apply `panel next` and `panel previous`. Alt+Down and Alt+Up are Down and Up with mod1. They apply `workspace next` and `workspace previous`. A press cycles. A release of the same key does not.
 
@@ -162,7 +162,7 @@ The connection here is a fixture, one event per line. `examples/session.fixture`
 
 A line may also be `key <keysym> <modifiers> press`, `close <id>`, or `command` followed by a layout command. A pinned close prints `refused` and the session continues.
 
-When `WAYLAND_DISPLAY` is set and no fixture is given, the same process speaks `river-window-management-v1` on the Wayland socket: it binds the manager and the xkb bindings, admits each window, and writes the proposals and the four keys. `--fixture` still reads the line connection, including when a display name is set. A shell surface needs a `wl_surface` and a buffer, so the socket path does not send `get_shell_surface`. The fixture path still prints the shell geometry. A live copy of one window and a zero-size collapsed window stay where the earlier slices left them.
+When `WAYLAND_DISPLAY` is set and no fixture is given, the same process speaks `river-window-management-v1` on the Wayland socket. It admits each window, writes the proposals and the four keys, and on a render sequence creates one shell surface per tab bar. The bar's node is positioned at the shell rectangle, and the committed buffer is that rectangle, with the tab slots painted into it. `--fixture` still reads the line connection, including when a display name is set, and still prints the shell geometry. A live copy of one window and a zero-size collapsed window stay where the earlier slices left them.
 
 This machine has no `river` package and no `river` binary, so a nested River was not started.
 
