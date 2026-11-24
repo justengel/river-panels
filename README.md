@@ -126,7 +126,7 @@ The first line runs the tests. The second prints the desk described in `examples
 - `propose_dimensions` is the content size, and it is sent only in a manage sequence. A hidden tab still gets that size.
 - `set_position` is the content origin, in the output's global coordinates.
 - `hide` and `show` follow `Placement.visible`. A tab that is not selected is hidden. A window on another workspace is hidden.
-- A window whose parent is known before the first manage sequence is a dialog. The layout engine floats it over the parent, and the adapter asks for `place_above` so it draws above that parent.
+- A window whose parent is known before the first manage sequence is a dialog. The layout engine floats it over the parent, and the adapter asks for `place_above` so it draws above that parent. `panel float` asks for `place_top`, so that window draws above the tiled windows.
 - `focus` names the layout's focused window, during manage only.
 - Pin is enforced by the layout engine. `requestClose` on a pinned window, or on the parent of a pinned dialog, returns the pin error and the next manage sequence contains no `close` for it.
 

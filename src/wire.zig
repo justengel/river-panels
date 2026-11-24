@@ -39,6 +39,7 @@ const op_hide: u16 = 4;
 const op_show: u16 = 5;
 const op_close: u16 = 1;
 const op_set_position: u16 = 1;
+const op_place_top: u16 = 2;
 const op_place_above: u16 = 4;
 const op_focus: u16 = 1;
 const op_get_xkb: u16 = 1;
@@ -428,6 +429,11 @@ pub const Conn = struct {
             const window = try idOf(nextToken(&rest));
             const opcode: u16 = if (std.mem.eql(u8, word, "hide")) op_hide else op_show;
             const at = try begin(&self.out, self.gpa, window, opcode);
+            end(&self.out, at);
+        } else if (std.mem.eql(u8, word, "place_top")) {
+            const window = try idOf(nextToken(&rest));
+            const node = self.nodeOf(window) orelse return;
+            const at = try begin(&self.out, self.gpa, node, op_place_top);
             end(&self.out, at);
         } else if (std.mem.eql(u8, word, "place_above")) {
             const window = try idOf(nextToken(&rest));
@@ -1143,6 +1149,42 @@ test "a dialog is placed above its parent node" {
         index = item.next;
     }
     try std.testing.expect(placed);
+}
+
+test "a floated window is placed on top" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    var again: std.ArrayList(u8) = .empty;
+    defer again.deinit(std.testing.allocator);
+    const follow = try server(&again, std.testing.allocator, 4, op_manage_start);
+    end(&again, follow);
+    try conn.push(again.items);
+
+    var node: ?u32 = null;
+    var topped = false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == 11 and item.view.opcode == op_get_node and item.view.body.len >= 4) {
+            node = std.mem.readInt(u32, item.view.body[0..4], .little);
+        }
+        if (node != null and item.view.object == node.? and item.view.opcode == op_place_top and item.view.body.len == 0) {
+            topped = true;
+        }
+        index = item.next;
+    }
+    try std.testing.expect(topped);
 }
 
 test "display errors and an unavailable manager stop the codec" {

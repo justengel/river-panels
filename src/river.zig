@@ -188,6 +188,8 @@ pub const Adapter = struct {
                 if (self.indexOf(above) != null) {
                     try self.write("place_above {d} {d}\n", .{ protocol, above });
                 }
+            } else if (placed) |p| {
+                if (p.visible and p.floating) try self.write("place_top {d}\n", .{protocol});
             }
             // Keyboard focus follows the layout when that window is in this
             // arrangement. A window on another workspace is hidden, so focus
@@ -374,6 +376,28 @@ test "a dialog floats over its parent" {
         \\show 12
         \\place_above 12 10
         \\focus 12
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a floated window is placed above the tiled windows" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\set_position 10 0 28
+        \\show 10
+        \\propose_dimensions 11 480 320
+        \\set_position 11 80 60
+        \\show 11
+        \\place_top 11
+        \\focus 11
         \\manage_finish
         \\
     , adapter.proposals());
