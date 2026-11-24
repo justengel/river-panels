@@ -5,9 +5,11 @@
 //! `runWayland` is the socket hook `river-panels session` uses when
 //! `WAYLAND_DISPLAY` is set.
 //!
-//! A shell surface still needs a `wl_surface` and a buffer. This file does
-//! not allocate one, so it does not send `get_shell_surface`. The fixture
-//! path still prints the shell geometry.
+//! A bar is one `wl_surface` with the `river_shell_surface_v1` role. Its
+//! node is `set_position`ed to the shell rectangle, and the buffer is that
+//! rectangle. Tab slots are painted into the buffer. The content rectangle
+//! stays a window, not a second surface. The fixture path still prints the
+//! shell geometry.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -38,8 +40,50 @@ const op_get_xkb: u16 = 1;
 const op_enable: u16 = 2;
 const manager_version: u32 = 7;
 const xkb_version: u32 = 3;
+const op_create_surface: u16 = 0;
+const op_create_pool: u16 = 0;
+const op_create_buffer: u16 = 0;
+const op_shell_node: u16 = 1;
+const op_attach: u16 = 1;
+const op_damage: u16 = 2;
+const op_shell_sync: u16 = 2;
+const op_commit: u16 = 6;
+const shm_argb8888: u32 = 0;
+const color_idle: u32 = 0xFF2C2C2C;
+const color_selected: u32 = 0xFFE6E6E6;
+const color_icon: u32 = 0xFF3D7A5A;
 
 const NodeSlot = struct { window: u32, node: u32 };
+const OutFd = struct { at: usize, len: usize, fd: i32 };
+const Map = struct { ptr: [*]u8, len: usize, fd: i32 };
+const Slot = struct { x: i32, y: i32, width: u32, height: u32, selected: bool };
+const BarSpec = struct {
+    pane: u32 = 0,
+    edge: [8]u8 = @splat(0),
+    edge_len: u8 = 0,
+    label: [16]u8 = @splat(0),
+    label_len: u8 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    slots: std.ArrayList(Slot) = .empty,
+};
+const Bar = struct {
+    pane: u32,
+    edge: [8]u8 = @splat(0),
+    edge_len: u8 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    surface: u32,
+    shell: u32,
+    node: u32,
+    pixels: []u32,
+    placed: bool = false,
+    seen: bool = false,
+};
 const KeySlot = struct { id: u32, keysym: u32, modifiers: u32 };
 const OutputSlot = struct {
     id: u32,
@@ -69,6 +113,11 @@ pub const Conn = struct {
     output: ?OutputSlot = null,
     bindings_sent: bool = false,
     finished: bool = false,
+    compositor: u32 = 0,
+    shm: u32 = 0,
+    bars: std.ArrayList(Bar) = .empty,
+    maps: std.ArrayList(Map) = .empty,
+    out_fds: std.ArrayList(OutFd) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) !Conn {
         return .{
@@ -78,6 +127,14 @@ pub const Conn = struct {
     }
 
     pub fn deinit(self: *Conn) void {
+        for (self.bars.items) |bar| self.gpa.free(bar.pixels);
+        self.bars.deinit(self.gpa);
+        for (self.maps.items) |map| {
+            _ = linux.munmap(map.ptr, map.len);
+            _ = linux.close(map.fd);
+        }
+        self.maps.deinit(self.gpa);
+        self.out_fds.deinit(self.gpa);
         self.inbox.deinit(self.gpa);
         self.out.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
@@ -160,6 +217,10 @@ pub const Conn = struct {
         } else if (std.mem.eql(u8, interface, "river_xkb_bindings_v1")) {
             const use = @min(version, xkb_version);
             self.xkb = try self.bind(name, interface, use);
+        } else if (std.mem.eql(u8, interface, "wl_compositor")) {
+            self.compositor = try self.bind(name, interface, @min(version, 4));
+        } else if (std.mem.eql(u8, interface, "wl_shm")) {
+            self.shm = try self.bind(name, interface, @min(version, 1));
         }
     }
 
@@ -339,6 +400,7 @@ pub const Conn = struct {
             const at = try begin(&self.out, self.gpa, self.manager, op_manage_finish);
             end(&self.out, at);
         } else if (std.mem.eql(u8, word, "render_finish")) {
+            try self.paintBars();
             const at = try begin(&self.out, self.gpa, self.manager, op_render_finish);
             end(&self.out, at);
         }
@@ -370,6 +432,167 @@ pub const Conn = struct {
         for (self.keys.items) |slot| if (slot.id == id) return slot;
         return null;
     }
+
+    pub fn barPixel(self: *const Conn, x: u32, y: u32) ?u32 {
+        if (self.bars.items.len == 0) return null;
+        const bar = self.bars.items[0];
+        if (x >= bar.width or y >= bar.height) return null;
+        return bar.pixels[y * bar.width + x];
+    }
+
+    pub fn flush(self: *Conn, socket: linux.fd_t, sent: *usize) !void {
+        var fd_index: usize = 0;
+        while (fd_index < self.out_fds.items.len and self.out_fds.items[fd_index].at < sent.*) {
+            fd_index += 1;
+        }
+        while (sent.* < self.out.items.len) {
+            if (fd_index < self.out_fds.items.len and self.out_fds.items[fd_index].at == sent.*) {
+                const item = self.out_fds.items[fd_index];
+                try writeWithFd(socket, self.out.items[item.at .. item.at + item.len], item.fd);
+                sent.* += item.len;
+                fd_index += 1;
+            } else {
+                const stop = if (fd_index < self.out_fds.items.len) self.out_fds.items[fd_index].at else self.out.items.len;
+                try writeAll(socket, self.out.items[sent.*..stop]);
+                sent.* = stop;
+            }
+        }
+    }
+
+    fn paintBars(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0) return;
+        const output = self.adapter.output orelse return;
+        const text = try chrome.writeShell(&self.adapter.session, output, self.adapter.origin_x, self.adapter.origin_y, self.gpa);
+        defer self.gpa.free(text);
+        var specs: std.ArrayList(BarSpec) = .empty;
+        defer {
+            for (specs.items) |*spec| spec.slots.deinit(self.gpa);
+            specs.deinit(self.gpa);
+        }
+        try parseBars(self.gpa, text, &specs);
+        for (self.bars.items) |*bar| bar.seen = false;
+        for (specs.items) |*spec| {
+            if (spec.width == 0 or spec.height == 0) continue;
+            const slot = try self.barFor(spec);
+            const moved = slot.x != spec.x or slot.y != spec.y or !slot.placed;
+            slot.x = spec.x;
+            slot.y = spec.y;
+            slot.seen = true;
+            if (moved) {
+                const at = try begin(&self.out, self.gpa, slot.node, op_set_position);
+                try putI32(&self.out, self.gpa, spec.x);
+                try putI32(&self.out, self.gpa, spec.y);
+                end(&self.out, at);
+                slot.placed = true;
+            }
+            const painted = try paintSlots(self.gpa, spec);
+            const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
+            if (same) {
+                self.gpa.free(painted);
+                continue;
+            }
+            try self.commitBar(slot, spec.width, spec.height, painted);
+        }
+        var index: usize = 0;
+        while (index < self.bars.items.len) {
+            if (self.bars.items[index].seen) {
+                index += 1;
+                continue;
+            }
+            const gone = self.bars.items[index];
+            try self.destroyObject(gone.node);
+            try self.destroyObject(gone.shell);
+            try self.destroyObject(gone.surface);
+            self.gpa.free(gone.pixels);
+            _ = self.bars.orderedRemove(index);
+        }
+    }
+
+    fn barFor(self: *Conn, spec: *const BarSpec) !*Bar {
+        for (self.bars.items) |*bar| {
+            if (bar.pane == spec.pane and std.mem.eql(u8, bar.edge[0..bar.edge_len], spec.edge[0..spec.edge_len])) return bar;
+        }
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        try self.bars.append(self.gpa, .{
+            .pane = spec.pane,
+            .edge = spec.edge,
+            .edge_len = spec.edge_len,
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        });
+        return &self.bars.items[self.bars.items.len - 1];
+    }
+
+    fn commitBar(self: *Conn, slot: *Bar, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-bar", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, slot.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, slot.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, slot.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, slot.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(slot.pixels);
+        slot.pixels = painted;
+        slot.width = width;
+        slot.height = height;
+    }
+
+    fn destroyObject(self: *Conn, id: u32) !void {
+        const at = try begin(&self.out, self.gpa, id, 0);
+        end(&self.out, at);
+    }
 };
 
 pub fn socketPath(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const u8) ![]u8 {
@@ -399,8 +622,7 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     defer conn.deinit();
     try conn.start();
     var sent: usize = 0;
-    try writeAll(fd, conn.out.items);
-    sent = conn.out.items.len;
+    try conn.flush(fd, &sent);
 
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -408,10 +630,7 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
         if (linux.errno(n) != .SUCCESS) return error.Socket;
         if (n == 0) return;
         try conn.push(buf[0..n]);
-        if (conn.out.items.len > sent) {
-            try writeAll(fd, conn.out.items[sent..]);
-            sent = conn.out.items.len;
-        }
+        if (conn.out.items.len > sent) try conn.flush(fd, &sent);
         if (conn.finished) return;
     }
 }
@@ -423,6 +642,107 @@ fn writeAll(fd: linux.fd_t, bytes: []const u8) !void {
         if (linux.errno(n) != .SUCCESS) return error.Socket;
         if (n == 0) return error.Socket;
         off += n;
+    }
+}
+
+fn cmsgAlign(len: usize) usize {
+    const align_to: usize = linux.cmsg_align;
+    return (len + align_to - 1) & ~(align_to - 1);
+}
+
+fn writeWithFd(socket: linux.fd_t, bytes: []const u8, file: i32) !void {
+    var iov = std.posix.iovec_const{ .base = bytes.ptr, .len = bytes.len };
+    const header = cmsgAlign(@sizeOf(linux.cmsghdr));
+    const space = header + cmsgAlign(@sizeOf(i32));
+    var control: [32]u8 align(8) = undefined;
+    if (space > control.len) return error.Socket;
+    @memset(&control, 0);
+    const cmsg: *linux.cmsghdr = @ptrCast(@alignCast(&control));
+    cmsg.len = header + @sizeOf(i32);
+    cmsg.level = linux.SOL.SOCKET;
+    cmsg.type = 1;
+    const filed: [4]u8 = @bitCast(file);
+    @memcpy(control[header..][0..4], &filed);
+    var msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = @ptrCast(&iov),
+        .iovlen = 1,
+        .control = &control,
+        .controllen = space,
+        .flags = 0,
+    };
+    const n = linux.sendmsg(socket, &msg, 0);
+    if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.Socket;
+}
+
+fn parseBars(gpa: std.mem.Allocator, text: []const u8, specs: *std.ArrayList(BarSpec)) !void {
+    var cursor: usize = 0;
+    while (cursor < text.len) {
+        const end_at = std.mem.findScalarPos(u8, text, cursor, '\n') orelse text.len;
+        const line = text[cursor..end_at];
+        cursor = end_at + 1;
+        if (line.len == 0) continue;
+        var rest = line;
+        const word = nextToken(&rest);
+        if (std.mem.eql(u8, word, "shell")) {
+            var spec = BarSpec{};
+            spec.pane = try idOf(nextToken(&rest));
+            spec.edge_len = copyWord(nextToken(&rest), &spec.edge);
+            spec.x = try signed(nextToken(&rest));
+            spec.y = try signed(nextToken(&rest));
+            spec.width = try idOf(nextToken(&rest));
+            spec.height = try idOf(nextToken(&rest));
+            spec.label_len = copyWord(nextToken(&rest), &spec.label);
+            try specs.append(gpa, spec);
+        } else if (std.mem.eql(u8, word, "tab")) {
+            if (specs.items.len == 0) continue;
+            _ = nextToken(&rest);
+            _ = nextToken(&rest);
+            _ = nextToken(&rest);
+            const slot = Slot{
+                .x = try signed(nextToken(&rest)),
+                .y = try signed(nextToken(&rest)),
+                .width = try idOf(nextToken(&rest)),
+                .height = try idOf(nextToken(&rest)),
+                .selected = std.mem.eql(u8, nextToken(&rest), "1"),
+            };
+            try specs.items[specs.items.len - 1].slots.append(gpa, slot);
+        }
+    }
+}
+
+fn copyWord(word: []const u8, dest: []u8) u8 {
+    const len = @min(word.len, dest.len);
+    @memcpy(dest[0..len], word[0..len]);
+    return @intCast(len);
+}
+
+fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec) ![]u32 {
+    const count = try std.math.mul(u32, spec.width, spec.height);
+    const pixels = try gpa.alloc(u32, count);
+    @memset(pixels, color_idle);
+    for (spec.slots.items) |slot| {
+        const color: u32 = if (slot.selected) color_selected else color_idle;
+        fillRect(pixels, spec, slot.x - spec.x, slot.y - spec.y, slot.width, slot.height, color);
+        if (std.mem.eql(u8, spec.label[0..spec.label_len], "icon")) {
+            fillRect(pixels, spec, slot.x - spec.x, slot.y - spec.y, 8, 8, color_icon);
+        }
+    }
+    return pixels;
+}
+
+fn fillRect(pixels: []u32, spec: *const BarSpec, x: i32, y: i32, width: u32, height: u32, color: u32) void {
+    var row: u32 = 0;
+    while (row < height) : (row += 1) {
+        const py = y + @as(i32, @intCast(row));
+        if (py < 0 or py >= spec.height) continue;
+        var col: u32 = 0;
+        while (col < width) : (col += 1) {
+            const px = x + @as(i32, @intCast(col));
+            if (px < 0 or px >= spec.width) continue;
+            pixels[@as(u32, @intCast(py)) * spec.width + @as(u32, @intCast(px))] = color;
+        }
     }
 }
 
@@ -573,7 +893,7 @@ test "two windows become propose, position, hide, and show" {
     var proposed_terminal = false;
     var hid = false;
     var showed = false;
-    var positioned = false;
+    var saw_position = false;
     var focused = false;
     var finished = false;
     var enabled: usize = 0;
@@ -594,7 +914,7 @@ test "two windows become propose, position, hide, and show" {
         if (item.view.object == 11 and item.view.opcode == op_show) showed = true;
         if (item.view.opcode == op_set_position and body.len >= 8) {
             const y = std.mem.readInt(i32, body[4..8], .little);
-            if (y == 28) positioned = true;
+            if (y == 28) saw_position = true;
         }
         if (item.view.object == 30 and item.view.opcode == op_focus and body.len >= 4) {
             focused = std.mem.readInt(u32, body[0..4], .little) == 11;
@@ -603,7 +923,7 @@ test "two windows become propose, position, hide, and show" {
         if (item.view.opcode == op_enable and item.view.body.len == 0 and item.view.object != 4) enabled += 1;
         index = item.next;
     }
-    try std.testing.expect(proposed_firefox and proposed_terminal and hid and showed and positioned and focused and finished);
+    try std.testing.expect(proposed_firefox and proposed_terminal and hid and showed and saw_position and focused and finished);
     try std.testing.expectEqual(@as(usize, 4), enabled);
     const focused_id = conn.adapter.session.focusedId().?;
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused_id).?);
@@ -738,6 +1058,299 @@ test "finished ends the connection" {
     try std.testing.expect(conn.finished);
 }
 
+test "a render commits one shell surface for the top bar" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), shell.count);
+    try std.testing.expect(positioned(&conn, shell.node, 0, 0));
+    try std.testing.expectEqual(@as(usize, 1), bufferCount(&conn, 800, 28, 800 * 4));
+    try std.testing.expectEqual(@as(usize, 0), bufferCount(&conn, 800, 572, 800 * 4));
+    try std.testing.expectEqual(@as(usize, 0), zeroBuffers(&conn));
+    try std.testing.expect(commitFollowsSync(&conn, shell.shell, shell.surface));
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(400, 0).?);
+}
+
+test "a second bar is its own shell surface" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try conn.adapter.session.apply(.{ .place_tab = .{ .target = .{ .title = "Terminal" }, .edge = .left } });
+
+    var render_bytes: std.ArrayList(u8) = .empty;
+    defer render_bytes.deinit(std.testing.allocator);
+    const render = try server(&render_bytes, std.testing.allocator, 4, op_render_start);
+    end(&render_bytes, render);
+    try conn.push(render_bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 2), shell.count);
+    try std.testing.expect(hasPosition(&conn, 0, 0));
+    try std.testing.expect(hasPosition(&conn, 0, 28));
+    try std.testing.expectEqual(@as(usize, 1), bufferCount(&conn, 800, 28, 800 * 4));
+    try std.testing.expectEqual(@as(usize, 1), bufferCount(&conn, 28, 572, 28 * 4));
+}
+
+test "a collapsed pane does not commit a zero-size buffer" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try conn.adapter.session.apply(.{ .collapse = .{ .title = "Terminal" } });
+
+    var render_bytes: std.ArrayList(u8) = .empty;
+    defer render_bytes.deinit(std.testing.allocator);
+    const render = try server(&render_bytes, std.testing.allocator, 4, op_render_start);
+    end(&render_bytes, render);
+    try conn.push(render_bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), shell.count);
+    try std.testing.expectEqual(@as(usize, 1), bufferCount(&conn, 800, 28, 800 * 4));
+    try std.testing.expectEqual(@as(usize, 0), zeroBuffers(&conn));
+    try std.testing.expectEqual(@as(usize, 0), zeroProposals(&conn));
+}
+
+test "the shell position includes the output origin" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAt(&bytes, 100, 40);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try std.testing.expect(hasPosition(&conn, 100, 40));
+}
+
+test "a second render does not create a second shell for the same bar" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), shell.count);
+}
+
+test "the pool fd arrives with the create_pool message" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    var pair: [2]linux.fd_t = undefined;
+    const opened = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair);
+    try std.testing.expect(linux.errno(opened) == .SUCCESS);
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+    var sent: usize = 0;
+    try conn.flush(pair[0], &sent);
+
+    var got: usize = 0;
+    var received: ?i32 = null;
+    var storage: [16384]u8 = undefined;
+    while (got < sent) {
+        var control: [128]u8 align(8) = undefined;
+        var iov = std.posix.iovec{ .base = storage[got..].ptr, .len = storage.len - got };
+        var msg = linux.msghdr{
+            .name = null,
+            .namelen = 0,
+            .iov = @ptrCast(&iov),
+            .iovlen = 1,
+            .control = &control,
+            .controllen = control.len,
+            .flags = 0,
+        };
+        const n = linux.recvmsg(pair[1], &msg, 0);
+        try std.testing.expect(linux.errno(n) == .SUCCESS);
+        if (n == 0) break;
+        got += n;
+        if (msg.controllen >= @sizeOf(linux.cmsghdr)) {
+            const hdr: *const linux.cmsghdr = @ptrCast(@alignCast(&control));
+            if (hdr.level == linux.SOL.SOCKET and hdr.type == 1 and hdr.len >= cmsgAlign(@sizeOf(linux.cmsghdr)) + 4) {
+                const at = cmsgAlign(@sizeOf(linux.cmsghdr));
+                received = @bitCast(control[at..][0..4].*);
+            }
+        }
+    }
+    try std.testing.expectEqual(sent, got);
+    const file = received orelse return error.TestExpectedEqual;
+    defer _ = linux.close(file);
+    const size = linux.lseek(file, 0, 2);
+    try std.testing.expect(linux.errno(size) == .SUCCESS);
+    try std.testing.expectEqual(@as(u64, 800 * 28 * 4), size);
+}
+
+const FoundShell = struct { count: usize, shell: u32, surface: u32, node: u32 };
+
+fn shellSurface(conn: *const Conn, manager: u32) ?FoundShell {
+    var found: ?FoundShell = null;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == manager and item.view.opcode == op_get_shell and item.view.body.len >= 8) {
+            const shell = std.mem.readInt(u32, item.view.body[0..4], .little);
+            const surface = std.mem.readInt(u32, item.view.body[4..8], .little);
+            const node = nodeFor(conn, shell);
+            if (found == null) {
+                found = .{ .count = 1, .shell = shell, .surface = surface, .node = node };
+            } else {
+                found.?.count += 1;
+            }
+        }
+        index = item.next;
+    }
+    return found;
+}
+
+fn nodeFor(conn: *const Conn, shell: u32) u32 {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == shell and item.view.opcode == 1 and item.view.body.len >= 4) {
+            return std.mem.readInt(u32, item.view.body[0..4], .little);
+        }
+        index = item.next;
+    }
+    return 0;
+}
+
+fn positioned(conn: *const Conn, node: u32, x: i32, y: i32) bool {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == node and item.view.opcode == op_set_position and item.view.body.len >= 8) {
+            const px = std.mem.readInt(i32, item.view.body[0..4], .little);
+            const py = std.mem.readInt(i32, item.view.body[4..8], .little);
+            if (px == x and py == y) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn hasPosition(conn: *const Conn, x: i32, y: i32) bool {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == op_set_position and item.view.body.len >= 8) {
+            const px = std.mem.readInt(i32, item.view.body[0..4], .little);
+            const py = std.mem.readInt(i32, item.view.body[4..8], .little);
+            if (px == x and py == y) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn bufferCount(conn: *const Conn, width: i32, height: i32, stride: i32) usize {
+    var count: usize = 0;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == 0 and item.view.body.len >= 24) {
+            const w = std.mem.readInt(i32, item.view.body[8..12], .little);
+            const h = std.mem.readInt(i32, item.view.body[12..16], .little);
+            const step = std.mem.readInt(i32, item.view.body[16..20], .little);
+            const format = std.mem.readInt(u32, item.view.body[20..24], .little);
+            if (w == width and h == height and step == stride and format == 0) count += 1;
+        }
+        index = item.next;
+    }
+    return count;
+}
+
+fn zeroBuffers(conn: *const Conn) usize {
+    var count: usize = 0;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == 0 and item.view.body.len >= 24) {
+            const w = std.mem.readInt(i32, item.view.body[8..12], .little);
+            const h = std.mem.readInt(i32, item.view.body[12..16], .little);
+            if (w <= 0 or h <= 0) count += 1;
+        }
+        index = item.next;
+    }
+    return count;
+}
+
+fn zeroProposals(conn: *const Conn) usize {
+    var count: usize = 0;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == op_propose and item.view.body.len >= 8) {
+            const w = std.mem.readInt(i32, item.view.body[0..4], .little);
+            const h = std.mem.readInt(i32, item.view.body[4..8], .little);
+            if (w == 0 or h == 0) count += 1;
+        }
+        index = item.next;
+    }
+    return count;
+}
+
+fn commitFollowsSync(conn: *const Conn, shell: u32, surface: u32) bool {
+    var synced = false;
+    var committed = false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == shell and item.view.opcode == 2 and item.view.body.len == 0) synced = true;
+        if (synced and item.view.object == surface and item.view.opcode == 6) committed = true;
+        if (committed and item.view.object == conn.manager and item.view.opcode == op_render_finish) return true;
+        index = item.next;
+    }
+    return false;
+}
+
 test "the display path is the runtime directory plus the name" {
     const joined = try socketPath(std.testing.allocator, "wayland-1", "/run/user/1000");
     defer std.testing.allocator.free(joined);
@@ -746,6 +1359,40 @@ test "the display path is the runtime directory plus the name" {
     defer std.testing.allocator.free(absolute);
     try std.testing.expectEqualStrings("/tmp/wayland-0", absolute);
     try std.testing.expectError(error.NoRuntimeDir, socketPath(std.testing.allocator, "wayland-0", null));
+}
+
+fn compositorGlobals(out: *std.ArrayList(u8)) !void {
+    const gpa = std.testing.allocator;
+    const compositor = try server(out, gpa, 2, 0);
+    try putU32(out, gpa, 3);
+    try putString(out, gpa, "wl_compositor");
+    try putU32(out, gpa, 4);
+    end(out, compositor);
+    const shm = try server(out, gpa, 2, 0);
+    try putU32(out, gpa, 4);
+    try putString(out, gpa, "wl_shm");
+    try putU32(out, gpa, 1);
+    end(out, shm);
+}
+
+fn outputAt(out: *std.ArrayList(u8), x: i32, y: i32) !void {
+    const gpa = std.testing.allocator;
+    const output = try server(out, gpa, 4, op_output_event);
+    try putU32(out, gpa, 20);
+    end(out, output);
+    const position = try server(out, gpa, 20, 2);
+    try putI32(out, gpa, x);
+    try putI32(out, gpa, y);
+    end(out, position);
+    const dimensions = try server(out, gpa, 20, 3);
+    try putI32(out, gpa, 800);
+    try putI32(out, gpa, 600);
+    end(out, dimensions);
+    const seat = try server(out, gpa, 4, op_seat_event);
+    try putU32(out, gpa, 30);
+    end(out, seat);
+    try oneWindow(out, 10, "Firefox");
+    try oneWindow(out, 11, "Terminal");
 }
 
 fn globals(out: *std.ArrayList(u8)) !void {

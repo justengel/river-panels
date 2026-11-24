@@ -5,10 +5,8 @@
 //! the four session keys onto the commands that already exist.
 //!
 //! A `river_shell_surface_v1` is positioned with its node's `set_position`
-//! and sized by the buffer the session commits. Creating that surface needs
-//! a `wl_surface`, and committing the buffer needs a display. The geometry
-//! here is that position and that buffer size. Nothing in this file opens
-//! a socket, attaches a buffer, or calls `sync_next_commit`.
+//! and sized by the buffer the session commits. This file is that geometry.
+//! The Wayland messages are in `wire.zig`. Nothing here opens a socket.
 //!
 //! One window still has one position. A second live copy is not drawn.
 //! A collapsed pane's content rectangle is empty. The window adapter keeps
