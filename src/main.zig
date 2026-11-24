@@ -205,6 +205,7 @@ fn writeUsage(io: std.Io) !void {
         \\panel focus --name NAME
         \\panel float [--name NAME] [--x N --y N --width N --height N]
         \\panel move --workspace ID [--name NAME]
+        \\panel move --pane focused [--name NAME]
         \\split --direction up|down|left|right
         \\tabs place --edge top|bottom|left|right [--name NAME]
         \\tabs label --mode name|icon|vertical-text
