@@ -45,6 +45,10 @@ pub const Command = union(enum) {
         title: []const u8,
         icon: ?[]const u8 = null,
         parent: ?Target = null,
+        /// Tab edge on the focused pane. Null keeps the focused tab's edge.
+        edge: ?TabEdge = null,
+        /// This window floats. It does not change the new-window rule.
+        floating: bool = false,
     },
     close: Target,
     pin: Target,
@@ -70,6 +74,12 @@ pub const Command = union(enum) {
         ratio_bps: u16 = 5000,
     },
     change_edge: TabEdge,
+    /// Move one tiled window onto an edge of its pane. Other edges stay.
+    place_tab: struct {
+        target: Target,
+        edge: TabEdge,
+    },
+    focus_workspace: WorkspaceId,
     change_label_mode: LabelMode,
     change_name_orientation: NameOrientation,
     set_new_window_rule: NewWindowRule,
@@ -142,12 +152,14 @@ const Window = struct {
 };
 
 const Pane = struct {
-    edge: TabEdge = .top,
     label_mode: LabelMode = .name,
     name_orientation: NameOrientation = .horizontal,
     collapsed: bool = false,
-    tabs: std.ArrayList(WindowId) = .empty,
-    selected: u32 = 0,
+    /// Edge used when the pane has no tab yet.
+    preferred: TabEdge = .top,
+    /// One list per edge, in enum order: top, bottom, left, right.
+    bars: [4]std.ArrayList(WindowId) = .{ .empty, .empty, .empty, .empty },
+    selected: ?WindowId = null,
 };
 
 const Split = struct {
@@ -261,6 +273,10 @@ pub const Session = struct {
     }
 
     pub fn arrange(self: *const Session, output: Rect, gpa: std.mem.Allocator) !Arrangement {
+        return self.arrangeWorkspace(self.focused_workspace, output, gpa);
+    }
+
+    pub fn arrangeWorkspace(self: *const Session, ws_index: usize, output: Rect, gpa: std.mem.Allocator) !Arrangement {
         var placements: std.ArrayList(Placement) = .empty;
         errdefer placements.deinit(gpa);
         var built: std.ArrayList(BuiltFrame) = .empty;
@@ -268,7 +284,7 @@ pub const Session = struct {
         var tabs: std.ArrayList(WindowId) = .empty;
         errdefer tabs.deinit(gpa);
 
-        const ws = self.workspaces.items[self.focused_workspace];
+        const ws = self.workspaces.items[ws_index];
         if (ws.root) |root| {
             const area = rootArea(self.nodes.items[root].?, output);
             try self.layoutNode(root, area, &placements, &built, &tabs, gpa);
@@ -482,6 +498,112 @@ pub const Session = struct {
         return try allocating.toOwnedSlice();
     }
 
+    /// Columns or one JSON array. `name` is the last column so it can hold spaces.
+    pub fn writePanels(self: *const Session, output: Rect, json: bool, gpa: std.mem.Allocator) ![]u8 {
+        const Spot = struct { rect: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 } };
+        const spots = try gpa.alloc(Spot, self.windows.items.len);
+        defer gpa.free(spots);
+        for (spots) |*spot| spot.* = .{};
+        for (self.workspaces.items, 0..) |_, index| {
+            var arranged = try self.arrangeWorkspace(index, output, gpa);
+            defer arranged.deinit();
+            for (arranged.placements) |item| {
+                const slot = self.windowIndex(item.window) orelse continue;
+                spots[slot].rect = item.rect;
+            }
+        }
+
+        var order = try gpa.alloc(usize, self.windows.items.len);
+        defer gpa.free(order);
+        for (order, 0..) |*slot, index| slot.* = index;
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            var j = i;
+            while (j > 0 and self.windows.items[order[j - 1]].id > self.windows.items[order[j]].id) : (j -= 1) {
+                const tmp = order[j - 1];
+                order[j - 1] = order[j];
+                order[j] = tmp;
+            }
+        }
+
+        var allocating: std.Io.Writer.Allocating = .init(gpa);
+        errdefer allocating.deinit();
+        const writer = &allocating.writer;
+        if (json) {
+            try writer.writeByte('[');
+        } else {
+            try writer.writeAll("id workspace pane edge x y w h pinned collapsed floating focused name\n");
+        }
+        for (order, 0..) |index, row| {
+            const window = self.windows.items[index];
+            const rect = spots[index].rect;
+            const edge = self.windowEdge(window);
+            const pane = window.pane;
+            const collapsed = self.windowCollapsed(window);
+            const floating = window.pane == null;
+            const ws_index = self.workspaceIndex(window.workspace) orelse 0;
+            const focused = ws_index == self.focused_workspace and
+                self.workspaces.items[ws_index].focused_window == window.id;
+            if (json) {
+                if (row != 0) try writer.writeByte(',');
+                try writer.print("{{\"id\":{},\"workspace\":{},\"pane\":", .{ window.id, window.workspace });
+                if (pane) |id| try writer.print("{}", .{id}) else try writer.writeAll("null");
+                try writer.writeAll(",\"edge\":");
+                if (edge) |value| try writer.print("\"{s}\"", .{@tagName(value)}) else try writer.writeAll("null");
+                try writer.print(",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"pinned\":{s},\"collapsed\":{s},\"floating\":{s},\"focused\":{s},\"name\":", .{
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    if (window.pinned) "true" else "false",
+                    if (collapsed) "true" else "false",
+                    if (floating) "true" else "false",
+                    if (focused) "true" else "false",
+                });
+                try writeJsonString(writer, window.title);
+                try writer.writeByte('}');
+            } else {
+                try writer.print("{} {} ", .{ window.id, window.workspace });
+                if (pane) |id| try writer.print("{} ", .{id}) else try writer.writeAll("0 ");
+                if (edge) |value| try writer.print("{s} ", .{@tagName(value)}) else try writer.writeAll("- ");
+                try writer.print("{} {} {} {} {} {} {} {} ", .{
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    @intFromBool(window.pinned),
+                    @intFromBool(collapsed),
+                    @intFromBool(floating),
+                    @intFromBool(focused),
+                });
+                try writeColumnName(writer, window.title);
+                try writer.writeByte('\n');
+            }
+        }
+        if (json) try writer.writeAll("]\n");
+        return try allocating.toOwnedSlice();
+    }
+
+    fn windowCollapsed(self: *const Session, window: Window) bool {
+        if (window.pane) |pane_id| {
+            const node = self.nodes.items[pane_id] orelse return window.collapsed;
+            return switch (node) {
+                .pane => |pane| pane.collapsed,
+                .split => window.collapsed,
+            };
+        }
+        return window.collapsed;
+    }
+
+    fn windowEdge(self: *const Session, window: Window) ?TabEdge {
+        const pane_id = window.pane orelse return null;
+        const node = self.nodes.items[pane_id] orelse return null;
+        return switch (node) {
+            .pane => |pane| edgeOf(pane, window.id),
+            .split => null,
+        };
+    }
+
     fn undo(self: *Session) !void {
         const snap = self.undo_stack.pop() orelse return error.NothingToUndo;
         self.restoreFrom(snap);
@@ -502,6 +624,8 @@ pub const Session = struct {
                 _ = try self.resolve(target);
             },
             .place => |spec| _ = try self.resolve(spec.target),
+            .place_tab => |spec| _ = try self.resolve(spec.target),
+            .focus_workspace => {},
             .retitle => |spec| _ = try self.resolve(spec.target),
             .set_icon => |spec| _ = try self.resolve(spec.target),
             .split, .change_edge, .change_label_mode, .change_name_orientation => {
@@ -529,10 +653,12 @@ pub const Session = struct {
             .maximize => |target| self.cmdMaximize(try self.resolve(target)),
             .unmaximize => self.workspaces.items[self.focused_workspace].maximized = null,
             .place => |spec| self.cmdPlace(try self.resolve(spec.target), spec.rect),
+            .place_tab => |spec| try self.cmdPlaceTab(try self.resolve(spec.target), spec.edge),
+            .focus_workspace => |id| try self.cmdFocusWorkspace(id),
             .retitle => |spec| try self.cmdRetitle(try self.resolve(spec.target), spec.title),
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
             .split => |spec| try self.cmdSplit(spec.toward, spec.ratio_bps),
-            .change_edge => |edge| self.focusedPane().?.edge = edge,
+            .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
@@ -548,9 +674,10 @@ pub const Session = struct {
         const id = try self.createWindow(spec.title, icon, parent);
         if (parent) |owner| {
             self.adoptDialog(id, owner);
-        } else switch (self.rule) {
-            .float => self.adoptFloat(id),
-            .tab, .split => try self.insertTiled(id),
+        } else if (spec.floating or self.rule == .float) {
+            self.adoptFloat(id);
+        } else {
+            try self.insertTiled(id, spec.edge);
         }
     }
 
@@ -607,9 +734,35 @@ pub const Session = struct {
 
     fn cmdSelect(self: *Session, index: usize) void {
         const pane_id = self.workspaces.items[self.focused_workspace].focused_pane.?;
-        self.paneMut(pane_id).selected = @intCast(index);
-        const id = self.paneMut(pane_id).tabs.items[index];
-        self.workspaces.items[self.focused_workspace].focused_window = id;
+        const id = self.tabAt(pane_id, index) orelse return;
+        self.focusWindow(id);
+    }
+
+    fn cmdChangeEdge(self: *Session, edge: TabEdge) !void {
+        const pane_id = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
+        var gathered: std.ArrayList(WindowId) = .empty;
+        defer gathered.deinit(self.gpa);
+        const pane = self.paneMut(pane_id);
+        for (&pane.bars) |*bar| {
+            try gathered.appendSlice(self.gpa, bar.items);
+            bar.clearRetainingCapacity();
+        }
+        try pane.bars[edgeSlot(edge)].appendSlice(self.gpa, gathered.items);
+        pane.preferred = edge;
+    }
+
+    fn cmdPlaceTab(self: *Session, id: WindowId, edge: TabEdge) !void {
+        const pane_id = self.at(id).?.pane orelse return error.NoFocusedPane;
+        if (edgeOf(self.paneMut(pane_id).*, id) == edge) {
+            self.focusWindow(id);
+            return;
+        }
+        self.removeFromBar(pane_id, id);
+        try self.addTab(pane_id, id, edge);
+    }
+
+    fn cmdFocusWorkspace(self: *Session, id: WorkspaceId) !void {
+        self.focused_workspace = try self.ensureWorkspace(id);
     }
 
     fn setPinned(self: *Session, id: WindowId, pinned: bool) void {
@@ -670,17 +823,17 @@ pub const Session = struct {
 
     /// An empty focused pane takes the window as its first tab. Otherwise the
     /// split rule cuts a sibling and puts the window there.
-    fn insertTiled(self: *Session, id: WindowId) !void {
+    fn insertTiled(self: *Session, id: WindowId, edge: ?TabEdge) !void {
         const ws_index = self.focused_workspace;
         if (self.workspaces.items[ws_index].focused_pane) |pane_id| {
             if (self.nodes.items[pane_id] != null and self.nodes.items[pane_id].? == .pane) {
                 const empty = self.tabCount(pane_id) == 0;
                 if (empty or self.rule != .split) {
-                    try self.addTab(pane_id, id);
+                    try self.addTab(pane_id, id, edge orelse self.defaultEdge(pane_id));
                     return;
                 }
                 const spawned = try self.splitPane(pane_id, self.split_toward, 5000);
-                try self.addTab(spawned, id);
+                try self.addTab(spawned, id, edge orelse .top);
                 return;
             }
         }
@@ -688,25 +841,24 @@ pub const Session = struct {
             const pane_id = try self.allocNode(.{ .pane = .{} });
             self.workspaces.items[ws_index].root = pane_id;
             self.workspaces.items[ws_index].focused_pane = pane_id;
-            try self.addTab(pane_id, id);
+            try self.addTab(pane_id, id, edge orelse .top);
             return;
         }
         const root = self.workspaces.items[ws_index].root.?;
         const pane_id = self.firstPane(root).?;
         if (self.rule == .split and self.tabCount(pane_id) > 0) {
             const spawned = try self.splitPane(pane_id, self.split_toward, 5000);
-            try self.addTab(spawned, id);
+            try self.addTab(spawned, id, edge orelse .top);
         } else {
-            try self.addTab(pane_id, id);
+            try self.addTab(pane_id, id, edge orelse self.defaultEdge(pane_id));
         }
     }
 
-    fn addTab(self: *Session, pane_id: NodeId, id: WindowId) !void {
+    fn addTab(self: *Session, pane_id: NodeId, id: WindowId, edge: TabEdge) !void {
         const ws_index = self.workspaceIndexOfPane(pane_id).?;
         const ws_id = self.workspaces.items[ws_index].id;
-        try self.paneMut(pane_id).tabs.append(self.gpa, id);
-        const len = self.paneMut(pane_id).tabs.items.len;
-        self.paneMut(pane_id).selected = @intCast(len - 1);
+        try self.paneMut(pane_id).bars[edgeSlot(edge)].append(self.gpa, id);
+        self.paneMut(pane_id).selected = id;
         const window = self.atMut(id);
         window.pane = pane_id;
         window.floating = false;
@@ -718,13 +870,13 @@ pub const Session = struct {
     }
 
     fn splitPane(self: *Session, pane_id: NodeId, toward: SplitToward, ratio_bps: u16) !NodeId {
-        const edge = self.paneMut(pane_id).edge;
         const label_mode = self.paneMut(pane_id).label_mode;
         const name_orientation = self.paneMut(pane_id).name_orientation;
+        const preferred = self.paneMut(pane_id).preferred;
         const new_pane = try self.allocNode(.{ .pane = .{
-            .edge = edge,
             .label_mode = label_mode,
             .name_orientation = name_orientation,
+            .preferred = preferred,
         } });
         const axis: SplitAxis = switch (toward) {
             .left, .right => .horizontal,
@@ -764,7 +916,7 @@ pub const Session = struct {
             self.workspaces.items[dest_index].focused_window = id;
         } else {
             self.atMut(id).workspace = dest;
-            try self.insertTiled(id);
+            try self.insertTiled(id, null);
         }
         for (family.items[1..]) |member| {
             const window = self.atMut(member);
@@ -782,25 +934,25 @@ pub const Session = struct {
         self.removeTab(pane_id, id);
     }
 
-    fn removeTab(self: *Session, pane_id: NodeId, id: WindowId) void {
+    fn removeFromBar(self: *Session, pane_id: NodeId, id: WindowId) void {
         const pane = self.paneMut(pane_id);
-        var found: ?usize = null;
-        for (pane.tabs.items, 0..) |tab, index| {
-            if (tab == id) {
-                found = index;
-                break;
+        for (&pane.bars) |*bar| {
+            for (bar.items, 0..) |tab, index| {
+                if (tab != id) continue;
+                _ = bar.orderedRemove(index);
+                return;
             }
         }
-        const index = found orelse return;
-        _ = pane.tabs.orderedRemove(index);
-        if (pane.tabs.items.len == 0) {
+    }
+
+    fn removeTab(self: *Session, pane_id: NodeId, id: WindowId) void {
+        self.removeFromBar(pane_id, id);
+        if (self.tabCount(pane_id) == 0) {
             self.destroyPane(pane_id);
             return;
         }
-        if (index < pane.selected) pane.selected -= 1;
-        if (pane.selected >= pane.tabs.items.len) {
-            pane.selected = @intCast(pane.tabs.items.len - 1);
-        }
+        const pane = self.paneMut(pane_id);
+        if (pane.selected == id) pane.selected = self.firstTab(pane_id);
     }
 
     fn destroyPane(self: *Session, pane_id: NodeId) void {
@@ -849,13 +1001,7 @@ pub const Session = struct {
         self.workspaces.items[index].focused_window = id;
         if (pane) |pane_id| {
             self.workspaces.items[index].focused_pane = pane_id;
-            const tabs = self.paneMut(pane_id).tabs.items;
-            for (tabs, 0..) |tab, tab_index| {
-                if (tab == id) {
-                    self.paneMut(pane_id).selected = @intCast(tab_index);
-                    break;
-                }
-            }
+            self.paneMut(pane_id).selected = id;
         }
     }
 
@@ -970,7 +1116,7 @@ pub const Session = struct {
     fn tabCount(self: *const Session, pane: NodeId) usize {
         const node = self.nodes.items[pane] orelse return 0;
         return switch (node) {
-            .pane => |item| item.tabs.items.len,
+            .pane => |item| tabTotal(item),
             .split => 0,
         };
     }
@@ -978,10 +1124,47 @@ pub const Session = struct {
     fn selectedIn(self: *const Session, pane: NodeId) ?WindowId {
         const node = self.nodes.items[pane] orelse return null;
         switch (node) {
+            .pane => |item| return item.selected,
+            .split => return null,
+        }
+    }
+
+    fn defaultEdge(self: *const Session, pane_id: NodeId) TabEdge {
+        const node = self.nodes.items[pane_id] orelse return .top;
+        switch (node) {
             .pane => |item| {
-                if (item.tabs.items.len == 0) return null;
-                const index = @min(item.selected, item.tabs.items.len - 1);
-                return item.tabs.items[index];
+                if (item.selected) |id| {
+                    if (edgeOf(item, id)) |edge| return edge;
+                }
+                return item.preferred;
+            },
+            .split => return .top,
+        }
+    }
+
+    fn firstTab(self: *const Session, pane_id: NodeId) ?WindowId {
+        const node = self.nodes.items[pane_id] orelse return null;
+        switch (node) {
+            .pane => |item| {
+                for (item.bars) |bar| {
+                    if (bar.items.len > 0) return bar.items[0];
+                }
+                return null;
+            },
+            .split => return null,
+        }
+    }
+
+    fn tabAt(self: *const Session, pane_id: NodeId, index: usize) ?WindowId {
+        const node = self.nodes.items[pane_id] orelse return null;
+        switch (node) {
+            .pane => |item| {
+                var left = index;
+                for (item.bars) |bar| {
+                    if (left < bar.items.len) return bar.items[left];
+                    left -= bar.items.len;
+                }
+                return null;
             },
             .split => return null,
         }
@@ -1094,34 +1277,62 @@ pub const Session = struct {
         tabs: *std.ArrayList(WindowId),
         gpa: std.mem.Allocator,
     ) !void {
-        const parts = inset(rect, pane.edge, pane.collapsed);
-        const tab_start = tabs.items.len;
-        try tabs.appendSlice(gpa, pane.tabs.items);
-        const selected = if (pane.tabs.items.len == 0) null else pane.tabs.items[@min(pane.selected, pane.tabs.items.len - 1)];
-        try frames.append(gpa, .{
-            .pane = id,
-            .outer = rect,
-            .content = parts.content,
-            .bar = parts.bar,
-            .edge = pane.edge,
-            .label_mode = pane.label_mode,
-            .name_orientation = pane.name_orientation,
-            .collapsed = pane.collapsed,
-            .selected = selected,
-            .tab_start = tab_start,
-            .tab_len = pane.tabs.items.len,
-        });
-        for (pane.tabs.items) |wid| {
-            // A collapsed pane keeps its windows in the bar's rectangle. The
-            // content size is zero; the surface stays hidden.
-            try placements.append(gpa, .{
-                .window = wid,
-                .rect = if (pane.collapsed) rect else parts.content,
-                .visible = !pane.collapsed and selected != null and wid == selected.?,
-                .floating = false,
-                .z = 0,
-                .collapsed = pane.collapsed,
+        var present: [4]bool = @splat(false);
+        for (pane.bars, 0..) |bar, index| present[index] = bar.items.len > 0;
+        if (tabTotal(pane) == 0) present[edgeSlot(pane.preferred)] = true;
+
+        if (pane.collapsed) {
+            const edge = primaryEdge(pane);
+            const tab_start = tabs.items.len;
+            for (pane.bars) |bar| try tabs.appendSlice(gpa, bar.items);
+            try frames.append(gpa, .{
+                .pane = id,
+                .outer = rect,
+                .content = .{ .x = rect.x, .y = rect.y, .width = 0, .height = 0 },
+                .bar = rect,
+                .edge = edge,
+                .label_mode = pane.label_mode,
+                .name_orientation = pane.name_orientation,
+                .collapsed = true,
+                .selected = pane.selected,
+                .tab_start = tab_start,
+                .tab_len = tabs.items.len - tab_start,
             });
+        } else {
+            const bars = barRects(rect, present);
+            for (pane.bars, 0..) |bar, index| {
+                if (!present[index]) continue;
+                const tab_start = tabs.items.len;
+                try tabs.appendSlice(gpa, bar.items);
+                try frames.append(gpa, .{
+                    .pane = id,
+                    .outer = rect,
+                    .content = bars.content,
+                    .bar = bars.rects[index],
+                    .edge = slotEdge(index),
+                    .label_mode = pane.label_mode,
+                    .name_orientation = pane.name_orientation,
+                    .collapsed = false,
+                    .selected = pane.selected,
+                    .tab_start = tab_start,
+                    .tab_len = bar.items.len,
+                });
+            }
+        }
+
+        for (pane.bars) |bar| {
+            for (bar.items) |wid| {
+                // A collapsed pane keeps its windows in the pane's rectangle.
+                // The content size is zero; the surface stays hidden.
+                try placements.append(gpa, .{
+                    .window = wid,
+                    .rect = if (pane.collapsed) rect else barRects(rect, present).content,
+                    .visible = !pane.collapsed and pane.selected == wid,
+                    .floating = false,
+                    .z = 0,
+                    .collapsed = pane.collapsed,
+                });
+            }
         }
     }
 
@@ -1225,29 +1436,33 @@ pub const Session = struct {
                 try writeIndent(indent, writer);
                 const focused = self.focused_workspace == ws_index and
                     self.workspaces.items[ws_index].focused_pane == id;
-                try writer.print("pane {} edge={s} label={s} names={s}", .{
+                try writer.print("pane {} label={s} names={s}", .{
                     id,
-                    @tagName(pane.edge),
                     labelName(pane.label_mode),
                     @tagName(pane.name_orientation),
                 });
                 if (pane.collapsed) try writer.writeAll(" collapsed");
                 if (focused) try writer.writeAll(" focused");
                 try writer.writeAll("\n");
-                if (pane.tabs.items.len == 0) {
+                if (tabTotal(pane) == 0) {
                     try writeIndent(indent + 1, writer);
                     try writer.writeAll("(empty)\n");
                 }
-                for (pane.tabs.items, 0..) |wid, index| {
-                    const window = self.at(wid) orelse continue;
+                for (pane.bars, 0..) |bar, index| {
+                    if (bar.items.len == 0) continue;
                     try writeIndent(indent + 1, writer);
-                    if (index == pane.selected) try writer.writeAll("* ") else try writer.writeAll("  ");
-                    try writer.writeAll(window.title);
-                    if (self.focusedWindow() != null and self.focusedWindow().? == wid) {
-                        try writer.writeAll(" focused");
+                    try writer.print("edge={s}\n", .{@tagName(slotEdge(index))});
+                    for (bar.items) |wid| {
+                        const window = self.at(wid) orelse continue;
+                        try writeIndent(indent + 2, writer);
+                        if (pane.selected == wid) try writer.writeAll("* ") else try writer.writeAll("  ");
+                        try writer.writeAll(window.title);
+                        if (self.focusedWindow() != null and self.focusedWindow().? == wid) {
+                            try writer.writeAll(" focused");
+                        }
+                        if (window.pinned) try writer.writeAll(" pinned");
+                        try writer.writeAll("\n");
                     }
-                    if (window.pinned) try writer.writeAll(" pinned");
-                    try writer.writeAll("\n");
                 }
             },
         }
@@ -1301,13 +1516,19 @@ pub const Session = struct {
         switch (node) {
             .split => |split| return .{ .split = split },
             .pane => |pane| {
-                const tabs = try pane.tabs.clone(self.gpa);
+                var bars: [4]std.ArrayList(WindowId) = .{ .empty, .empty, .empty, .empty };
+                var cloned: usize = 0;
+                errdefer for (bars[0..cloned]) |*bar| bar.deinit(self.gpa);
+                for (pane.bars) |bar| {
+                    bars[cloned] = try bar.clone(self.gpa);
+                    cloned += 1;
+                }
                 return .{ .pane = .{
-                    .edge = pane.edge,
                     .label_mode = pane.label_mode,
                     .name_orientation = pane.name_orientation,
                     .collapsed = pane.collapsed,
-                    .tabs = tabs,
+                    .preferred = pane.preferred,
+                    .bars = bars,
                     .selected = pane.selected,
                 } };
             },
@@ -1349,7 +1570,7 @@ pub const Session = struct {
     fn freeNodeContents(self: *const Session, slot: *?Node) void {
         if (slot.*) |*node| {
             switch (node.*) {
-                .pane => |*pane| pane.tabs.deinit(self.gpa),
+                .pane => |*pane| for (&pane.bars) |*bar| bar.deinit(self.gpa),
                 .split => {},
             }
         }
@@ -1372,6 +1593,22 @@ fn labelName(mode: LabelMode) []const u8 {
     };
 }
 
+fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
+    try writer.writeByte('"');
+    for (text) |c| switch (c) {
+        '"' => try writer.writeAll("\\\""),
+        '\\' => try writer.writeAll("\\\\"),
+        '\n' => try writer.writeAll("\\n"),
+        '\r' => try writer.writeAll("\\r"),
+        else => try writer.writeByte(c),
+    };
+    try writer.writeByte('"');
+}
+
+fn writeColumnName(writer: *std.Io.Writer, text: []const u8) !void {
+    for (text) |c| try writer.writeByte(if (c == '\n' or c == '\r') ' ' else c);
+}
+
 fn plain(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     const copy = try gpa.dupe(u8, text);
     for (copy) |*c| {
@@ -1390,7 +1627,7 @@ fn rootArea(node: Node, output: Rect) Rect {
         .split => return output,
         .pane => |pane| {
             if (!pane.collapsed) return output;
-            return switch (pane.edge) {
+            return switch (primaryEdge(pane)) {
                 .top => .{ .x = output.x, .y = output.y, .width = output.width, .height = @min(bar_thickness, output.height) },
                 .bottom => .{
                     .x = output.x,
@@ -1410,67 +1647,78 @@ fn rootArea(node: Node, output: Rect) Rect {
     }
 }
 
-const Inset = struct { content: Rect, bar: Rect };
+fn edgeSlot(edge: TabEdge) usize {
+    return @intFromEnum(edge);
+}
 
-fn inset(outer: Rect, edge: TabEdge, collapsed: bool) Inset {
-    const too_small = collapsed or outer.width <= bar_thickness or outer.height <= bar_thickness;
-    if (too_small) {
-        const content: Rect = switch (edge) {
-            .top => .{
-                .x = outer.x,
-                .y = outer.y + @as(i32, @intCast(@min(bar_thickness, outer.height))),
-                .width = outer.width,
-                .height = 0,
-            },
-            .bottom => .{ .x = outer.x, .y = outer.y, .width = outer.width, .height = 0 },
-            .left => .{
-                .x = outer.x + @as(i32, @intCast(@min(bar_thickness, outer.width))),
-                .y = outer.y,
-                .width = 0,
-                .height = outer.height,
-            },
-            .right => .{ .x = outer.x, .y = outer.y, .width = 0, .height = outer.height },
-        };
-        return .{ .content = content, .bar = outer };
+fn slotEdge(slot: usize) TabEdge {
+    return @enumFromInt(slot);
+}
+
+fn tabTotal(pane: Pane) usize {
+    var count: usize = 0;
+    for (pane.bars) |bar| count += bar.items.len;
+    return count;
+}
+
+fn edgeOf(pane: Pane, id: WindowId) ?TabEdge {
+    for (pane.bars, 0..) |bar, index| {
+        for (bar.items) |tab| if (tab == id) return slotEdge(index);
     }
-    return switch (edge) {
-        .top => .{
-            .bar = .{ .x = outer.x, .y = outer.y, .width = outer.width, .height = bar_thickness },
-            .content = .{
-                .x = outer.x,
-                .y = outer.y + @as(i32, @intCast(bar_thickness)),
-                .width = outer.width,
-                .height = outer.height - bar_thickness,
-            },
-        },
-        .bottom => .{
-            .bar = .{
-                .x = outer.x,
-                .y = outer.y + @as(i32, @intCast(outer.height - bar_thickness)),
-                .width = outer.width,
-                .height = bar_thickness,
-            },
-            .content = .{ .x = outer.x, .y = outer.y, .width = outer.width, .height = outer.height - bar_thickness },
-        },
-        .left => .{
-            .bar = .{ .x = outer.x, .y = outer.y, .width = bar_thickness, .height = outer.height },
-            .content = .{
-                .x = outer.x + @as(i32, @intCast(bar_thickness)),
-                .y = outer.y,
-                .width = outer.width - bar_thickness,
-                .height = outer.height,
-            },
-        },
-        .right => .{
-            .bar = .{
-                .x = outer.x + @as(i32, @intCast(outer.width - bar_thickness)),
-                .y = outer.y,
-                .width = bar_thickness,
-                .height = outer.height,
-            },
-            .content = .{ .x = outer.x, .y = outer.y, .width = outer.width - bar_thickness, .height = outer.height },
-        },
-    };
+    return null;
+}
+
+fn primaryEdge(pane: Pane) TabEdge {
+    if (pane.selected) |id| {
+        if (edgeOf(pane, id)) |edge| return edge;
+    }
+    for (pane.bars, 0..) |bar, index| {
+        if (bar.items.len > 0) return slotEdge(index);
+    }
+    return pane.preferred;
+}
+
+const BarLayout = struct {
+    rects: [4]Rect,
+    content: Rect,
+};
+
+fn barRects(outer: Rect, present: [4]bool) BarLayout {
+    var rest = outer;
+    var rects: [4]Rect = @splat(.{ .x = 0, .y = 0, .width = 0, .height = 0 });
+    if (present[0] and rest.height > 0) {
+        const h = @min(bar_thickness, rest.height);
+        rects[0] = .{ .x = rest.x, .y = rest.y, .width = rest.width, .height = h };
+        rest.y += @intCast(h);
+        rest.height -= h;
+    }
+    if (present[1] and rest.height > 0) {
+        const h = @min(bar_thickness, rest.height);
+        rects[1] = .{
+            .x = rest.x,
+            .y = rest.y + @as(i32, @intCast(rest.height - h)),
+            .width = rest.width,
+            .height = h,
+        };
+        rest.height -= h;
+    }
+    if (present[2] and rest.width > 0) {
+        const w = @min(bar_thickness, rest.width);
+        rects[2] = .{ .x = rest.x, .y = rest.y, .width = w, .height = rest.height };
+        rest.x += @intCast(w);
+        rest.width -= w;
+    }
+    if (present[3] and rest.width > 0) {
+        const w = @min(bar_thickness, rest.width);
+        rects[3] = .{
+            .x = rest.x + @as(i32, @intCast(rest.width - w)),
+            .y = rest.y,
+            .width = w,
+            .height = rest.height,
+        };
+        rest.width -= w;
+    }
+    return .{ .rects = rects, .content = rest };
 }
 
 fn splitRects(split: Split, rect: Rect, first_fixed: ?u32, second_fixed: ?u32) [2]Rect {
@@ -1811,6 +2059,31 @@ test "split command opens an empty sibling and the next window fills it" {
     const notes = arranged.placement(titled(&session, "Notes")).?;
     try std.testing.expect(notes.rect.y >= 300);
     try std.testing.expect(notes.visible);
+}
+
+test "one pane can show tab bars on two edges" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .place_tab = .{ .target = .{ .title = "Terminal" }, .edge = .left } });
+
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    var top: ?PaneFrame = null;
+    var left: ?PaneFrame = null;
+    for (arranged.frames) |frame| {
+        if (frame.pane != 1) continue;
+        if (frame.edge == .top) top = frame;
+        if (frame.edge == .left) left = frame;
+    }
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 800, .height = 28 }, top.?.bar);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 28, .width = 28, .height = 572 }, left.?.bar);
+    try std.testing.expectEqual(Rect{ .x = 28, .y = 28, .width = 772, .height = 572 }, top.?.content);
+    try std.testing.expectEqual(top.?.content, left.?.content);
+    try std.testing.expectEqual(titled(&session, "Firefox"), top.?.tabs[0]);
+    try std.testing.expectEqual(titled(&session, "Terminal"), left.?.tabs[0]);
+    try std.testing.expectEqual(top.?.content, arranged.placement(titled(&session, "Terminal")).?.rect);
 }
 
 test "scene lists the chrome and the maximized rectangle" {

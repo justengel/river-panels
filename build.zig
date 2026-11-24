@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run layout, command, and sentence tests");
+    const test_step = b.step("test", "Run layout and command tests");
     test_step.dependOn(&run_tests.step);
 
     const wasm_target = b.resolveTargetQuery(.{

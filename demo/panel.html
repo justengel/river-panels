@@ -262,7 +262,7 @@
 
     function parseScene(text) {
       const next = emptyModel();
-      const byPane = new Map();
+      let latest = null;
       for (const line of text.split("\n")) {
         if (line.startsWith("M ")) {
           const p = line.split(/\s+/);
@@ -277,11 +277,10 @@
           const frame = parseF(line);
           if (!frame) continue;
           next.frames.push(frame);
-          byPane.set(frame.pane, frame);
+          latest = frame;
         } else if (line.startsWith("T ")) {
           const tab = parseT(line);
-          const frame = tab && byPane.get(tab.pane);
-          if (frame) frame.tabs.push(tab);
+          if (tab && latest) latest.tabs.push(tab);
         } else if (line.startsWith("W ")) {
           const place = parseW(line);
           if (place) next.placements.push(place);
@@ -329,20 +328,36 @@
       return { x: rect.x - origin.x, y: rect.y - origin.y, w: rect.w, h: rect.h };
     }
 
-    function edgeBar(edge, w, h, thick) {
-      const t = Math.min(thick, w, h);
-      if (edge === "bottom") return { x: 0, y: h - t, w: w, h: t };
-      if (edge === "left") return { x: 0, y: 0, w: t, h: h };
-      if (edge === "right") return { x: w - t, y: 0, w: t, h: h };
-      return { x: 0, y: 0, w: w, h: t };
-    }
-
-    function edgeContent(edge, w, h, thick) {
-      const t = Math.min(thick, w, h);
-      if (edge === "bottom") return { x: 0, y: 0, w: w, h: h - t };
-      if (edge === "left") return { x: t, y: 0, w: w - t, h: h };
-      if (edge === "right") return { x: 0, y: 0, w: w - t, h: h };
-      return { x: 0, y: t, w: w, h: h - t };
+    function insetBars(outer, present) {
+      const thick = model.bar || 28;
+      let x = outer.x;
+      let y = outer.y;
+      let w = outer.w;
+      let h = outer.h;
+      const rects = [null, null, null, null];
+      if (present[0] && h > 0) {
+        const bh = Math.min(thick, h);
+        rects[0] = { x, y, w, h: bh };
+        y += bh;
+        h -= bh;
+      }
+      if (present[1] && h > 0) {
+        const bh = Math.min(thick, h);
+        rects[1] = { x, y: y + (h - bh), w, h: bh };
+        h -= bh;
+      }
+      if (present[2] && w > 0) {
+        const bw = Math.min(thick, w);
+        rects[2] = { x, y, w: bw, h };
+        x += bw;
+        w -= bw;
+      }
+      if (present[3] && w > 0) {
+        const bw = Math.min(thick, w);
+        rects[3] = { x: x + (w - bw), y, w: bw, h };
+        w -= bw;
+      }
+      return { rects, content: { x, y, w, h } };
     }
 
     function tabButton(tab, frame, flat) {
@@ -369,31 +384,51 @@
       return button;
     }
 
-    function drawPane(frame, full) {
+    function drawGroup(frames, full) {
+      const first = frames[0];
       const pane = document.createElement("div");
-      pane.className = "pane" + (frame.focused ? " focused" : "");
+      pane.className = "pane" + (frames.some((frame) => frame.focused) ? " focused" : "");
       const outer = full
         ? { x: 0, y: 0, w: stage.clientWidth, h: stage.clientHeight }
-        : frame.outer;
+        : first.outer;
       box(pane, outer);
-      const bar = full
-        ? edgeBar(frame.edge, outer.w, outer.h, model.bar || 28)
-        : rel(frame.bar, frame.outer);
-      const content = full
-        ? edgeContent(frame.edge, outer.w, outer.h, model.bar || 28)
-        : rel(frame.content, frame.outer);
-      const barEl = document.createElement("div");
-      barEl.className = "bar " + frame.edge;
-      box(barEl, bar);
-      const tabs = document.createElement("div");
-      tabs.className = "tabs";
-      const flat = bar.h > 0 && bar.h <= 36 && bar.w > bar.h + 8;
-      for (const tab of frame.tabs) tabs.append(tabButton(tab, frame, flat));
-      barEl.append(tabs);
-      pane.append(barEl);
-      const showContent = content.w > 0 && content.h > 0 && (full || !frame.collapsed);
+      const order = ["top", "bottom", "left", "right"];
+      let content = { x: 0, y: 0, w: 0, h: 0 };
+      const bars = [];
+      if (full && !first.collapsed) {
+        const present = [false, false, false, false];
+        for (const frame of frames) {
+          const index = order.indexOf(frame.edge);
+          if (index >= 0) present[index] = true;
+        }
+        const laid = insetBars(outer, present);
+        content = laid.content;
+        for (const frame of frames) bars.push({ frame, bar: laid.rects[order.indexOf(frame.edge)] });
+      } else {
+        for (const frame of frames) {
+          bars.push({ frame, bar: full ? { x: 0, y: 0, w: outer.w, h: outer.h } : rel(frame.bar, first.outer) });
+        }
+        if (!first.collapsed) content = full ? content : rel(first.content, first.outer);
+      }
+      for (const item of bars) {
+        if (!item.bar) continue;
+        const barEl = document.createElement("div");
+        barEl.className = "bar " + item.frame.edge;
+        barEl.dataset.edge = item.frame.edge;
+        box(barEl, item.bar);
+        const tabs = document.createElement("div");
+        tabs.className = "tabs";
+        const flat = item.bar.h > 0 && item.bar.h <= 36 && item.bar.w > item.bar.h + 8;
+        for (const tab of item.frame.tabs) tabs.append(tabButton(tab, item.frame, flat));
+        barEl.append(tabs);
+        pane.append(barEl);
+      }
+      const showContent = content.w > 0 && content.h > 0 && (full || !first.collapsed);
       if (showContent) {
-        const selected = frame.tabs.find((tab) => tab.sel) || null;
+        let selected = null;
+        for (const frame of frames) {
+          selected = frame.tabs.find((tab) => tab.sel) || selected;
+        }
         const body = document.createElement("div");
         body.className = "content";
         body.style.background = selected ? inkOf(selected.id) : "#efe8dc";
@@ -443,17 +478,37 @@
       }
     }
 
+    function focusedFrame() {
+      for (const frame of model.frames) {
+        if (frame.tabs.some((tab) => tab.foc)) return frame;
+      }
+      return model.frames.find((item) => item.focused) || null;
+    }
+
+    function paneGroups() {
+      const groups = [];
+      for (const frame of model.frames) {
+        const last = groups[groups.length - 1];
+        if (last && last[0].pane === frame.pane) last.push(frame);
+        else groups.push([frame]);
+      }
+      return groups;
+    }
+
     function draw() {
       const focused = focusedTab();
-      const frame = model.frames.find((item) => item.focused) || null;
+      const frame = focusedFrame();
+      const edges = new Set();
+      for (const item of model.frames) if (item.focused) edges.add(item.edge);
       stage.dataset.focused = focused ? focused.title : "";
       stage.dataset.edge = frame ? frame.edge : "";
+      stage.dataset.edges = Array.from(edges).join(" ");
       stage.dataset.label = frame ? frame.label : "";
       stage.dataset.pinned = focused && focused.pin ? "1" : "0";
       stage.dataset.collapsed = model.collapsed ? "1" : "0";
       stage.dataset.maximized = model.maximized >= 0 ? "1" : "0";
       stage.dataset.undo = String(model.undo);
-      stage.dataset.panes = String(model.frames.length);
+      stage.dataset.panes = String(new Set(model.frames.map((item) => item.pane)).size);
       let tabCount = 0;
       for (const item of model.frames) tabCount += item.tabs.length;
       stage.dataset.tabs = String(tabCount);
@@ -461,7 +516,7 @@
       document.getElementById("collapse").textContent = model.collapsed ? "Expand" : "Collapse";
       document.getElementById("maximize").textContent = model.maximized >= 0 ? "Restore" : "Maximize";
       for (const button of document.querySelectorAll("[data-edge]")) {
-        button.setAttribute("aria-pressed", frame && button.dataset.edge === frame.edge ? "true" : "false");
+        button.setAttribute("aria-pressed", edges.has(button.dataset.edge) ? "true" : "false");
       }
       const labelKey = !frame ? "" : frame.label === "vertical-text" ? "vertical" : frame.label;
       for (const button of document.querySelectorAll("[data-label]")) {
@@ -469,15 +524,16 @@
       }
       stage.replaceChildren();
       if (model.maximized >= 0) {
-        const host = model.frames.find((item) => item.tabs.some((tab) => tab.id === model.maximized)) || frame;
-        if (host) drawPane(host, true);
+        const host = model.frames.find((item) => item.tabs.some((tab) => tab.id === model.maximized));
+        const group = host ? model.frames.filter((item) => item.pane === host.pane) : [];
+        if (group.length) drawGroup(group, true);
       } else if (model.frames.length === 0) {
         const hint = document.createElement("p");
         hint.className = "hint";
         hint.textContent = "New panel starts the desk.";
         stage.append(hint);
       } else {
-        for (const item of model.frames) drawPane(item, false);
+        for (const group of paneGroups()) drawGroup(group, false);
       }
       drawFloats();
     }
@@ -485,7 +541,7 @@
     function describe() {
       const focused = focusedTab();
       if (!focused) return "Empty desk.";
-      const frame = model.frames.find((item) => item.focused);
+      const frame = focusedFrame();
       const bits = [focused.title];
       if (focused.pin) bits.push("pinned");
       if (model.maximized === focused.id) bits.push("maximized");
@@ -509,8 +565,8 @@
       draw();
     }
 
-    function run(sentence) {
-      const bytes = new TextEncoder().encode(sentence);
+    function run(command) {
+      const bytes = new TextEncoder().encode(command);
       if (bytes.length > scratchLen) {
         setStatus("That name is too long.");
         return false;
@@ -526,23 +582,27 @@
       return true;
     }
 
+    function quote(name) {
+      return '"' + String(name).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    }
+
     function focusTitle(title) {
-      if (title) run("focus " + title);
+      if (title) run("panel focus --name " + quote(title));
     }
 
     function createPanel() {
       const name = uniqueName(nameInput.value);
-      if (run("new window " + name)) nameInput.value = "";
+      if (run("panel add --name " + quote(name))) nameInput.value = "";
     }
 
-    function split(toward) {
+    function split(direction) {
       const name = uniqueName(nameInput.value);
       if (!model.pane || model.tabs === 0) {
-        if (run("new window " + name)) nameInput.value = "";
+        if (run("panel add --name " + quote(name))) nameInput.value = "";
         return;
       }
-      if (!run("split " + toward)) return;
-      if (run("new window " + name)) nameInput.value = "";
+      if (!run("split --direction " + direction)) return;
+      if (run("panel add --name " + quote(name))) nameInput.value = "";
     }
 
     document.getElementById("new").addEventListener("click", createPanel);
@@ -553,24 +613,25 @@
       }
     });
     document.getElementById("split-right").addEventListener("click", () => split("right"));
-    document.getElementById("split-below").addEventListener("click", () => split("below"));
+    document.getElementById("split-below").addEventListener("click", () => split("down"));
     for (const button of document.querySelectorAll("[data-edge]")) {
-      button.addEventListener("click", () => run("edge " + button.dataset.edge));
+      button.addEventListener("click", () => run("tabs place --edge " + button.dataset.edge));
     }
     for (const button of document.querySelectorAll("[data-label]")) {
       button.addEventListener("click", () => {
-        run(button.dataset.label === "vertical" ? "vertical text" : "label mode " + button.dataset.label);
+        const mode = button.dataset.label === "vertical" ? "vertical-text" : button.dataset.label;
+        run("tabs label --mode " + mode);
       });
     }
     document.getElementById("pin").addEventListener("click", () => {
       const focused = focusedTab();
       if (!focused) { setStatus("No focused panel."); return; }
-      run(focused.pin ? "unpin" : "pin");
+      run(focused.pin ? "panel unpin" : "panel pin");
     });
-    document.getElementById("collapse").addEventListener("click", () => run(model.collapsed ? "expand" : "collapse"));
-    document.getElementById("maximize").addEventListener("click", () => run(model.maximized >= 0 ? "restore" : "maximize"));
+    document.getElementById("collapse").addEventListener("click", () => run(model.collapsed ? "panel expand" : "panel collapse"));
+    document.getElementById("maximize").addEventListener("click", () => run(model.maximized >= 0 ? "panel restore" : "panel maximize"));
     document.getElementById("undo").addEventListener("click", () => run("undo"));
-    document.getElementById("close").addEventListener("click", () => run("close"));
+    document.getElementById("close").addEventListener("click", () => run("panel close"));
 
     async function boot() {
       if (WASM_B64.length < 100) {

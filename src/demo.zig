@@ -1,14 +1,14 @@
 //! The layout engine, exported for the panel page.
 //!
-//! The page writes a sentence into the scratch buffer and calls `demo_cmd`.
+//! The page writes one command into the scratch buffer and calls `demo_cmd`.
 //! `demo_scene` then fills a buffer the page reads. Codes: 0 ok, 1 pinned,
 //! 2 no focused window, 3 no focused pane, 4 nothing to undo, 5 unknown
-//! window, 6 unknown sentence, 7 bad sentence, 8 bad tab, 9 out of memory,
+//! window, 6 unknown command, 7 bad flags, 8 bad tab, 9 out of memory,
 //! 10 any other refusal.
 
 const std = @import("std");
 const layout = @import("layout.zig");
-const parse = @import("parse.zig");
+const cli = @import("cli.zig");
 
 var ready: bool = false;
 var session: layout.Session = undefined;
@@ -35,8 +35,12 @@ export fn demo_scratch_len() u32 {
 export fn demo_cmd(len: u32) i32 {
     if (!ready) return 10;
     if (len > scratch.len) return 7;
-    const cmd = parse.parse(scratch[0..len]) catch |err| return code(err);
-    session.apply(cmd) catch |err| return code(err);
+    var buf: [2048]u8 = undefined;
+    const action = cli.parseLine(scratch[0..len], &buf) catch |err| return code(err);
+    switch (action) {
+        .list => {},
+        .layout => |cmd| session.apply(cmd) catch |err| return code(err),
+    }
     return 0;
 }
 
@@ -79,8 +83,8 @@ fn code(err: anyerror) i32 {
     if (err == error.NoFocusedPane) return 3;
     if (err == error.NothingToUndo) return 4;
     if (err == error.UnknownWindow) return 5;
-    if (err == error.UnknownSentence) return 6;
-    if (err == error.BadSentence) return 7;
+    if (err == error.BadCommand) return 6;
+    if (err == error.MissingFlag or err == error.BadFlag) return 7;
     if (err == error.BadTab) return 8;
     if (err == error.OutOfMemory) return 9;
     return 10;
