@@ -5,9 +5,9 @@
 //! the proposals and shell geometry this repo already computes. A key line
 //! applies the Alt+Tab and workspace bindings.
 //!
-//! The connection in tests is a fixture, one event per line. It is not the
-//! Wayland wire. A live nested River is a different program, and this
-//! environment does not have one.
+//! The connection in tests is a fixture, one event per line. The Wayland
+//! socket is `wire.zig`, used when `WAYLAND_DISPLAY` is set and no fixture
+//! is given.
 
 const std = @import("std");
 const layout = @import("layout.zig");
