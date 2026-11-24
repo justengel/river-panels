@@ -139,7 +139,7 @@ A few facts stop at the protocol, and this slice leaves them there:
 - Position is write-only. The adapter does not read it back.
 - A size the compositor has already been asked for is not proposed again, including when the window snaps to a different size. The next proposal waits until the layout's content size changes.
 - A parent event that arrives after the window is already in a pane is left as the layout has it.
-- This slice arranges the first output. Further outputs are a later slice; the protocol can name them.
+- This slice arranges the first output. A later dimensions event for that output changes the layout size. Further outputs are a later slice; the protocol can name them.
 - Shell geometry and the four session keys are `src/chrome.zig`, below. Neither slice opens a display.
 
 ## The shell

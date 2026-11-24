@@ -189,10 +189,14 @@ pub const Conn = struct {
 
     fn onOutput(self: *Conn, opcode: u16, rest: *[]const u8) !void {
         var slot = self.output orelse return;
+        var changed = false;
         switch (opcode) {
             2 => {
-                slot.x = try takeI32(rest);
-                slot.y = try takeI32(rest);
+                const x = try takeI32(rest);
+                const y = try takeI32(rest);
+                changed = !slot.have_position or slot.x != x or slot.y != y;
+                slot.x = x;
+                slot.y = y;
                 slot.have_position = true;
             },
             3 => {
@@ -202,25 +206,27 @@ pub const Conn = struct {
                     self.output = slot;
                     return;
                 }
-                slot.width = @intCast(width);
-                slot.height = @intCast(height);
+                const next_w: u32 = @intCast(width);
+                const next_h: u32 = @intCast(height);
+                changed = !slot.have_dimensions or slot.width != next_w or slot.height != next_h;
+                slot.width = next_w;
+                slot.height = next_h;
                 slot.have_dimensions = true;
             },
             else => return,
         }
-        if (!slot.sent and slot.have_position and slot.have_dimensions) {
-            slot.sent = true;
-            self.output = slot;
-            try self.adapter.push(.{ .output = .{
-                .id = slot.id,
-                .x = slot.x,
-                .y = slot.y,
-                .width = slot.width,
-                .height = slot.height,
-            } });
-            return;
-        }
         self.output = slot;
+        if (!slot.have_position or !slot.have_dimensions) return;
+        if (slot.sent and !changed) return;
+        slot.sent = true;
+        self.output = slot;
+        try self.adapter.push(.{ .output = .{
+            .id = slot.id,
+            .x = slot.x,
+            .y = slot.y,
+            .width = slot.width,
+            .height = slot.height,
+        } });
     }
 
     fn onTitle(self: *Conn, window: u32, rest: *[]const u8) !void {
@@ -736,6 +742,93 @@ test "finished ends the connection" {
     end(&bytes, done);
     try conn.push(bytes.items);
     try std.testing.expect(conn.finished);
+}
+
+test "a later dimensions event resizes the layout" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const output = try server(&bytes, std.testing.allocator, 4, op_output_event);
+    try putU32(&bytes, std.testing.allocator, 20);
+    end(&bytes, output);
+    const position = try server(&bytes, std.testing.allocator, 20, 2);
+    try putI32(&bytes, std.testing.allocator, 0);
+    try putI32(&bytes, std.testing.allocator, 0);
+    end(&bytes, position);
+    const first = try server(&bytes, std.testing.allocator, 20, 3);
+    try putI32(&bytes, std.testing.allocator, 1024);
+    try putI32(&bytes, std.testing.allocator, 768);
+    end(&bytes, first);
+    const seat = try server(&bytes, std.testing.allocator, 4, op_seat_event);
+    try putU32(&bytes, std.testing.allocator, 30);
+    end(&bytes, seat);
+    try oneWindow(&bytes, 10, "notes");
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+
+    var follow: std.ArrayList(u8) = .empty;
+    defer follow.deinit(std.testing.allocator);
+    const later = try server(&follow, std.testing.allocator, 20, 3);
+    try putI32(&follow, std.testing.allocator, 1280);
+    try putI32(&follow, std.testing.allocator, 720);
+    end(&follow, later);
+    const again = try server(&follow, std.testing.allocator, 4, op_manage_start);
+    end(&follow, again);
+    try conn.push(follow.items);
+
+    const sized = lastPropose(&conn, 10);
+    try std.testing.expectEqual(@as(i32, 1024), sized.earlier_w);
+    try std.testing.expectEqual(@as(i32, 740), sized.earlier_h);
+    try std.testing.expectEqual(@as(i32, 1280), sized.last_w);
+    try std.testing.expectEqual(@as(i32, 692), sized.last_h);
+
+    var other: std.ArrayList(u8) = .empty;
+    defer other.deinit(std.testing.allocator);
+    const second = try server(&other, std.testing.allocator, 4, op_output_event);
+    try putU32(&other, std.testing.allocator, 21);
+    end(&other, second);
+    const second_position = try server(&other, std.testing.allocator, 21, 2);
+    try putI32(&other, std.testing.allocator, 0);
+    try putI32(&other, std.testing.allocator, 0);
+    end(&other, second_position);
+    const second_size = try server(&other, std.testing.allocator, 21, 3);
+    try putI32(&other, std.testing.allocator, 400);
+    try putI32(&other, std.testing.allocator, 300);
+    end(&other, second_size);
+    const third = try server(&other, std.testing.allocator, 4, op_manage_start);
+    end(&other, third);
+    try conn.push(other.items);
+    const kept = lastPropose(&conn, 10);
+    try std.testing.expectEqual(@as(i32, 1280), kept.last_w);
+    try std.testing.expectEqual(@as(i32, 692), kept.last_h);
+}
+
+fn lastPropose(conn: *const Conn, window: u32) struct { earlier_w: i32, earlier_h: i32, last_w: i32, last_h: i32 } {
+    var earlier_w: i32 = -1;
+    var earlier_h: i32 = -1;
+    var last_w: i32 = -1;
+    var last_h: i32 = -1;
+    var seen = false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == window and item.view.opcode == op_propose and item.view.body.len >= 8) {
+            const width = std.mem.readInt(i32, item.view.body[0..4], .little);
+            const height = std.mem.readInt(i32, item.view.body[4..8], .little);
+            if (!seen) {
+                earlier_w = width;
+                earlier_h = height;
+                seen = true;
+            }
+            last_w = width;
+            last_h = height;
+        }
+        index = item.next;
+    }
+    return .{ .earlier_w = earlier_w, .earlier_h = earlier_h, .last_w = last_w, .last_h = last_h };
 }
 
 test "the display path is the runtime directory plus the name" {

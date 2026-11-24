@@ -47,6 +47,7 @@ pub const Adapter = struct {
     session: layout.Session,
     windows: std.ArrayList(Tracked) = .empty,
     output: ?layout.Rect = null,
+    output_id: ?Id = null,
     origin_x: i32 = 0,
     origin_y: i32 = 0,
     text: std.ArrayList(u8) = .empty,
@@ -86,7 +87,11 @@ pub const Adapter = struct {
     pub fn push(self: *Adapter, report: Report) !void {
         switch (report) {
             .output => |event| {
-                if (self.output != null) return;
+                if (self.output_id) |known| {
+                    if (known != event.id) return;
+                } else {
+                    self.output_id = event.id;
+                }
                 self.origin_x = event.x;
                 self.origin_y = event.y;
                 self.output = .{
@@ -314,6 +319,23 @@ test "two tabs propose the content size and hide the one that is not selected" {
         \\manage_finish
         \\
     , adapter.proposals());
+}
+
+test "a later size of the same output changes the content size" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = 1024, .height = 768 } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "notes" } });
+    try adapter.push(.manage_start);
+    try adapter.push(.{ .output = .{ .id = 1, .width = 1280, .height = 720 } });
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "propose_dimensions 10 1280 692\n");
+    try adapter.push(.{ .output = .{ .id = 2, .width = 400, .height = 300 } });
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "400");
+    try std.testing.expectEqual(@as(u32, 1280), adapter.output.?.width);
+    try std.testing.expectEqual(@as(u32, 720), adapter.output.?.height);
 }
 
 test "positions are added to the output origin" {
