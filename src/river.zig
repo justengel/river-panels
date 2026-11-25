@@ -32,6 +32,21 @@ pub const Report = union(enum) {
     render_start,
 };
 
+const OutputView = struct {
+    arranged: layout.Arrangement,
+    x: i32,
+    y: i32,
+};
+
+fn placedOn(views: []const OutputView, id: layout.WindowId) ?struct { placement: layout.Placement, x: i32, y: i32 } {
+    for (views) |view| {
+        if (view.arranged.placement(id)) |placement| {
+            return .{ .placement = placement, .x = view.x, .y = view.y };
+        }
+    }
+    return null;
+}
+
 const Tracked = struct {
     protocol: Id,
     layout_id: ?layout.WindowId = null,
@@ -97,19 +112,18 @@ pub const Adapter = struct {
     pub fn push(self: *Adapter, report: Report) !void {
         switch (report) {
             .output => |event| {
-                if (self.output_id) |known| {
-                    if (known != event.id) return;
-                } else {
+                try self.session.noteOutputAt(event.id, event.x, event.y, event.width, event.height);
+                if (self.output_id == null or self.output_id.? == event.id) {
                     self.output_id = event.id;
+                    self.origin_x = event.x;
+                    self.origin_y = event.y;
+                    self.output = .{
+                        .x = 0,
+                        .y = 0,
+                        .width = event.width,
+                        .height = event.height,
+                    };
                 }
-                self.origin_x = event.x;
-                self.origin_y = event.y;
-                self.output = .{
-                    .x = 0,
-                    .y = 0,
-                    .width = event.width,
-                    .height = event.height,
-                };
             },
             .window => |id| {
                 if (self.indexOf(id) != null) return;
@@ -172,13 +186,44 @@ pub const Adapter = struct {
         }
     }
 
+    fn outputViews(self: *Adapter) ![]OutputView {
+        if (self.session.outputLen() >= 2) {
+            const views = try self.gpa.alloc(OutputView, self.session.outputLen());
+            var filled: usize = 0;
+            errdefer {
+                for (views[0..filled]) |*view| view.arranged.deinit();
+                self.gpa.free(views);
+            }
+            while (filled < views.len) : (filled += 1) {
+                const info = self.session.outputInfo(filled);
+                views[filled] = .{
+                    .arranged = try self.session.arrangeOutput(info.id, self.gpa),
+                    .x = info.x,
+                    .y = info.y,
+                };
+            }
+            return views;
+        }
+        const views = try self.gpa.alloc(OutputView, 1);
+        errdefer self.gpa.free(views);
+        const output = self.output orelse layout.default_output;
+        views[0] = .{
+            .arranged = try self.session.arrange(output, self.gpa),
+            .x = self.origin_x,
+            .y = self.origin_y,
+        };
+        return views;
+    }
+
     fn respond(self: *Adapter, manage: bool) !void {
         self.text.clearRetainingCapacity();
         if (manage) try self.admit();
 
-        const output = self.output orelse layout.default_output;
-        var arranged = try self.session.arrange(output, self.gpa);
-        defer arranged.deinit();
+        const views = try self.outputViews();
+        defer {
+            for (views) |*view| view.arranged.deinit();
+            self.gpa.free(views);
+        }
 
         if (manage) try self.emitCloses();
 
@@ -200,7 +245,8 @@ pub const Adapter = struct {
             const committed_w = self.windows.items[index].committed_w;
             const committed_h = self.windows.items[index].committed_h;
             const reproposed = self.windows.items[index].reproposed;
-            const placed = arranged.placement(layout_id);
+            const found = placedOn(views, layout_id);
+            const placed = if (found) |item| item.placement else null;
             const tiled_collapse = if (placed) |p| p.collapsed and !p.floating else false;
 
             if (placed) |p| {
@@ -217,10 +263,12 @@ pub const Adapter = struct {
                         try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, p.rect.width, p.rect.height });
                         self.windows.items[index].reproposed = true;
                     }
+                    const origin_x = if (found) |item| item.x else 0;
+                    const origin_y = if (found) |item| item.y else 0;
                     try self.write("set_position {d} {d} {d}\n", .{
                         protocol,
-                        p.rect.x + self.origin_x,
-                        p.rect.y + self.origin_y,
+                        p.rect.x + origin_x,
+                        p.rect.y + origin_y,
                     });
                     // The placement rect is the content box. A float that commits
                     // a larger surface is clipped to that box. A tile is left alone.
@@ -267,14 +315,14 @@ pub const Adapter = struct {
         // A flyout hangs over the pane. A float stays above that.
         for (order) |index| {
             const layout_id = self.windows.items[index].layout_id orelse continue;
-            const placed = arranged.placement(layout_id) orelse continue;
+            const placed = if (placedOn(views, layout_id)) |item| item.placement else continue;
             if (!placed.visible or placed.floating or placed.z == 0) continue;
             try self.write("place_top {d}\n", .{self.windows.items[index].protocol});
         }
         for (order) |index| {
             if (self.windows.items[index].parent != null) continue;
             const layout_id = self.windows.items[index].layout_id orelse continue;
-            const placed = arranged.placement(layout_id) orelse continue;
+            const placed = if (placedOn(views, layout_id)) |item| item.placement else continue;
             if (!placed.visible or !placed.floating) continue;
             try self.write("place_top {d}\n", .{self.windows.items[index].protocol});
         }

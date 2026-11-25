@@ -99,6 +99,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .list => |spec| {
             listing.workspaces = spec.workspaces;
+            listing.outputs = spec.outputs;
             listing.json = listing.json or spec.json;
         },
         .layout => |cmd| session.apply(cmd) catch |err| {
@@ -196,7 +197,9 @@ fn writeQuoted(out: *std.ArrayList(u8), gpa: std.mem.Allocator, token: []const u
 }
 
 fn printListing(session: *const layout.Session, listing: cli.ListRequest, io: std.Io, gpa: std.mem.Allocator) !void {
-    const text = if (listing.workspaces)
+    const text = if (listing.outputs)
+        try cli.writeOutputs(session, listing.json, gpa)
+    else if (listing.workspaces)
         try cli.writeWorkspaces(session, listing.json, gpa)
     else
         try cli.writeList(session, layout.default_output, listing.json, gpa);

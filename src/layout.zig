@@ -15,6 +15,15 @@ const jpeg = @import("jpeg.zig");
 pub const WindowId = u64;
 pub const NodeId = u32;
 pub const WorkspaceId = u32;
+pub const OutputId = u32;
+
+pub const OutputInfo = struct {
+    id: OutputId,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32,
+    height: u32,
+};
 
 pub const bar_thickness: u32 = 28;
 /// Pane ids for a float's own bar sit above every tree node.
@@ -178,6 +187,11 @@ pub const Command = union(enum) {
         target: Target,
         workspace: WorkspaceId,
     },
+    /// Tile this window on another output. The workspace stays.
+    move_to_output: struct {
+        target: Target,
+        output: OutputId,
+    },
     /// Move one window into the focused pane. Split still opens an empty sibling.
     /// `at` is the slot the window takes. Null appends.
     move_to_pane: struct {
@@ -323,6 +337,8 @@ const Window = struct {
     pane: ?NodeId,
     place: ?Rect,
     workspace: WorkspaceId,
+    /// Null stays on output 1 when that monitor exists, otherwise the first one.
+    output: ?OutputId = null,
     /// Set while this window is visiting. It is the workspace the window left.
     home: ?WorkspaceId = null,
     /// Drawn smaller over its pane. The slot stays, and this is not a float.
@@ -405,6 +421,7 @@ pub const Session = struct {
     windows: std.ArrayList(Window) = .empty,
     nodes: std.ArrayList(?Node) = .empty,
     workspaces: std.ArrayList(Workspace) = .empty,
+    outputs: std.ArrayList(OutputInfo) = .empty,
     focused_workspace: usize = 0,
     next_window_id: WindowId = 1,
     rule: NewWindowRule = .tab,
@@ -434,6 +451,7 @@ pub const Session = struct {
         self.freeWindowList(&self.windows);
         self.freeNodeList(&self.nodes);
         self.workspaces.deinit(self.gpa);
+        self.outputs.deinit(self.gpa);
         for (self.undo_stack.items) |*snap| self.destroySnapshot(snap);
         self.undo_stack.deinit(self.gpa);
     }
@@ -603,6 +621,7 @@ pub const Session = struct {
     pub fn apply(self: *Session, cmd: Command) !void {
         if (cmd == .undo) return self.undo();
         try self.preflight(cmd);
+        if (self.sameOutput(cmd)) return;
         try self.undo_stack.ensureUnusedCapacity(self.gpa, 1);
         const snap = try self.snapshot();
         self.applyLive(cmd) catch |err| {
@@ -623,6 +642,70 @@ pub const Session = struct {
 
     pub fn focusedWorkspace(self: *const Session) WorkspaceId {
         return self.workspaces.items[self.focused_workspace].id;
+    }
+
+    /// Remember a monitor. A new id starts with no windows. The same id keeps its windows and takes the new size.
+    pub fn noteOutput(self: *Session, id: OutputId, width: u32, height: u32) !void {
+        try self.rememberOutput(id, 0, 0, width, height, false);
+    }
+
+    /// Remember a monitor and where it sits in the global layout.
+    pub fn noteOutputAt(self: *Session, id: OutputId, x: i32, y: i32, width: u32, height: u32) !void {
+        try self.rememberOutput(id, x, y, width, height, true);
+    }
+
+    pub fn outputLen(self: *const Session) usize {
+        return self.outputs.items.len;
+    }
+
+    pub fn outputInfo(self: *const Session, index: usize) OutputInfo {
+        return self.outputs.items[index];
+    }
+
+    fn rememberOutput(self: *Session, id: OutputId, x: i32, y: i32, width: u32, height: u32, place: bool) !void {
+        if (self.outputIndex(id)) |index| {
+            if (place) {
+                self.outputs.items[index].x = x;
+                self.outputs.items[index].y = y;
+            }
+            self.outputs.items[index].width = width;
+            self.outputs.items[index].height = height;
+            return;
+        }
+        try self.outputs.append(self.gpa, .{
+            .id = id,
+            .x = x,
+            .y = y,
+            .width = width,
+            .height = height,
+        });
+    }
+
+    fn outputIndex(self: *const Session, id: OutputId) ?usize {
+        for (self.outputs.items, 0..) |output, index| if (output.id == id) return index;
+        return null;
+    }
+
+    fn primaryOutputId(self: *const Session) OutputId {
+        for (self.outputs.items) |output| if (output.id == 1) return 1;
+        if (self.outputs.items.len != 0) return self.outputs.items[0].id;
+        return 1;
+    }
+
+    fn outputOf(self: *const Session, window: Window) OutputId {
+        return window.output orelse self.primaryOutputId();
+    }
+
+    fn windowOn(self: *const Session, id: WindowId, output_id: OutputId) bool {
+        const window = self.at(id) orelse return false;
+        return self.outputOf(window) == output_id;
+    }
+
+    fn sameOutput(self: *const Session, cmd: Command) bool {
+        if (cmd != .move_to_output) return false;
+        const id = self.resolve(cmd.move_to_output.target) catch return false;
+        const window = self.at(id) orelse return false;
+        return self.outputOf(window) == cmd.move_to_output.output;
     }
 
     pub fn isVisiting(self: *const Session, id: WindowId) bool {
@@ -775,6 +858,18 @@ pub const Session = struct {
     }
 
     pub fn arrangeWorkspace(self: *const Session, ws_index: usize, output: Rect, gpa: std.mem.Allocator) !Arrangement {
+        return self.arrangeLimited(ws_index, output, null, gpa);
+    }
+
+    /// Tile the focused workspace on one monitor. With two or more monitors, only that monitor's windows are included.
+    pub fn arrangeOutput(self: *const Session, id: OutputId, gpa: std.mem.Allocator) !Arrangement {
+        const found = self.outputs.items[self.outputIndex(id) orelse return error.UnknownOutput];
+        const rect = Rect{ .x = 0, .y = 0, .width = found.width, .height = found.height };
+        const limit: ?OutputId = if (self.outputs.items.len >= 2) id else null;
+        return self.arrangeLimited(self.focused_workspace, rect, limit, gpa);
+    }
+
+    fn arrangeLimited(self: *const Session, ws_index: usize, output: Rect, limit: ?OutputId, gpa: std.mem.Allocator) !Arrangement {
         var placements: std.ArrayList(Placement) = .empty;
         errdefer placements.deinit(gpa);
         var built: std.ArrayList(BuiltFrame) = .empty;
@@ -785,20 +880,23 @@ pub const Session = struct {
         const ws = self.workspaces.items[ws_index];
         if (ws.root) |root| {
             const area = rootArea(self.nodes.items[root].?, output);
-            try self.layoutNode(root, area, &placements, &built, &tabs, gpa);
+            try self.layoutNode(root, area, &placements, &built, &tabs, gpa, limit);
         }
         if (ws.maximized) |maximized| {
-            for (placements.items) |*item| {
-                if (item.window == maximized) {
-                    item.rect = output;
-                    item.visible = true;
-                    item.collapsed = false;
-                } else {
-                    item.visible = false;
+            const applies = if (limit) |output_id| self.windowOn(maximized, output_id) else true;
+            if (applies) {
+                for (placements.items) |*item| {
+                    if (item.window == maximized) {
+                        item.rect = output;
+                        item.visible = true;
+                        item.collapsed = false;
+                    } else {
+                        item.visible = false;
+                    }
                 }
             }
         }
-        try self.layoutFloats(ws, output, &placements, &built, &tabs, gpa);
+        try self.layoutFloats(ws, output, &placements, &built, &tabs, gpa, limit);
 
         const tab_storage = try tabs.toOwnedSlice(gpa);
         errdefer gpa.free(tab_storage);
@@ -1006,11 +1104,23 @@ pub const Session = struct {
         defer gpa.free(spots);
         for (spots) |*spot| spot.* = .{};
         for (self.workspaces.items, 0..) |_, index| {
-            var arranged = try self.arrangeWorkspace(index, output, gpa);
-            defer arranged.deinit();
-            for (arranged.placements) |item| {
-                const slot = self.windowIndex(item.window) orelse continue;
-                spots[slot].rect = item.rect;
+            if (self.outputs.items.len >= 2) {
+                for (self.outputs.items) |desk| {
+                    const rect = Rect{ .x = 0, .y = 0, .width = desk.width, .height = desk.height };
+                    var arranged = try self.arrangeLimited(index, rect, desk.id, gpa);
+                    defer arranged.deinit();
+                    for (arranged.placements) |item| {
+                        const slot = self.windowIndex(item.window) orelse continue;
+                        spots[slot].rect = item.rect;
+                    }
+                }
+            } else {
+                var arranged = try self.arrangeWorkspace(index, output, gpa);
+                defer arranged.deinit();
+                for (arranged.placements) |item| {
+                    const slot = self.windowIndex(item.window) orelse continue;
+                    spots[slot].rect = item.rect;
+                }
             }
         }
 
@@ -1138,6 +1248,57 @@ pub const Session = struct {
         return try allocating.toOwnedSlice();
     }
 
+    /// One row per output. A monitor with no windows stays in the list.
+    pub fn writeOutputs(self: *const Session, json: bool, gpa: std.mem.Allocator) ![]u8 {
+        var order = try gpa.alloc(usize, self.outputs.items.len);
+        defer gpa.free(order);
+        for (order, 0..) |*slot, index| slot.* = index;
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            var j = i;
+            while (j > 0 and self.outputs.items[order[j - 1]].id > self.outputs.items[order[j]].id) : (j -= 1) {
+                const tmp = order[j - 1];
+                order[j - 1] = order[j];
+                order[j] = tmp;
+            }
+        }
+
+        var allocating: std.Io.Writer.Allocating = .init(gpa);
+        errdefer allocating.deinit();
+        const writer = &allocating.writer;
+        if (json) {
+            try writer.writeByte('[');
+        } else {
+            try writer.writeAll("id width height panels\n");
+        }
+        for (order, 0..) |index, row| {
+            const output = self.outputs.items[index];
+            const panels = self.panelsOn(output.id);
+            if (json) {
+                if (row != 0) try writer.writeByte(',');
+                try writer.print("{{\"id\":{},\"width\":{},\"height\":{},\"panels\":{}}}", .{
+                    output.id,
+                    output.width,
+                    output.height,
+                    panels,
+                });
+            } else {
+                try writer.print("{} {} {} {}\n", .{ output.id, output.width, output.height, panels });
+            }
+        }
+        if (json) try writer.writeAll("]\n");
+        return try allocating.toOwnedSlice();
+    }
+
+    fn panelsOn(self: *const Session, id: OutputId) usize {
+        if (self.outputs.items.len < 2) return self.windows.items.len;
+        var count: usize = 0;
+        for (self.windows.items) |window| {
+            if (self.outputOf(window) == id) count += 1;
+        }
+        return count;
+    }
+
     fn workspaceWindowCount(self: *const Session, id: WorkspaceId) usize {
         var count: usize = 0;
         for (self.windows.items) |window| {
@@ -1212,6 +1373,10 @@ pub const Session = struct {
             .float_edge => |spec| _ = try self.resolve(spec.target),
             .float_label => |spec| _ = try self.resolve(spec.target),
             .move_to_workspace => |spec| _ = try self.resolve(spec.target),
+            .move_to_output => |spec| {
+                _ = try self.resolve(spec.target);
+                if (self.outputIndex(spec.output) == null) return error.UnknownOutput;
+            },
             .visit => |target| {
                 const id = try self.resolve(target);
                 if (self.at(id).?.home != null) return error.Visiting;
@@ -1291,6 +1456,7 @@ pub const Session = struct {
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
+            .move_to_output => |spec| self.cmdMoveOutput(try self.resolve(spec.target), spec.output),
             .visit => |target| try self.cmdVisit(try self.resolve(target)),
             .visit_end => |target| try self.cmdVisitEnd(try self.resolve(target)),
             .flyout => |target| self.cmdFlyout(try self.resolve(target)),
@@ -1428,6 +1594,13 @@ pub const Session = struct {
         self.focused_workspace = try self.ensureWorkspace(id);
     }
 
+    fn cmdMoveOutput(self: *Session, id: WindowId, output: OutputId) void {
+        self.atMut(id).output = output;
+        for (self.windows.items) |*window| {
+            if (self.isDescendant(window.id, id)) window.output = output;
+        }
+    }
+
     fn cmdCyclePanel(self: *Session, step: Step) !void {
         const ws = self.workspaces.items[self.focused_workspace];
         var ids: std.ArrayList(WindowId) = .empty;
@@ -1545,12 +1718,15 @@ pub const Session = struct {
     }
 
     fn adoptDialog(self: *Session, id: WindowId, parent: WindowId) void {
-        const dest = self.at(parent).?.workspace;
+        const owner = self.at(parent).?;
+        const dest = owner.workspace;
+        const parent_output = owner.output;
         const window = self.atMut(id);
         window.parent = parent;
         window.floating = true;
         window.pane = null;
         window.workspace = dest;
+        window.output = parent_output;
         const index = self.workspaceIndex(dest).?;
         self.focused_workspace = index;
         self.workspaces.items[index].focused_window = id;
@@ -2125,15 +2301,40 @@ pub const Session = struct {
         frames: *std.ArrayList(BuiltFrame),
         tabs: *std.ArrayList(WindowId),
         gpa: std.mem.Allocator,
+        limit: ?OutputId,
     ) !void {
         const node = self.nodes.items[id] orelse return;
         switch (node) {
-            .pane => |pane| try self.layoutPane(id, pane, rect, placements, frames, tabs, gpa),
+            .pane => |pane| try self.layoutPane(id, pane, rect, placements, frames, tabs, gpa, limit),
             .split => |split| {
+                if (limit) |output_id| {
+                    const first = self.nodeShows(split.first, output_id);
+                    const second = self.nodeShows(split.second, output_id);
+                    if (!first and !second) return;
+                    if (first and !second) {
+                        try self.layoutNode(split.first, rect, placements, frames, tabs, gpa, limit);
+                        return;
+                    }
+                    if (!first and second) {
+                        try self.layoutNode(split.second, rect, placements, frames, tabs, gpa, limit);
+                        return;
+                    }
+                }
                 const pair = splitRects(split, rect, self.fixedSpan(split.first, split.axis), self.fixedSpan(split.second, split.axis));
-                try self.layoutNode(split.first, pair[0], placements, frames, tabs, gpa);
-                try self.layoutNode(split.second, pair[1], placements, frames, tabs, gpa);
+                try self.layoutNode(split.first, pair[0], placements, frames, tabs, gpa, limit);
+                try self.layoutNode(split.second, pair[1], placements, frames, tabs, gpa, limit);
             },
+        }
+    }
+
+    fn nodeShows(self: *const Session, id: NodeId, output_id: OutputId) bool {
+        const node = self.nodes.items[id] orelse return false;
+        switch (node) {
+            .pane => |pane| {
+                for (pane.bars) |bar| for (bar.items) |wid| if (self.windowOn(wid, output_id)) return true;
+                return false;
+            },
+            .split => |split| return self.nodeShows(split.first, output_id) or self.nodeShows(split.second, output_id),
         }
     }
 
@@ -2146,31 +2347,50 @@ pub const Session = struct {
         frames: *std.ArrayList(BuiltFrame),
         tabs: *std.ArrayList(WindowId),
         gpa: std.mem.Allocator,
+        limit: ?OutputId,
     ) !void {
+        var scratch: [4]std.ArrayList(WindowId) = .{ .empty, .empty, .empty, .empty };
+        defer if (limit != null) for (&scratch) |*bar| bar.deinit(gpa);
+        var shown = pane;
+        if (limit) |output_id| {
+            var any = false;
+            for (pane.bars, 0..) |bar, index| {
+                for (bar.items) |wid| {
+                    if (!self.windowOn(wid, output_id)) continue;
+                    try scratch[index].append(gpa, wid);
+                    any = true;
+                }
+            }
+            if (!any) return;
+            if (shown.selected) |selected| {
+                if (!self.windowOn(selected, output_id)) shown.selected = null;
+            }
+            shown.bars = scratch;
+        }
         var present: [4]bool = @splat(false);
-        for (pane.bars, 0..) |bar, index| present[index] = bar.items.len > 0;
-        if (tabTotal(pane) == 0) present[edgeSlot(pane.preferred)] = true;
+        for (shown.bars, 0..) |bar, index| present[index] = bar.items.len > 0;
+        if (tabTotal(shown) == 0) present[edgeSlot(shown.preferred)] = true;
 
-        if (pane.collapsed) {
-            const edge = primaryEdge(pane);
+        if (shown.collapsed) {
+            const edge = primaryEdge(shown);
             const tab_start = tabs.items.len;
-            for (pane.bars) |bar| try tabs.appendSlice(gpa, bar.items);
+            for (shown.bars) |bar| try tabs.appendSlice(gpa, bar.items);
             try frames.append(gpa, .{
                 .pane = id,
                 .outer = rect,
                 .content = .{ .x = rect.x, .y = rect.y, .width = 0, .height = 0 },
                 .bar = rect,
                 .edge = edge,
-                .label_mode = pane.label_mode,
-                .name_orientation = pane.name_orientation,
+                .label_mode = shown.label_mode,
+                .name_orientation = shown.name_orientation,
                 .collapsed = true,
-                .selected = pane.selected,
+                .selected = shown.selected,
                 .tab_start = tab_start,
                 .tab_len = tabs.items.len - tab_start,
             });
         } else {
             const bars = barRects(rect, present);
-            for (pane.bars, 0..) |bar, index| {
+            for (shown.bars, 0..) |bar, index| {
                 if (!present[index]) continue;
                 const tab_start = tabs.items.len;
                 try tabs.appendSlice(gpa, bar.items);
@@ -2180,33 +2400,33 @@ pub const Session = struct {
                     .content = bars.content,
                     .bar = bars.rects[index],
                     .edge = slotEdge(index),
-                    .label_mode = pane.label_mode,
-                    .name_orientation = pane.name_orientation,
-                    .collapsed = false,
-                    .selected = pane.selected,
-                    .tab_start = tab_start,
+                .label_mode = shown.label_mode,
+                .name_orientation = shown.name_orientation,
+                .collapsed = false,
+                .selected = shown.selected,
+                .tab_start = tab_start,
                     .tab_len = bar.items.len,
                 });
             }
         }
 
         const laid = barRects(rect, present);
-        const filler = self.paneFiller(pane);
-        for (pane.bars, 0..) |bar, index| {
+        const filler = self.paneFiller(shown);
+        for (shown.bars, 0..) |bar, index| {
             for (bar.items, 0..) |wid, slot| {
                 // A collapsed pane keeps its windows in the pane's rectangle.
                 // The content size is zero; the surface stays hidden.
                 // A flyout stays in its slot and hangs over the pane.
                 const window = self.at(wid) orelse continue;
-                const flown = !pane.collapsed and window.flyout;
+                const flown = !shown.collapsed and window.flyout;
                 const hang = hangRect(slotEdge(index), laid.rects[index], laid.content, slot, bar.items.len);
                 try placements.append(gpa, .{
                     .window = wid,
-                    .rect = if (pane.collapsed) rect else if (flown) hang else laid.content,
-                    .visible = !pane.collapsed and (flown or filler == wid),
+                    .rect = if (shown.collapsed) rect else if (flown) hang else laid.content,
+                    .visible = !shown.collapsed and (flown or filler == wid),
                     .floating = false,
                     .z = if (flown) 1 else 0,
-                    .collapsed = pane.collapsed,
+                    .collapsed = shown.collapsed,
                 });
             }
         }
@@ -2232,9 +2452,11 @@ pub const Session = struct {
         frames: *std.ArrayList(BuiltFrame),
         tabs: *std.ArrayList(WindowId),
         gpa: std.mem.Allocator,
+        limit: ?OutputId,
     ) !void {
         for (self.windows.items) |window| {
             if (window.workspace != ws.id or window.pane != null) continue;
+            if (limit) |output_id| if (self.outputOf(window) != output_id) continue;
             var rect = floatRect(window, output, placements.items);
             var collapsed = window.collapsed;
             if (ws.maximized != null and ws.maximized.? == window.id) {
@@ -2410,6 +2632,7 @@ pub const Session = struct {
                 .pane = window.pane,
                 .place = window.place,
                 .workspace = window.workspace,
+                .output = window.output,
                 .home = window.home,
                 .flyout = window.flyout,
                 .desk_grants = window.desk_grants,

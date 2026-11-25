@@ -9,6 +9,7 @@ const grants = @import("grants.zig");
 
 pub const ListRequest = struct {
     workspaces: bool = false,
+    outputs: bool = false,
     json: bool = false,
 };
 
@@ -81,6 +82,10 @@ pub fn writeList(session: *const layout.Session, output: layout.Rect, json: bool
 
 pub fn writeWorkspaces(session: *const layout.Session, json: bool, gpa: std.mem.Allocator) ![]u8 {
     return session.writeWorkspaces(json, gpa);
+}
+
+pub fn writeOutputs(session: *const layout.Session, json: bool, gpa: std.mem.Allocator) ![]u8 {
+    return session.writeOutputs(json, gpa);
 }
 
 fn tokenize(text: []const u8, buf: []u8, out: *[24][]const u8) error{BadCommand}!usize {
@@ -246,6 +251,14 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         try only(toks[1..], &.{ "name" });
         return .{ .layout = .{ .visit = try targetOf(toks[1..]) } };
     }
+    if (eql(toks[0], "output")) {
+        if (toks.len < 2) return error.BadCommand;
+        if (eql(toks[1], "list")) {
+            try only(toks[2..], &.{ "json" });
+            return .{ .list = .{ .outputs = true, .json = boolean(toks[2..], "json") } };
+        }
+        return error.BadCommand;
+    }
     if (eql(toks[0], "workspace")) {
         if (toks.len < 2) return error.BadCommand;
         if (eql(toks[1], "list")) {
@@ -308,6 +321,13 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             try only(rest, &.{ "pane", "name" });
             if (!eql(pane, "focused")) return error.BadFlag;
             return .{ .layout = .{ .move_to_pane = .{ .target = try targetOf(rest) } } };
+        }
+        if (try flag(rest, "output")) |text| {
+            try only(rest, &.{ "output", "name" });
+            return .{ .layout = .{ .move_to_output = .{
+                .target = try targetOf(rest),
+                .output = try number(text),
+            } } };
         }
         try only(rest, &.{ "workspace", "name" });
         return .{ .layout = .{ .move_to_workspace = .{

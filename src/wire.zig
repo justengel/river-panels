@@ -278,7 +278,7 @@ pub const Conn = struct {
     sheet: ?GrantSheet = null,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
-    output: ?OutputSlot = null,
+    outputs: std.ArrayList(OutputSlot) = .empty,
     bindings_sent: bool = false,
     finished: bool = false,
     /// Set when a grant watch keeps the control socket open.
@@ -319,6 +319,7 @@ pub const Conn = struct {
         self.out.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
         self.keys.deinit(self.gpa);
+        self.outputs.deinit(self.gpa);
         self.adapter.deinit();
     }
 
@@ -370,8 +371,8 @@ pub const Conn = struct {
             try self.onManager(opcode, &rest);
             return;
         }
-        if (self.output != null and self.output.?.id == object) {
-            try self.onOutput(opcode, &rest);
+        if (self.outputIndex(object)) |index| {
+            try self.onOutput(index, opcode, &rest);
             return;
         }
         if (self.nodeOf(object) != null) {
@@ -442,15 +443,20 @@ pub const Conn = struct {
             },
             op_output_event => {
                 const id = try takeU32(rest);
-                if (self.output == null) self.output = .{ .id = id };
+                if (self.outputIndex(id) == null) try self.outputs.append(self.gpa, .{ .id = id });
             },
             op_seat_event => self.seat = try takeU32(rest),
             else => {},
         }
     }
 
-    fn onOutput(self: *Conn, opcode: u16, rest: *[]const u8) !void {
-        var slot = self.output orelse return;
+    fn outputIndex(self: *const Conn, object: u32) ?usize {
+        for (self.outputs.items, 0..) |slot, index| if (slot.id == object) return index;
+        return null;
+    }
+
+    fn onOutput(self: *Conn, index: usize, opcode: u16, rest: *[]const u8) !void {
+        var slot = self.outputs.items[index];
         var changed = false;
         switch (opcode) {
             2 => {
@@ -465,7 +471,7 @@ pub const Conn = struct {
                 const width = try takeI32(rest);
                 const height = try takeI32(rest);
                 if (width < 0 or height < 0) {
-                    self.output = slot;
+                    self.outputs.items[index] = slot;
                     return;
                 }
                 const next_w: u32 = @intCast(width);
@@ -477,11 +483,11 @@ pub const Conn = struct {
             },
             else => return,
         }
-        self.output = slot;
+        self.outputs.items[index] = slot;
         if (!slot.have_position or !slot.have_dimensions) return;
         if (slot.sent and !changed) return;
         slot.sent = true;
-        self.output = slot;
+        self.outputs.items[index] = slot;
         try self.adapter.push(.{ .output = .{
             .id = slot.id,
             .x = slot.x,
