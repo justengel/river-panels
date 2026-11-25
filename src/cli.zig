@@ -171,7 +171,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return error.MissingFlag;
         }
         if (eql(toks[1], "set")) {
-            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius", "border", "border-color", "hover" });
+            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius", "border", "border-color", "hover", "font" });
             const bar = try flag(toks[2..], "bar");
             const selected = try flag(toks[2..], "selected");
             const unselected = try flag(toks[2..], "unselected");
@@ -188,7 +188,8 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             const border = try span(toks[2..], "border");
             const border_color = try flag(toks[2..], "border-color");
             const hover = try flag(toks[2..], "hover");
-            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null and border == null and border_color == null and hover == null) return error.MissingFlag;
+            const font = try flag(toks[2..], "font");
+            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null and border == null and border_color == null and hover == null and font == null) return error.MissingFlag;
             var edit: layout.ThemeEdit = .{
                 .bar_size = bar_size,
                 .padding = padding,
@@ -204,6 +205,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             if (glyph_selected) |text| edit.glyph_selected = try rgb(text);
             if (border_color) |text| edit.border_color = try rgb(text);
             if (hover) |text| edit.hover = try rgb(text);
+            if (font) |text| edit.font = if (eql(text, "builtin")) .builtin else .{ .path = text };
             return .{ .layout = .{ .set_theme = edit } };
         }
         return error.BadCommand;

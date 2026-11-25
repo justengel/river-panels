@@ -440,6 +440,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
         \\border 0
         \\border-color glyph
         \\hover unselected
+        \\font builtin
         \\
     , defaults);
 
@@ -486,6 +487,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
         \\border 0
         \\border-color glyph
         \\hover unselected
+        \\font builtin
         \\
     , shown);
 
@@ -617,7 +619,7 @@ test "theme radius is saved with the theme and one undo writes the previous valu
 
     const defaults = try session.themeText(session.gpa);
     defer session.gpa.free(defaults);
-    try std.testing.expect(std.mem.endsWith(u8, defaults, "label-size 7\nradius 0\nborder 0\nborder-color glyph\nhover unselected\n"));
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "label-size 7\nradius 0\nborder 0\nborder-color glyph\nhover unselected\nfont builtin\n"));
     try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
 
     try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00");
@@ -638,7 +640,7 @@ test "theme radius is saved with the theme and one undo writes the previous valu
     defer session.gpa.free(shown);
     try std.testing.expect(std.mem.indexOf(u8, shown, "bar 112233\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "padding 6\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, shown, "radius 12\nborder 0\nborder-color glyph\nhover unselected\n"));
+    try std.testing.expect(std.mem.endsWith(u8, shown, "radius 12\nborder 0\nborder-color glyph\nhover unselected\nfont builtin\n"));
 
     // 0 is square and is stored. A missing number is refused and the theme stays.
     try metricApply(&session, "theme set --radius 0");
@@ -700,7 +702,7 @@ test "theme border is saved with the theme and one undo writes the previous valu
 
     const defaults = try session.themeText(session.gpa);
     defer session.gpa.free(defaults);
-    try std.testing.expect(std.mem.endsWith(u8, defaults, "radius 0\nborder 0\nborder-color glyph\nhover unselected\n"));
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "radius 0\nborder 0\nborder-color glyph\nhover unselected\nfont builtin\n"));
     try std.testing.expectEqual(@as(u32, 0), session.theme.border);
     try std.testing.expectEqual(@as(?u32, null), session.theme.border_color);
 
@@ -736,7 +738,7 @@ test "theme border is saved with the theme and one undo writes the previous valu
     const followed = try session.themeText(session.gpa);
     defer session.gpa.free(followed);
     try std.testing.expect(std.mem.indexOf(u8, followed, "glyph 0000FF\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, followed, "border 4\nborder-color glyph\nhover unselected\n"));
+    try std.testing.expect(std.mem.endsWith(u8, followed, "border 4\nborder-color glyph\nhover unselected\nfont builtin\n"));
 
     try metricApply(&session, "theme set --border-color FF00AA");
     try std.testing.expectEqual(@as(u32, 4), session.theme.border);
@@ -745,7 +747,7 @@ test "theme border is saved with the theme and one undo writes the previous valu
     try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
     const colored = try session.themeText(session.gpa);
     defer session.gpa.free(colored);
-    try std.testing.expect(std.mem.endsWith(u8, colored, "border 4\nborder-color FF00AA\nhover unselected\n"));
+    try std.testing.expect(std.mem.endsWith(u8, colored, "border 4\nborder-color FF00AA\nhover unselected\nfont builtin\n"));
 
     // The same border again is not another undo. A later glyph change leaves an explicit color.
     const held = session.undoDepth();
@@ -812,7 +814,7 @@ test "theme hover is saved with the theme and one undo writes the previous color
 
     const defaults = try session.themeText(session.gpa);
     defer session.gpa.free(defaults);
-    try std.testing.expect(std.mem.endsWith(u8, defaults, "border-color glyph\nhover unselected\n"));
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "border-color glyph\nhover unselected\nfont builtin\n"));
     try std.testing.expectEqual(@as(?u32, null), session.theme.hover);
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), session.theme.unselected);
 
@@ -841,7 +843,7 @@ test "theme hover is saved with the theme and one undo writes the previous color
     const shown = try session.themeText(session.gpa);
     defer session.gpa.free(shown);
     try std.testing.expect(std.mem.indexOf(u8, shown, "unselected CC0000\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, shown, "hover FF00AA\n"));
+    try std.testing.expect(std.mem.endsWith(u8, shown, "hover FF00AA\nfont builtin\n"));
 
     const held = session.undoDepth();
     try metricApply(&session, "theme set --hover FF00AA");
@@ -891,6 +893,119 @@ test "theme hover is saved with the theme and one undo writes the previous color
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), aged.theme.unselected);
     try std.testing.expectEqual(@as(?u32, null), aged.theme.hover);
     try std.testing.expectEqual(@as(u32, 0), aged.theme.border);
+}
+
+test "theme font loads a bdf face and one undo writes the previous face back" {
+    const layout = @import("layout.zig");
+    const face = "examples/tiny.bdf";
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const store = "/tmp/river-panels-bdf-font/theme";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink("/tmp/river-panels-bdf-font-old");
+    _ = std.os.linux.unlink("/tmp/river-panels-bdf-font-bad.bdf");
+    _ = std.os.linux.unlink("/tmp/river-panels-bdf-font-missing-face");
+    try session.loadTheme(store);
+
+    const defaults = try session.themeText(session.gpa);
+    defer session.gpa.free(defaults);
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "hover unselected\nfont builtin\n"));
+    try std.testing.expect(session.font_path == null);
+
+    const opened = session.undoDepth();
+    try metricApply(&session, "theme set --font builtin");
+    try std.testing.expectEqual(opened, session.undoDepth());
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --font"));
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-no-such-font.bdf"));
+    try writeWhole("/tmp/river-panels-bdf-font-bad.bdf", "not a font\n");
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-bdf-font-bad.bdf"));
+    try std.testing.expectError(error.MissingFlag, metricLine("theme set --font examples/tiny.bdf --bar 112233"));
+    try std.testing.expectEqual(opened, session.undoDepth());
+    try std.testing.expect(session.font_path == null);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), session.theme.bar);
+
+    try metricApply(&session, "theme set --font examples/tiny.bdf");
+    try std.testing.expectEqual(opened + 1, session.undoDepth());
+    try std.testing.expectEqualStrings(face, session.font_path.?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 4), session.theme.padding);
+    try std.testing.expectEqual(@as(?u32, null), session.theme.hover);
+    const shown = try session.themeText(session.gpa);
+    defer session.gpa.free(shown);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "font examples/tiny.bdf\n"));
+
+    const held = session.undoDepth();
+    try metricApply(&session, "theme set --font examples/tiny.bdf");
+    try std.testing.expectEqual(held, session.undoDepth());
+
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00 --font examples/tiny.bdf");
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), session.theme.selected);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), session.theme.glyph);
+    try std.testing.expectEqualStrings(face, session.font_path.?);
+
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-no-such-font.bdf"));
+    try std.testing.expectEqualStrings(face, session.font_path.?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+
+    try metricApply(&session, "theme set --font builtin");
+    try std.testing.expect(session.font_path == null);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    const cleared = try session.themeText(session.gpa);
+    defer session.gpa.free(cleared);
+    try std.testing.expect(std.mem.endsWith(u8, cleared, "font builtin\n"));
+
+    var loaded = try layout.Session.init(std.testing.allocator);
+    defer loaded.deinit();
+    try loaded.loadTheme(store);
+    try std.testing.expect(loaded.font_path == null);
+    try std.testing.expectEqual(session.theme, loaded.theme);
+
+    try session.apply(.undo);
+    try std.testing.expectEqualStrings(face, session.font_path.?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    var written = try layout.Session.init(std.testing.allocator);
+    defer written.deinit();
+    try written.loadTheme(store);
+    try std.testing.expectEqualStrings(face, written.font_path.?);
+    try std.testing.expectEqual(session.theme, written.theme);
+
+    const old =
+        \\bar AA0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\background none
+        \\
+    ;
+    try writeWhole("/tmp/river-panels-bdf-font-old", old);
+    var aged = try layout.Session.init(std.testing.allocator);
+    defer aged.deinit();
+    try aged.loadTheme("/tmp/river-panels-bdf-font-old");
+    try std.testing.expectEqual(@as(u32, 0xFFAA0000), aged.theme.bar);
+    try std.testing.expect(aged.font_path == null);
+
+    const missing_face =
+        \\bar BB0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\font /tmp/river-panels-no-such-font.bdf
+        \\background none
+        \\
+    ;
+    try writeWhole("/tmp/river-panels-bdf-font-missing-face", missing_face);
+    var started = try layout.Session.init(std.testing.allocator);
+    defer started.deinit();
+    try started.loadTheme("/tmp/river-panels-bdf-font-missing-face");
+    try std.testing.expectEqual(@as(u32, 0xFFBB0000), started.theme.bar);
+    try std.testing.expect(started.font_path == null);
+    const fell = try started.themeText(started.gpa);
+    defer started.gpa.free(fell);
+    try std.testing.expect(std.mem.endsWith(u8, fell, "font builtin\n"));
 }
 
 fn writeWhole(path: [*:0]const u8, bytes: []const u8) !void {

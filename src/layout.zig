@@ -105,6 +105,53 @@ pub const Theme = struct {
     hover: ?u32 = null,
 };
 
+/// A loaded BDF glyph. Bits are packed rows, leftmost pixel in the high bit.
+pub const BdfGlyph = struct {
+    code: u8,
+    width: u32,
+    height: u32,
+    bits: []u8,
+};
+
+/// The bitmap face used in place of the built-in 5 by 7 glyphs.
+pub const BdfFont = struct {
+    glyphs: []BdfGlyph,
+
+    pub fn deinit(self: *BdfFont, gpa: std.mem.Allocator) void {
+        for (self.glyphs) |glyph| gpa.free(glyph.bits);
+        gpa.free(self.glyphs);
+        self.* = .{ .glyphs = &.{} };
+    }
+
+    pub fn find(self: *const BdfFont, code: u8) ?BdfGlyph {
+        for (self.glyphs) |glyph| if (glyph.code == code) return glyph;
+        return null;
+    }
+
+    pub fn clone(self: BdfFont, gpa: std.mem.Allocator) !BdfFont {
+        const glyphs = try gpa.alloc(BdfGlyph, self.glyphs.len);
+        errdefer gpa.free(glyphs);
+        var filled: usize = 0;
+        errdefer for (glyphs[0..filled]) |glyph| gpa.free(glyph.bits);
+        for (self.glyphs) |glyph| {
+            glyphs[filled] = .{
+                .code = glyph.code,
+                .width = glyph.width,
+                .height = glyph.height,
+                .bits = try gpa.dupe(u8, glyph.bits),
+            };
+            filled += 1;
+        }
+        return .{ .glyphs = glyphs };
+    }
+};
+
+/// `builtin` is the 5 by 7 face. A path is a BDF file.
+pub const FontPick = union(enum) {
+    builtin,
+    path: []const u8,
+};
+
 /// A theme change that leaves out whatever the command did not set.
 pub const ThemeEdit = struct {
     bar: ?u32 = null,
@@ -120,6 +167,7 @@ pub const ThemeEdit = struct {
     border: ?u32 = null,
     border_color: ?u32 = null,
     hover: ?u32 = null,
+    font: ?FontPick = null,
 
     pub fn applyTo(self: ThemeEdit, theme: *Theme) void {
         if (self.bar) |value| theme.bar = value;
@@ -475,7 +523,15 @@ const Snapshot = struct {
     theme: Theme,
     background: DeskBackground,
     background_path: ?[]u8 = null,
+    font_path: ?[]u8 = null,
+    face: ?BdfFont = null,
     factors: []OutputFactor,
+};
+
+const PreparedFace = union(enum) {
+    keep,
+    builtin,
+    loaded: struct { path: []u8, face: BdfFont },
 };
 
 const ParentSlot = enum { first, second };
@@ -515,6 +571,10 @@ pub const Session = struct {
     background_path: ?[]u8 = null,
     /// Config file for this session. Null in a session that does not persist.
     theme_path: ?[]u8 = null,
+    /// BDF path. Null is the built-in 5 by 7 face.
+    font_path: ?[]u8 = null,
+    /// Parsed BDF. Null uses the built-in glyphs.
+    face: ?BdfFont = null,
     /// Owner file that holds the passphrase hash. Null until a store is named.
     lock_path: ?[]u8 = null,
     /// Salted hash of the passphrase. The passphrase itself is not stored.
@@ -536,6 +596,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.freeBackground(&self.background);
         self.freeBackgroundPath();
+        self.clearFace();
         if (self.theme_path) |path| self.gpa.free(path);
         if (self.lock_path) |path| self.gpa.free(path);
         if (self.pass_hash) |hash| self.gpa.free(hash);
@@ -582,6 +643,11 @@ pub const Session = struct {
         } else {
             try writer.print("hover unselected\n", .{});
         }
+        if (self.font_path) |path| {
+            try writer.print("font {s}\n", .{path});
+        } else {
+            try writer.print("font builtin\n", .{});
+        }
     }
 
     /// Load a saved theme from the owner config file. A missing file keeps the
@@ -604,6 +670,7 @@ pub const Session = struct {
         var kind: enum { missing, none, color, image } = .missing;
         var color: u32 = 0;
         var image: []const u8 = "";
+        var font_value: ?[]const u8 = null;
         var start: usize = 0;
         while (start < text.len) {
             const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
@@ -644,6 +711,8 @@ pub const Session = struct {
                 theme.border_color = if (std.mem.eql(u8, value, "glyph")) null else try parseRgb(value);
             } else if (std.mem.eql(u8, key, "hover")) {
                 theme.hover = if (std.mem.eql(u8, value, "unselected")) null else try parseRgb(value);
+            } else if (std.mem.eql(u8, key, "font")) {
+                font_value = value;
             } else if (std.mem.eql(u8, key, "background")) {
                 if (std.mem.eql(u8, value, "none")) {
                     kind = .none;
@@ -681,6 +750,17 @@ pub const Session = struct {
                 self.background_path = kept;
             },
         }
+        self.clearFace();
+        const wanted = font_value orelse return;
+        if (std.mem.eql(u8, wanted, "builtin")) return;
+        const loaded_face = loadBdf(self.gpa, wanted) catch return;
+        const stored = self.gpa.dupe(u8, wanted) catch |err| {
+            var doomed = loaded_face;
+            doomed.deinit(self.gpa);
+            return err;
+        };
+        self.font_path = stored;
+        self.face = loaded_face;
     }
 
     fn saveTheme(self: *Session) !void {
@@ -707,6 +787,33 @@ pub const Session = struct {
     fn freeBackgroundPath(self: *Session) void {
         if (self.background_path) |path| self.gpa.free(path);
         self.background_path = null;
+    }
+
+    fn clearFace(self: *Session) void {
+        self.freeOwnedFace(&self.font_path, &self.face);
+    }
+
+    fn freeOwnedFace(self: *const Session, path: *?[]u8, face: *?BdfFont) void {
+        if (path.*) |text| self.gpa.free(text);
+        path.* = null;
+        if (face.*) |*font| font.deinit(self.gpa);
+        face.* = null;
+    }
+
+    fn prepareFace(self: *Session, edit: ThemeEdit) !PreparedFace {
+        const pick = edit.font orelse return .keep;
+        switch (pick) {
+            .builtin => return .builtin,
+            .path => |path| {
+                const loaded = try loadBdf(self.gpa, path);
+                const copy = self.gpa.dupe(u8, path) catch |err| {
+                    var doomed = loaded;
+                    doomed.deinit(self.gpa);
+                    return err;
+                };
+                return .{ .loaded = .{ .path = copy, .face = loaded } };
+            },
+        }
     }
 
     /// Read a PNG, PPM, or baseline JPEG. A missing file is `MissingImage` and is not an edit.
@@ -886,7 +993,12 @@ pub const Session = struct {
         if (cmd != .set_theme) return false;
         var next = self.theme;
         cmd.set_theme.applyTo(&next);
-        return std.meta.eql(next, self.theme);
+        if (!std.meta.eql(next, self.theme)) return false;
+        const pick = cmd.set_theme.font orelse return true;
+        return switch (pick) {
+            .builtin => self.font_path == null,
+            .path => |path| if (self.font_path) |have| std.mem.eql(u8, have, path) else false,
+        };
     }
 
     fn sameDialog(self: *const Session, cmd: Command) bool {
@@ -1674,7 +1786,17 @@ pub const Session = struct {
             .split => |spec| try self.cmdSplit(spec),
             .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
             .set_theme => |edit| {
+                const prepared = try self.prepareFace(edit);
                 edit.applyTo(&self.theme);
+                switch (prepared) {
+                    .keep => {},
+                    .builtin => self.clearFace(),
+                    .loaded => |got| {
+                        self.clearFace();
+                        self.font_path = got.path;
+                        self.face = got.face;
+                    },
+                }
                 try self.saveTheme();
             },
             .set_background => |spec| switch (spec) {
@@ -2915,6 +3037,13 @@ pub const Session = struct {
         }
         const background_path = if (self.background_path) |path| try self.gpa.dupe(u8, path) else null;
         errdefer if (background_path) |path| self.gpa.free(path);
+        const font_path = if (self.font_path) |path| try self.gpa.dupe(u8, path) else null;
+        errdefer if (font_path) |path| self.gpa.free(path);
+        const face = if (self.face) |font| try font.clone(self.gpa) else null;
+        errdefer if (face) |font| {
+            var copy = font;
+            copy.deinit(self.gpa);
+        };
         const factors = try self.gpa.alloc(OutputFactor, self.outputs.items.len);
         errdefer self.gpa.free(factors);
         for (self.outputs.items, 0..) |output, index| {
@@ -2931,6 +3060,8 @@ pub const Session = struct {
             .theme = self.theme,
             .background = background,
             .background_path = background_path,
+            .font_path = font_path,
+            .face = face,
             .factors = factors,
         };
     }
@@ -2994,6 +3125,9 @@ pub const Session = struct {
         self.background = snap.background;
         self.freeBackgroundPath();
         self.background_path = snap.background_path;
+        self.clearFace();
+        self.font_path = snap.font_path;
+        self.face = snap.face;
         for (snap.factors) |saved| {
             if (self.outputIndex(saved.id)) |index| self.outputs.items[index].factor = saved.factor;
         }
@@ -3006,6 +3140,7 @@ pub const Session = struct {
         snap.workspaces.deinit(self.gpa);
         self.freeBackground(&snap.background);
         if (snap.background_path) |path| self.gpa.free(path);
+        self.freeOwnedFace(&snap.font_path, &snap.face);
         self.gpa.free(snap.factors);
     }
 
@@ -3692,6 +3827,115 @@ fn envIn(text: []const u8, name: []const u8) []const u8 {
         }
     }
     return "";
+}
+
+fn loadBdf(gpa: std.mem.Allocator, path: []const u8) !BdfFont {
+    const bytes = readWhole(gpa, path) catch return error.BadFont;
+    defer gpa.free(bytes);
+    return parseBdf(gpa, bytes) catch return error.BadFont;
+}
+
+fn parseBdf(gpa: std.mem.Allocator, text: []const u8) !BdfFont {
+    var glyphs: std.ArrayList(BdfGlyph) = .empty;
+    errdefer {
+        for (glyphs.items) |glyph| gpa.free(glyph.bits);
+        glyphs.deinit(gpa);
+    }
+    var saw_start = false;
+    var saw_end = false;
+    var cursor: usize = 0;
+    while (cursor < text.len and !saw_end) {
+        const row = nextBdfLine(text, &cursor);
+        if (row.len == 0) continue;
+        if (!saw_start) {
+            if (std.mem.startsWith(u8, row, "STARTFONT")) saw_start = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, row, "STARTCHAR")) {
+            if (glyphs.items.len == 256) return error.BadFont;
+            if (try parseBdfChar(gpa, text, &cursor)) |glyph| try glyphs.append(gpa, glyph);
+        } else if (std.mem.eql(u8, row, "ENDFONT")) {
+            saw_end = true;
+        }
+    }
+    if (!saw_start or !saw_end) return error.BadFont;
+    return .{ .glyphs = try glyphs.toOwnedSlice(gpa) };
+}
+
+fn parseBdfChar(gpa: std.mem.Allocator, text: []const u8, cursor: *usize) !?BdfGlyph {
+    var encoding: ?i32 = null;
+    var width: ?u32 = null;
+    var height: ?u32 = null;
+    var rows: std.ArrayList(u8) = .empty;
+    errdefer rows.deinit(gpa);
+    var in_bitmap = false;
+    while (cursor.* < text.len) {
+        const row = nextBdfLine(text, cursor);
+        if (row.len == 0) continue;
+        if (std.mem.eql(u8, row, "ENDCHAR")) {
+            const code = encoding orelse return error.BadFont;
+            const w = width orelse return error.BadFont;
+            const h = height orelse return error.BadFont;
+            if (w == 0 or h == 0 or w > 64 or h > 64) return error.BadFont;
+            const stride = (w + 7) / 8;
+            if (rows.items.len != stride * h) return error.BadFont;
+            if (code < 0 or code > 255) {
+                rows.deinit(gpa);
+                return null;
+            }
+            return .{
+                .code = @intCast(code),
+                .width = w,
+                .height = h,
+                .bits = try rows.toOwnedSlice(gpa),
+            };
+        }
+        if (in_bitmap) {
+            const w = width orelse return error.BadFont;
+            try appendBdfRow(gpa, &rows, row, (w + 7) / 8);
+            continue;
+        }
+        if (std.mem.startsWith(u8, row, "ENCODING ")) {
+            encoding = std.fmt.parseInt(i32, std.mem.trim(u8, row["ENCODING ".len..], " "), 10) catch return error.BadFont;
+        } else if (std.mem.startsWith(u8, row, "BBX ")) {
+            var parts = std.mem.tokenizeScalar(u8, row["BBX ".len..], ' ');
+            const w = std.fmt.parseInt(u32, parts.next() orelse return error.BadFont, 10) catch return error.BadFont;
+            const h = std.fmt.parseInt(u32, parts.next() orelse return error.BadFont, 10) catch return error.BadFont;
+            width = w;
+            height = h;
+        } else if (std.mem.eql(u8, row, "BITMAP")) {
+            if (width == null or height == null) return error.BadFont;
+            in_bitmap = true;
+        }
+    }
+    return error.BadFont;
+}
+
+fn appendBdfRow(gpa: std.mem.Allocator, rows: *std.ArrayList(u8), text: []const u8, stride: u32) !void {
+    if (text.len < stride * 2 or text.len % 2 != 0) return error.BadFont;
+    var index: u32 = 0;
+    while (index < stride) : (index += 1) {
+        const hi = bdfNibble(text[index * 2]) orelse return error.BadFont;
+        const lo = bdfNibble(text[index * 2 + 1]) orelse return error.BadFont;
+        try rows.append(gpa, @intCast((hi << 4) | lo));
+    }
+}
+
+fn bdfNibble(byte: u8) ?u8 {
+    return switch (byte) {
+        '0'...'9' => byte - '0',
+        'a'...'f' => byte - 'a' + 10,
+        'A'...'F' => byte - 'A' + 10,
+        else => null,
+    };
+}
+
+fn nextBdfLine(text: []const u8, cursor: *usize) []const u8 {
+    const at = cursor.*;
+    var end = at;
+    while (end < text.len and text[end] != '\n') : (end += 1) {}
+    cursor.* = if (end < text.len) end + 1 else text.len;
+    return std.mem.trim(u8, text[at..end], " \t\r");
 }
 
 fn readWhole(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -4409,6 +4653,7 @@ test "theme set replaces the colors and undo restores them" {
         \\border 0
         \\border-color glyph
         \\hover unselected
+        \\font builtin
         \\
     , shown);
 
@@ -4444,6 +4689,7 @@ test "theme set replaces the colors and undo restores them" {
         \\border 0
         \\border-color glyph
         \\hover unselected
+        \\font builtin
         \\
     , painted);
 

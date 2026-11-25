@@ -1124,7 +1124,7 @@ pub const Conn = struct {
             const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(step));
             fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.unselected);
             const text_y = row_y + glyphInset(thick, box.h);
-            paintWord(pixels, list.width, list.height, word, list.row_x + @as(i32, @intCast(theme.padding)), text_y, theme.glyph, box);
+            paintWord(pixels, list.width, list.height, word, list.row_x + @as(i32, @intCast(theme.padding)), text_y, theme.glyph, box, self.activeFace());
             paintBorder(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.radius, theme.border, borderInk(theme));
             coverCorners(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.radius, theme.bar);
         }
@@ -1773,6 +1773,11 @@ pub const Conn = struct {
         }
     }
 
+    fn activeFace(self: *const Conn) ?*const layout.BdfFont {
+        if (self.adapter.session.face) |*face| return face;
+        return null;
+    }
+
     fn hoverAt(self: *const Conn) ?HoverAt {
         const point = self.pointerGlobal() orelse return null;
         for (self.bars.items) |*bar| {
@@ -1796,7 +1801,7 @@ pub const Conn = struct {
             if (spec.width == 0 or spec.height == 0) continue;
             const slot = self.existingBar(spec) orelse continue;
             if (slot.surface != surface) continue;
-            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme);
+            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme, self.activeFace());
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
@@ -1840,7 +1845,7 @@ pub const Conn = struct {
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
             if (is_new) try born.append(self.gpa, slot.node);
-            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme);
+            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme, self.activeFace());
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
@@ -2587,7 +2592,7 @@ pub const Conn = struct {
             const top = @as(i32, @intCast(index)) * @as(i32, @intCast(listStep(theme)));
             const y = top + glyphInset(listThick(theme), box.h);
             if (y >= @as(i32, @intCast(height))) break;
-            paintWord(pixels, width, height, line, @intCast(theme.padding), y, color_selected, box);
+            paintWord(pixels, width, height, line, @intCast(theme.padding), y, color_selected, box, self.activeFace());
         }
         return pixels;
     }
@@ -2953,7 +2958,7 @@ fn copyWord(word: []const u8, dest: []u8) u8 {
     return @intCast(len);
 }
 
-fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme: layout.Theme) ![]u32 {
+fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme: layout.Theme, face: ?*const layout.BdfFont) ![]u32 {
     const count = try std.math.mul(u32, spec.width, spec.height);
     const pixels = try gpa.alloc(u32, count);
     @memset(pixels, theme.bar);
@@ -2967,7 +2972,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
             fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
         } else {
             const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
-            paintTitle(pixels, spec, slot, ink, theme);
+            paintTitle(pixels, spec, slot, ink, theme, face);
         }
         paintBorder(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.border, borderInk(theme));
         coverCorners(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.bar);
@@ -2975,7 +2980,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
     return pixels;
 }
 
-fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme) void {
+fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme, face: ?*const layout.BdfFont) void {
     const edge = spec.edge[0..spec.edge_len];
     const side = std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right");
     const stacked = side or
@@ -2998,7 +3003,7 @@ fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: 
         while (row < box.h) : (row += 1) {
             var col: u32 = 0;
             while (col < box.w) : (col += 1) {
-                if (!glyphInk(raw, col, row, box)) continue;
+                if (!glyphInk(raw, col, row, box, face)) continue;
                 stamp(pixels, spec, gx + @as(i32, @intCast(col)), gy + @as(i32, @intCast(row)), ink);
             }
         }
@@ -3103,7 +3108,7 @@ fn fillRaw(pixels: []u32, stride: u32, limit: u32, x: i32, y: i32, width: u32, h
     }
 }
 
-fn paintWord(pixels: []u32, width: u32, height: u32, word: []const u8, x: i32, y: i32, ink: u32, box: GlyphBox) void {
+fn paintWord(pixels: []u32, width: u32, height: u32, word: []const u8, x: i32, y: i32, ink: u32, box: GlyphBox, face: ?*const layout.BdfFont) void {
     const step: i32 = @intCast(box.w + 1);
     for (word, 0..) |raw, index| {
         const gx = x + @as(i32, @intCast(index)) * step;
@@ -3111,7 +3116,7 @@ fn paintWord(pixels: []u32, width: u32, height: u32, word: []const u8, x: i32, y
         while (row < box.h) : (row += 1) {
             var col: u32 = 0;
             while (col < box.w) : (col += 1) {
-                if (!glyphInk(raw, col, row, box)) continue;
+                if (!glyphInk(raw, col, row, box, face)) continue;
                 stampRaw(pixels, width, height, gx + @as(i32, @intCast(col)), y + @as(i32, @intCast(row)), ink);
             }
         }
@@ -3126,13 +3131,28 @@ fn glyphBox(label: u32) GlyphBox {
     return .{ .w = w, .h = h };
 }
 
-fn glyphInk(raw: u8, col: u32, row: u32, box: GlyphBox) bool {
+fn glyphInk(raw: u8, col: u32, row: u32, box: GlyphBox, face: ?*const layout.BdfFont) bool {
+    if (face) |font| {
+        if (font.find(raw)) |glyph_bits| return bdfInk(glyph_bits, col, row, box);
+    }
     const rows = glyph(raw) orelse return false;
     if (box.w == 0 or box.h == 0) return false;
     const sx = (col * 5) / box.w;
     const sy = (row * 7) / box.h;
     if (sx >= 5 or sy >= 7) return false;
     return (rows[@intCast(sy)] & (@as(u8, 0x10) >> @intCast(sx))) != 0;
+}
+
+fn bdfInk(glyph_bits: layout.BdfGlyph, col: u32, row: u32, box: GlyphBox) bool {
+    if (box.w == 0 or box.h == 0 or glyph_bits.width == 0 or glyph_bits.height == 0) return false;
+    const sx = (col * glyph_bits.width) / box.w;
+    const sy = (row * glyph_bits.height) / box.h;
+    if (sx >= glyph_bits.width or sy >= glyph_bits.height) return false;
+    const stride = (glyph_bits.width + 7) / 8;
+    const at = sy * stride + sx / 8;
+    if (at >= glyph_bits.bits.len) return false;
+    const shift: u3 = @intCast(7 - (sx % 8));
+    return (glyph_bits.bits[at] >> shift) & 1 == 1;
 }
 
 /// Today's menu rows are 16px under a 28px bar. Scale with bar-size so an old theme stays put.
@@ -6415,6 +6435,106 @@ test "theme hover colors the unselected slot under the pointer" {
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 0).?);
+}
+
+test "a bdf font replaces the built-in title and list glyphs" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // Built-in F is ink at the top-left of the glyph. T is ink on the selected tab.
+    try std.testing.expect(conn.adapter.session.font_path == null);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
+
+    var buf: [256]u8 = undefined;
+    const loaded = try cli.parseLine("theme set --font examples/tiny.bdf", &buf);
+    switch (loaded) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const drawn = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, drawn);
+    try conn.push(bytes.items);
+    // F is the fixture's second-row pixel. T is not in the fixture, so it stays built-in.
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(5, 11).?);
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 11).?);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    // "top" uses the fixture t, which is blank on the first row and ink on the second.
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.menuPixel(12, 12).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.menuPixel(12, 13).?);
+
+    const scaled = try cli.parseLine("theme set --label-size 14", &buf);
+    switch (scaled) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const bigger = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, bigger);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(4, 7).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(6, 9).?);
+
+    const flat = try cli.parseLine("theme set --label-size 7", &buf);
+    switch (flat) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    const stacked = try cli.parseLine("tabs label --mode vertical-text", &buf);
+    switch (stacked) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const down = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, down);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(197, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(198, 5).?);
+
+    const named = try cli.parseLine("tabs label --mode name", &buf);
+    switch (named) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    const builtin = try cli.parseLine("theme set --font builtin", &buf);
+    switch (builtin) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const restored = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, restored);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.font_path == null);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
 }
 
 test "a name label paints the title into the tab slot" {
