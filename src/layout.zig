@@ -1047,6 +1047,7 @@ pub const Session = struct {
         const ws_id = self.workspaces.items[ws_index].id;
         try self.paneMut(pane_id).bars[edgeSlot(edge)].append(self.gpa, id);
         self.paneMut(pane_id).selected = id;
+        self.leadTab(pane_id, id);
         const window = self.atMut(id);
         window.pane = pane_id;
         window.floating = false;
@@ -1099,7 +1100,6 @@ pub const Session = struct {
             self.atMut(id).floating = false;
         }
         try self.addTab(dest, id, self.defaultEdge(dest));
-        self.leadTab(dest, id);
     }
 
     fn leadTab(self: *Session, pane_id: NodeId, id: WindowId) void {
@@ -1223,6 +1223,7 @@ pub const Session = struct {
         if (pane) |pane_id| {
             self.workspaces.items[index].focused_pane = pane_id;
             self.paneMut(pane_id).selected = id;
+            self.leadTab(pane_id, id);
         }
     }
 

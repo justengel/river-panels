@@ -189,8 +189,8 @@ test "the session admits two windows and emits proposals and shell geometry" {
         \\focus 11
         \\manage_finish
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 400 28 0 Firefox
-        \\tab 1 top 1 400 0 400 28 1 Terminal
+        \\tab 1 top 0 0 0 400 28 1 Terminal
+        \\tab 1 top 1 400 0 400 28 0 Firefox
         \\content 1 0 28 800 572
         \\
     , text);
