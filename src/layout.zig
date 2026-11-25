@@ -83,6 +83,8 @@ pub const Command = union(enum) {
     split: struct {
         toward: SplitToward,
         ratio_bps: u16 = 5000,
+        /// When set, that window leaves its pane for the new one.
+        target: ?Target = null,
     },
     change_edge: TabEdge,
     /// Move one tiled window onto an edge of its pane. Other edges stay.
@@ -763,7 +765,15 @@ pub const Session = struct {
             },
             .retitle => |spec| _ = try self.resolve(spec.target),
             .set_icon => |spec| _ = try self.resolve(spec.target),
-            .split, .change_edge, .change_label_mode, .change_name_orientation => {
+            .split => |spec| {
+                if (spec.target) |target| {
+                    const id = try self.resolve(target);
+                    if (self.at(id).?.pane == null) return error.NoFocusedPane;
+                } else if (self.workspaces.items[self.focused_workspace].focused_pane == null) {
+                    return error.NoFocusedPane;
+                }
+            },
+            .change_edge, .change_label_mode, .change_name_orientation => {
                 if (self.workspaces.items[self.focused_workspace].focused_pane == null) {
                     return error.NoFocusedPane;
                 }
@@ -806,7 +816,7 @@ pub const Session = struct {
             .focus_workspace => |id| try self.cmdFocusWorkspace(id),
             .retitle => |spec| try self.cmdRetitle(try self.resolve(spec.target), spec.title),
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
-            .split => |spec| try self.cmdSplit(spec.toward, spec.ratio_bps),
+            .split => |spec| try self.cmdSplit(spec),
             .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
             .label_pane => |spec| self.paneMut(spec.pane).label_mode = spec.mode,
@@ -882,12 +892,25 @@ pub const Session = struct {
         self.gpa.free(old);
     }
 
-    fn cmdSplit(self: *Session, toward: SplitToward, ratio_bps: u16) !void {
-        const pane_id = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
-        self.split_toward = toward;
-        const spawned = try self.splitPane(pane_id, toward, clampRatio(ratio_bps));
-        self.workspaces.items[self.focused_workspace].focused_pane = spawned;
-        self.workspaces.items[self.focused_workspace].focused_window = null;
+    fn cmdSplit(self: *Session, spec: @FieldType(Command, "split")) !void {
+        const moved = if (spec.target) |target| try self.resolve(target) else null;
+        const pane_id = if (moved) |id|
+            (self.at(id).?.pane orelse return error.NoFocusedPane)
+        else
+            (self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane);
+        if (moved) |id| self.focusWindow(id);
+        self.split_toward = spec.toward;
+        const spawned = try self.splitPane(pane_id, spec.toward, clampRatio(spec.ratio_bps));
+        if (moved) |id| {
+            self.removeTab(pane_id, id);
+            const window = self.atMut(id);
+            window.pane = null;
+            window.floating = false;
+            try self.addTab(spawned, id, .top);
+        } else {
+            self.workspaces.items[self.focused_workspace].focused_pane = spawned;
+            self.workspaces.items[self.focused_workspace].focused_window = null;
+        }
     }
 
     fn cmdSelect(self: *Session, index: usize) void {

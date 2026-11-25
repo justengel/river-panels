@@ -868,14 +868,69 @@ pub const Conn = struct {
     fn releaseTab(self: *Conn) void {
         const drag = self.drag orelse return;
         self.drag = null;
-        const hit = self.slotAt(.{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y });
+        const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
+        const hit = self.slotAt(point);
         if (drag.floating) {
             self.releaseFloat(drag, hit);
             return;
         }
-        const found = hit orelse return;
-        if (found.pane == drag.pane) return;
-        self.dropOnBar(drag, found);
+        if (hit) |found| {
+            if (found.pane != drag.pane) {
+                self.dropOnBar(drag, found);
+                return;
+            }
+        }
+        if (self.pointer_x == drag.press_x and self.pointer_y == drag.press_y) return;
+        const skip = if (hit != null) self.barAxis(point) else null;
+        if (self.edgeBand(point, skip)) |toward| self.splitOff(drag, toward);
+    }
+
+    const BarAxis = enum { horizontal, vertical };
+
+    fn barAxis(self: *const Conn, point: Point) ?BarAxis {
+        const bar = self.barAt(point) orelse return null;
+        const edge = bar.edge[0..bar.edge_len];
+        if (std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right")) return .vertical;
+        return .horizontal;
+    }
+
+    fn offerBand(best: *?layout.SplitToward, best_inset: *i32, toward: layout.SplitToward, inset: i32, band: i32) void {
+        if (inset >= band) return;
+        if (best.* == null or inset < best_inset.*) {
+            best.* = toward;
+            best_inset.* = inset;
+        }
+    }
+
+    /// Outer 28px of the output. The bar under the pointer does not count as its own edge.
+    fn edgeBand(self: *const Conn, point: Point, skip: ?BarAxis) ?layout.SplitToward {
+        const output = self.adapter.output orelse return null;
+        const band: i32 = layout.bar_thickness;
+        const left_edge = output.x + self.adapter.origin_x;
+        const top_edge = output.y + self.adapter.origin_y;
+        const right_edge = left_edge + @as(i32, @intCast(output.width));
+        const bottom_edge = top_edge + @as(i32, @intCast(output.height));
+        const horizontal = if (skip) |axis| axis == .horizontal else false;
+        const vertical = if (skip) |axis| axis == .vertical else false;
+        var best: ?layout.SplitToward = null;
+        var best_inset: i32 = 0;
+        if (!vertical) {
+            offerBand(&best, &best_inset, .left, point.x - left_edge, band);
+            offerBand(&best, &best_inset, .right, (right_edge - 1) - point.x, band);
+        }
+        if (!horizontal) {
+            offerBand(&best, &best_inset, .above, point.y - top_edge, band);
+            offerBand(&best, &best_inset, .below, (bottom_edge - 1) - point.y, band);
+        }
+        return best;
+    }
+
+    fn splitOff(self: *Conn, drag: Drag, toward: layout.SplitToward) void {
+        self.adapter.apply(.{ .split = .{
+            .toward = toward,
+            .target = .{ .title = drag.title[0..drag.title_len] },
+        } }) catch {};
+        self.markDirty();
     }
 
     fn releaseFloat(self: *Conn, drag: Drag, hit: ?Hit) void {
@@ -3070,7 +3125,7 @@ test "dragging a tab onto another bar tabs the windows" {
 
     bytes.clearRetainingCapacity();
     try pointerButton(&bytes, pointer, 1);
-    try pointerMotion(&bytes, pointer, 8, 200);
+    try pointerMotion(&bytes, pointer, 200, 300);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
@@ -3180,6 +3235,125 @@ test "a release on the same bar does not split the tabs" {
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
     const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
+}
+
+test "dropping a tab on a screen edge splits that window out" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 400, 300);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
+    try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 790, 8);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try expectSplit(&conn, output, 400, null);
+
+    try conn.adapter.session.apply(.undo);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 790, 300);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try expectSplit(&conn, output, 400, null);
+
+    try conn.adapter.session.apply(.undo);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 8, 300);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try expectSplit(&conn, output, 0, null);
+
+    try conn.adapter.session.apply(.undo);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 400, 590);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try expectSplit(&conn, output, null, 328);
+
+    try conn.adapter.session.apply(.undo);
+    try conn.adapter.session.apply(.{ .change_edge = .bottom });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+    const bottom = surfaceAt(&conn, 0, 572) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, bottom, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 400, -568);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try expectSplit(&conn, output, null, 28);
+}
+
+fn expectSplit(conn: *Conn, output: layout.Rect, dragged_x: ?i32, dragged_y: ?i32) !void {
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    const firefox = arranged.placement(titledId(conn, "Firefox")).?;
+    const terminal = arranged.placement(titledId(conn, "Terminal")).?;
+    try std.testing.expectEqual(@as(usize, 2), paneCount(conn));
+    try std.testing.expect(firefox.visible);
+    try std.testing.expect(terminal.visible);
+    try std.testing.expect(!firefox.floating);
+    try std.testing.expect(!terminal.floating);
+    if (dragged_x) |x| {
+        try std.testing.expectEqual(x, firefox.rect.x);
+        try std.testing.expectEqual(@as(u32, 400), firefox.rect.width);
+        const other: i32 = if (x == 0) 400 else 0;
+        try std.testing.expectEqual(other, terminal.rect.x);
+    }
+    if (dragged_y) |y| {
+        try std.testing.expectEqual(y, firefox.rect.y);
+        try std.testing.expectEqual(@as(u32, 800), firefox.rect.width);
+        if (y < 300) {
+            try std.testing.expect(terminal.rect.y >= 300);
+        } else {
+            try std.testing.expect(terminal.rect.y < 300);
+        }
+    }
 }
 
 test "a name label paints the title into the tab slot" {
