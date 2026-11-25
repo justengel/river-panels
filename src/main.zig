@@ -235,7 +235,7 @@ fn writeUsage(io: std.Io) !void {
         \\panel move --pane focused [--name NAME]
         \\split --direction up|down|left|right
         \\tabs place --edge top|bottom|left|right [--name NAME]
-        \\tabs label --mode name|icon|vertical-text
+        \\tabs label --mode name|icon|id|vertical-text
         \\tabs names --orientation horizontal|vertical
         \\panel next
         \\panel previous

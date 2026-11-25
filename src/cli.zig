@@ -317,6 +317,7 @@ fn tabEdge(text: []const u8) ?layout.TabEdge {
 fn labelMode(text: []const u8) ?layout.LabelMode {
     if (eql(text, "name")) return .name;
     if (eql(text, "icon")) return .icon;
+    if (eql(text, "id")) return .id;
     if (eql(text, "vertical-text")) return .vertical_text;
     return null;
 }
@@ -418,6 +419,7 @@ test "pin, float, collapse, and workspace are flagged commands" {
     try std.testing.expectEqual(@as(layout.WorkspaceId, 2), (try parseLine("workspace use --id 2", &buf)).layout.focus_workspace);
     try std.testing.expectEqual(layout.LabelMode.vertical_text, (try parseLine("tabs label --mode vertical-text", &buf)).layout.change_label_mode);
     try std.testing.expectEqual(layout.LabelMode.icon, (try parseLine("tabs label --mode icon", &buf)).layout.change_label_mode);
+    try std.testing.expectEqual(layout.LabelMode.id, (try parseLine("tabs label --mode id", &buf)).layout.change_label_mode);
 }
 
 test "a script pins, floats, collapses, and moves between workspaces" {

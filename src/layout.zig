@@ -28,7 +28,7 @@ pub const Rect = struct {
 pub const default_output = Rect{ .x = 0, .y = 0, .width = 1920, .height = 1080 };
 
 pub const TabEdge = enum { top, bottom, left, right };
-pub const LabelMode = enum { icon, name, vertical_text };
+pub const LabelMode = enum { icon, name, vertical_text, id };
 pub const NameOrientation = enum { horizontal, vertical };
 pub const NewWindowRule = enum { tab, split, float };
 pub const SplitToward = enum { left, right, above, below };
@@ -81,6 +81,11 @@ pub const Command = union(enum) {
     },
     focus_workspace: WorkspaceId,
     change_label_mode: LabelMode,
+    /// Label the slots of one pane. The focused pane stays put.
+    label_pane: struct {
+        pane: NodeId,
+        mode: LabelMode,
+    },
     change_name_orientation: NameOrientation,
     set_new_window_rule: NewWindowRule,
     move_to_workspace: struct {
@@ -733,6 +738,11 @@ pub const Session = struct {
                     return error.NoFocusedPane;
                 }
             },
+            .label_pane => |spec| {
+                if (spec.pane >= self.nodes.items.len) return error.NoFocusedPane;
+                const node = self.nodes.items[spec.pane] orelse return error.NoFocusedPane;
+                if (node != .pane) return error.NoFocusedPane;
+            },
             .move_to_workspace => |spec| _ = try self.resolve(spec.target),
             .move_to_pane => |spec| {
                 _ = try self.resolve(spec.target);
@@ -767,6 +777,7 @@ pub const Session = struct {
             .split => |spec| try self.cmdSplit(spec.toward, spec.ratio_bps),
             .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
+            .label_pane => |spec| self.paneMut(spec.pane).label_mode = spec.mode,
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
@@ -1829,6 +1840,7 @@ fn labelName(mode: LabelMode) []const u8 {
         .icon => "icon",
         .name => "name",
         .vertical_text => "vertical-text",
+        .id => "id",
     };
 }
 
@@ -2171,6 +2183,24 @@ test "tab bars sit on each edge and labels remember their mode" {
     try std.testing.expectEqual(NameOrientation.horizontal, session.paneMut(1).name_orientation);
     try session.apply(.{ .change_label_mode = .name });
     try std.testing.expectEqual(LabelMode.name, session.paneMut(1).label_mode);
+}
+
+test "labeling one pane leaves the other pane's slots" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    const empty = session.workspaces.items[0].focused_pane.?;
+    try session.apply(.{ .label_pane = .{ .pane = 1, .mode = .icon } });
+    try std.testing.expectEqual(LabelMode.icon, session.paneMut(1).label_mode);
+    try std.testing.expectEqual(LabelMode.name, session.paneMut(empty).label_mode);
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    const frame = arranged.frame(1).?;
+    try std.testing.expectEqual(@as(usize, 2), frame.tabs.len);
+    try std.testing.expectEqualStrings("Firefox", session.windowTitle(frame.tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", session.windowTitle(frame.tabs[1]).?);
 }
 
 test "pin refuses close and does not become an undo entry" {

@@ -175,6 +175,7 @@ fn labelName(mode: layout.LabelMode) []const u8 {
         .icon => "icon",
         .name => "name",
         .vertical_text => "vertical-text",
+        .id => "id",
     };
 }
 
