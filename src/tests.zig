@@ -437,6 +437,8 @@ test "theme metrics are saved with the colors and size the bars and a parentless
         \\gap 0
         \\label-size 7
         \\radius 0
+        \\border 0
+        \\border-color glyph
         \\
     , defaults);
 
@@ -480,6 +482,8 @@ test "theme metrics are saved with the colors and size the bars and a parentless
         \\gap 10
         \\label-size 14
         \\radius 0
+        \\border 0
+        \\border-color glyph
         \\
     , shown);
 
@@ -611,7 +615,7 @@ test "theme radius is saved with the theme and one undo writes the previous valu
 
     const defaults = try session.themeText(session.gpa);
     defer session.gpa.free(defaults);
-    try std.testing.expect(std.mem.endsWith(u8, defaults, "label-size 7\nradius 0\n"));
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "label-size 7\nradius 0\nborder 0\nborder-color glyph\n"));
     try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
 
     try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00");
@@ -632,7 +636,7 @@ test "theme radius is saved with the theme and one undo writes the previous valu
     defer session.gpa.free(shown);
     try std.testing.expect(std.mem.indexOf(u8, shown, "bar 112233\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "padding 6\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, shown, "radius 12\n"));
+    try std.testing.expect(std.mem.endsWith(u8, shown, "radius 12\nborder 0\nborder-color glyph\n"));
 
     // 0 is square and is stored. A missing number is refused and the theme stays.
     try metricApply(&session, "theme set --radius 0");
@@ -680,6 +684,118 @@ test "theme radius is saved with the theme and one undo writes the previous valu
     try std.testing.expectEqual(@as(u32, 0), aged.theme.radius);
     try std.testing.expectEqual(@as(u32, 28), aged.theme.bar_size);
     try std.testing.expectEqual(@as(u32, 4), aged.theme.padding);
+}
+
+test "theme border is saved with the theme and one undo writes the previous value back" {
+    const layout = @import("layout.zig");
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const store = "/tmp/river-panels-slot-border/theme";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink("/tmp/river-panels-slot-border-old");
+    try session.loadTheme(store);
+
+    const defaults = try session.themeText(session.gpa);
+    defer session.gpa.free(defaults);
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "radius 0\nborder 0\nborder-color glyph\n"));
+    try std.testing.expectEqual(@as(u32, 0), session.theme.border);
+    try std.testing.expectEqual(@as(?u32, null), session.theme.border_color);
+
+    // 0 is the default, so setting it again is not an undo. A missing number is refused.
+    const opened = session.undoDepth();
+    try metricApply(&session, "theme set --border 0");
+    try std.testing.expectEqual(opened, session.undoDepth());
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --border"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --border -1"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --border-color"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --border-color gg0000"));
+    try std.testing.expectError(error.MissingFlag, metricLine("theme set --border 4 --bar 112233"));
+    try std.testing.expectEqual(opened, session.undoDepth());
+    try std.testing.expectEqual(@as(u32, 0), session.theme.border);
+    try std.testing.expectEqual(@as(?u32, null), session.theme.border_color);
+
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00");
+    try metricApply(&session, "theme set --padding 6");
+    const depth = session.undoDepth();
+    try metricApply(&session, "theme set --border 4");
+    try std.testing.expectEqual(depth + 1, session.undoDepth());
+    try std.testing.expectEqual(@as(u32, 4), session.theme.border);
+    try std.testing.expectEqual(@as(?u32, null), session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), session.theme.glyph);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), session.theme.selected);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 28), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 0), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 7), session.theme.label_size);
+    try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
+
+    const followed = try session.themeText(session.gpa);
+    defer session.gpa.free(followed);
+    try std.testing.expect(std.mem.indexOf(u8, followed, "glyph 0000FF\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, followed, "border 4\nborder-color glyph\n"));
+
+    try metricApply(&session, "theme set --border-color FF00AA");
+    try std.testing.expectEqual(@as(u32, 4), session.theme.border);
+    try std.testing.expectEqual(@as(?u32, 0xFFFF00AA), session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), session.theme.glyph);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    const colored = try session.themeText(session.gpa);
+    defer session.gpa.free(colored);
+    try std.testing.expect(std.mem.endsWith(u8, colored, "border 4\nborder-color FF00AA\n"));
+
+    // The same border again is not another undo. A later glyph change leaves an explicit color.
+    const held = session.undoDepth();
+    try metricApply(&session, "theme set --border 4 --border-color FF00AA");
+    try std.testing.expectEqual(held, session.undoDepth());
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 00ff00 --glyph-selected FFFF00");
+    try std.testing.expectEqual(@as(?u32, 0xFFFF00AA), session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), session.theme.glyph);
+
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00 --padding 5 --radius 1 --border 6 --border-color 123456");
+    try std.testing.expectEqual(@as(u32, 6), session.theme.border);
+    try std.testing.expectEqual(@as(?u32, 0xFF123456), session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 28), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 5), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 0), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 7), session.theme.label_size);
+    try std.testing.expectEqual(@as(u32, 1), session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+
+    var loaded = try layout.Session.init(std.testing.allocator);
+    defer loaded.deinit();
+    try loaded.loadTheme(store);
+    try std.testing.expectEqual(session.theme, loaded.theme);
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 4), session.theme.border);
+    try std.testing.expectEqual(@as(?u32, 0xFFFF00AA), session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), session.theme.glyph);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    var written = try layout.Session.init(std.testing.allocator);
+    defer written.deinit();
+    try written.loadTheme(store);
+    try std.testing.expectEqual(session.theme, written.theme);
+
+    const old =
+        \\bar AA0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\background none
+        \\
+    ;
+    try writeWhole("/tmp/river-panels-slot-border-old", old);
+    var aged = try layout.Session.init(std.testing.allocator);
+    defer aged.deinit();
+    try aged.loadTheme("/tmp/river-panels-slot-border-old");
+    try std.testing.expectEqual(@as(u32, 0xFFAA0000), aged.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0), aged.theme.border);
+    try std.testing.expectEqual(@as(?u32, null), aged.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 28), aged.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 0), aged.theme.radius);
 }
 
 fn writeWhole(path: [*:0]const u8, bytes: []const u8) !void {

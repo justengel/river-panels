@@ -97,6 +97,10 @@ pub const Theme = struct {
     label_size: u32 = 7,
     /// Corner radius of a tab slot and a right-click row. Zero is square.
     radius: u32 = 0,
+    /// Border thickness inside a tab slot and a right-click row. Zero draws none.
+    border: u32 = 0,
+    /// Border color. Null follows the current glyph color.
+    border_color: ?u32 = null,
 };
 
 /// A theme change that leaves out whatever the command did not set.
@@ -111,6 +115,8 @@ pub const ThemeEdit = struct {
     gap: ?u32 = null,
     label_size: ?u32 = null,
     radius: ?u32 = null,
+    border: ?u32 = null,
+    border_color: ?u32 = null,
 
     pub fn applyTo(self: ThemeEdit, theme: *Theme) void {
         if (self.bar) |value| theme.bar = value;
@@ -123,6 +129,8 @@ pub const ThemeEdit = struct {
         if (self.gap) |value| theme.gap = value;
         if (self.label_size) |value| theme.label_size = value;
         if (self.radius) |value| theme.radius = value;
+        if (self.border) |value| theme.border = value;
+        if (self.border_color) |value| theme.border_color = value;
     }
 };
 
@@ -559,6 +567,12 @@ pub const Session = struct {
         try writer.print("gap {d}\n", .{self.theme.gap});
         try writer.print("label-size {d}\n", .{self.theme.label_size});
         try writer.print("radius {d}\n", .{self.theme.radius});
+        try writer.print("border {d}\n", .{self.theme.border});
+        if (self.theme.border_color) |color| {
+            try writer.print("border-color {s}\n", .{hex6(color)});
+        } else {
+            try writer.print("border-color glyph\n", .{});
+        }
     }
 
     /// Load a saved theme from the owner config file. A missing file keeps the
@@ -615,6 +629,10 @@ pub const Session = struct {
                 theme.label_size = try parseCount(value, false);
             } else if (std.mem.eql(u8, key, "radius")) {
                 theme.radius = try parseCount(value, true);
+            } else if (std.mem.eql(u8, key, "border")) {
+                theme.border = try parseCount(value, true);
+            } else if (std.mem.eql(u8, key, "border-color")) {
+                theme.border_color = if (std.mem.eql(u8, value, "glyph")) null else try parseRgb(value);
             } else if (std.mem.eql(u8, key, "background")) {
                 if (std.mem.eql(u8, value, "none")) {
                     kind = .none;
@@ -4377,6 +4395,8 @@ test "theme set replaces the colors and undo restores them" {
         \\gap 0
         \\label-size 7
         \\radius 0
+        \\border 0
+        \\border-color glyph
         \\
     , shown);
 
@@ -4409,6 +4429,8 @@ test "theme set replaces the colors and undo restores them" {
         \\gap 0
         \\label-size 7
         \\radius 0
+        \\border 0
+        \\border-color glyph
         \\
     , painted);
 

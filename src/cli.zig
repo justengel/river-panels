@@ -171,7 +171,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return error.MissingFlag;
         }
         if (eql(toks[1], "set")) {
-            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius" });
+            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius", "border", "border-color" });
             const bar = try flag(toks[2..], "bar");
             const selected = try flag(toks[2..], "selected");
             const unselected = try flag(toks[2..], "unselected");
@@ -185,19 +185,23 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             const gap = try metric(toks[2..], "gap");
             const label_size = try metric(toks[2..], "label-size");
             const radius = try span(toks[2..], "radius");
-            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null) return error.MissingFlag;
+            const border = try span(toks[2..], "border");
+            const border_color = try flag(toks[2..], "border-color");
+            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null and border == null and border_color == null) return error.MissingFlag;
             var edit: layout.ThemeEdit = .{
                 .bar_size = bar_size,
                 .padding = padding,
                 .gap = gap,
                 .label_size = label_size,
                 .radius = radius,
+                .border = border,
             };
             if (bar) |text| edit.bar = try rgb(text);
             if (selected) |text| edit.selected = try rgb(text);
             if (unselected) |text| edit.unselected = try rgb(text);
             if (glyph_color) |text| edit.glyph = try rgb(text);
             if (glyph_selected) |text| edit.glyph_selected = try rgb(text);
+            if (border_color) |text| edit.border_color = try rgb(text);
             return .{ .layout = .{ .set_theme = edit } };
         }
         return error.BadCommand;

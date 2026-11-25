@@ -1120,6 +1120,7 @@ pub const Conn = struct {
             fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.unselected);
             const text_y = row_y + glyphInset(thick, box.h);
             paintWord(pixels, list.width, list.height, word, list.row_x + @as(i32, @intCast(theme.padding)), text_y, theme.glyph, box);
+            paintBorder(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.radius, theme.border, borderInk(theme));
             coverCorners(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.radius, theme.bar);
         }
         try self.commitList(pixels);
@@ -2906,6 +2907,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, theme: layout.Theme)
             const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
             paintTitle(pixels, spec, slot, ink, theme);
         }
+        paintBorder(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.border, borderInk(theme));
         coverCorners(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.bar);
     }
     return pixels;
@@ -3102,6 +3104,36 @@ fn rowAt(theme: layout.Theme, down: i32) ?i32 {
 fn stampRaw(pixels: []u32, width: u32, height: u32, x: i32, y: i32, color: u32) void {
     if (x < 0 or y < 0 or x >= width or y >= height) return;
     pixels[@as(u32, @intCast(y)) * width + @as(u32, @intCast(x))] = color;
+}
+
+fn borderInk(theme: layout.Theme) u32 {
+    return theme.border_color orelse theme.glyph;
+}
+
+/// A ring inside the rounded slot. Thickness above half the short side is clamped here.
+fn paintBorder(pixels: []u32, stride: u32, limit: u32, origin_x: i32, origin_y: i32, width: u32, height: u32, radius: u32, thickness: u32, color: u32) void {
+    const used = drawnBorder(width, height, thickness);
+    if (used == 0) return;
+    const outer = drawnRadius(width, height, radius);
+    const inner_radius: u32 = if (outer > used) outer - used else 0;
+    const inner_w = width - used - used;
+    const inner_h = height - used - used;
+    var y: u32 = 0;
+    while (y < height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < width) : (x += 1) {
+            if (outsideCorner(x, y, width, height, radius)) continue;
+            const edge = x < used or y < used or x >= width - used or y >= height - used;
+            const inside = !edge and inner_w != 0 and inner_h != 0 and !outsideCorner(x - used, y - used, inner_w, inner_h, inner_radius);
+            if (inside) continue;
+            stampRaw(pixels, stride, limit, origin_x + @as(i32, @intCast(x)), origin_y + @as(i32, @intCast(y)), color);
+        }
+    }
+}
+
+fn drawnBorder(width: u32, height: u32, thickness: u32) u32 {
+    if (width == 0 or height == 0 or thickness == 0) return 0;
+    return @min(thickness, @min(width, height) / 2);
 }
 
 /// Pixels outside the rounded corner become `bar`. The stored radius is clamped to half the short side.
@@ -6061,6 +6093,145 @@ test "theme radius rounds tab slots and right-click rows" {
     end(&bytes, flat);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+}
+
+test "theme border draws inside the tab slots and the right-click rows" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // Border 0 leaves the slot fill on the corner. The color is still unset, so it follows the glyph.
+    try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.border);
+    try std.testing.expectEqual(@as(?u32, null), conn.adapter.session.theme.border_color);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+
+    var buf: [256]u8 = undefined;
+    const colors = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
+    switch (colors) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    const edged = try cli.parseLine("theme set --border 4", &buf);
+    switch (edged) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const tinted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, tinted);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(?u32, null), conn.adapter.session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(403, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(600, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(200, 14).?);
+
+    // A later glyph change is the border until a color is set.
+    const shifted = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 00ff00 --glyph-selected FFFF00", &buf);
+    switch (shifted) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const followed = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, followed);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(600, 14).?);
+
+    const ink = try cli.parseLine("theme set --border-color FF8800", &buf);
+    switch (ink) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    const restored = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
+    switch (restored) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const fixed = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, fixed);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(?u32, 0xFFFF8800), conn.adapter.session.theme.border_color);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.adapter.session.theme.glyph);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(404, 4).?);
+
+    // The ring sits inside the rounded corner. The cut corner stays the bar.
+    const curved = try cli.parseLine("theme set --radius 8 --border 3", &buf);
+    switch (curved) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const rounded = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, rounded);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(400, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(405, 1).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(403, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(0, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(3, 8).?);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.menuPixel(8, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.menuPixel(16, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.menuPixel(40, 16).?);
+
+    // 100 is stored as 100. A 28px slot draws at 14, so the fill is gone and the corner is still the bar.
+    const wide = try cli.parseLine("theme set --border 100", &buf);
+    switch (wide) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const clamped = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, clamped);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 100), conn.adapter.session.theme.border);
+    try std.testing.expectEqual(@as(u32, 8), conn.adapter.session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(414, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(600, 14).?);
+
+    const square = try cli.parseLine("theme set --radius 0 --border 0", &buf);
+    switch (square) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const flat = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, flat);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.border);
+    try std.testing.expectEqual(@as(?u32, 0xFFFF8800), conn.adapter.session.theme.border_color);
     try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
 }

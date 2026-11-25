@@ -314,7 +314,7 @@ fn writeUsage(io: std.Io) !void {
         \\panel move --pane focused [--name NAME]
         \\split --direction up|down|left|right
         \\split ratio --percent N [--node ID]
-        \\theme set [--bar RRGGBB --selected RRGGBB --unselected RRGGBB --glyph RRGGBB --glyph-selected RRGGBB] [--bar-size N] [--padding N] [--gap N] [--label-size N] [--radius N]
+        \\theme set [--bar RRGGBB --selected RRGGBB --unselected RRGGBB --glyph RRGGBB --glyph-selected RRGGBB] [--bar-size N] [--padding N] [--gap N] [--label-size N] [--radius N] [--border N] [--border-color RRGGBB]
         \\theme show
         \\theme background --color RRGGBB
         \\theme background --image PATH
