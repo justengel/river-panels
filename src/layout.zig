@@ -36,6 +36,14 @@ pub const Rect = struct {
     height: u32,
 };
 
+/// One split and the rectangle it occupies. The first child owns `ratio_bps` of the axis.
+pub const Seam = struct {
+    node: NodeId,
+    axis: SplitAxis,
+    ratio_bps: u16,
+    bounds: Rect,
+};
+
 pub const default_output = Rect{ .x = 0, .y = 0, .width = 1920, .height = 1080 };
 
 pub const TabEdge = enum { top, bottom, left, right };
@@ -87,6 +95,12 @@ pub const Command = union(enum) {
         ratio_bps: u16 = 5000,
         /// When set, that window leaves its pane for the new one.
         target: ?Target = null,
+    },
+    /// Set one split's first-child share. 100 basis points is one percent.
+    set_ratio: struct {
+        /// Null uses the split that contains the focused pane.
+        node: ?NodeId = null,
+        ratio_bps: u16,
     },
     change_edge: TabEdge,
     /// Move one tiled window onto an edge of its pane. Other edges stay.
@@ -512,6 +526,25 @@ pub const Session = struct {
     pub fn movePlace(self: *Session, id: WindowId, rect: Rect) void {
         if (self.windowIndex(id) == null) return;
         self.atMut(id).place = rect;
+    }
+
+    /// Live ratio, with no undo entry. A drag writes this, then applies `set_ratio` once on release.
+    pub fn setRatio(self: *Session, node: NodeId, ratio_bps: u16) void {
+        if (node >= self.nodes.items.len) return;
+        if (self.nodes.items[node]) |*held| {
+            switch (held.*) {
+                .split => |*split| split.ratio_bps = ratio_bps,
+                .pane => {},
+            }
+        }
+    }
+
+    pub fn seams(self: *const Session, output: Rect, gpa: std.mem.Allocator) ![]Seam {
+        var list: std.ArrayList(Seam) = .empty;
+        errdefer list.deinit(gpa);
+        const root = self.workspaces.items[self.focused_workspace].root orelse return try list.toOwnedSlice(gpa);
+        try self.collectSeams(root, output, gpa, &list);
+        return try list.toOwnedSlice(gpa);
     }
 
     /// True when this window, or a pinned dialog of it, refuses the window
@@ -953,6 +986,10 @@ pub const Session = struct {
                     return error.NoFocusedPane;
                 }
             },
+            .set_ratio => |spec| {
+                if (spec.ratio_bps < 100 or spec.ratio_bps > 9900 or spec.ratio_bps % 100 != 0) return error.BadCommand;
+                _ = try self.ratioNode(spec.node);
+            },
             .change_edge, .change_label_mode, .change_name_orientation => {
                 if (self.workspaces.items[self.focused_workspace].focused_pane == null) {
                     return error.NoFocusedPane;
@@ -1010,6 +1047,7 @@ pub const Session = struct {
             .retitle => |spec| try self.cmdRetitle(try self.resolve(spec.target), spec.title),
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
             .split => |spec| try self.cmdSplit(spec),
+            .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
             .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
             .label_pane => |spec| self.paneMut(spec.pane).label_mode = spec.mode,
@@ -1631,6 +1669,38 @@ pub const Session = struct {
                     .pane => {},
                 }
             }
+        }
+    }
+
+    fn focusedSplit(self: *const Session) ?NodeId {
+        const pane = self.workspaces.items[self.focused_workspace].focused_pane orelse return null;
+        const parent = self.parentSplit(pane) orelse return null;
+        return parent.id;
+    }
+
+    fn ratioNode(self: *const Session, node: ?NodeId) !NodeId {
+        const id = node orelse self.focusedSplit() orelse return error.NoFocusedPane;
+        if (id >= self.nodes.items.len) return error.BadCommand;
+        const held = self.nodes.items[id] orelse return error.BadCommand;
+        if (held != .split) return error.BadCommand;
+        return id;
+    }
+
+    fn collectSeams(self: *const Session, id: NodeId, rect: Rect, gpa: std.mem.Allocator, list: *std.ArrayList(Seam)) !void {
+        const node = self.nodes.items[id] orelse return;
+        switch (node) {
+            .pane => {},
+            .split => |split| {
+                try list.append(gpa, .{
+                    .node = id,
+                    .axis = split.axis,
+                    .ratio_bps = split.ratio_bps,
+                    .bounds = rect,
+                });
+                const parts = splitRects(split, rect, self.fixedSpan(split.first, split.axis), self.fixedSpan(split.second, split.axis));
+                try self.collectSeams(split.first, parts[0], gpa, list);
+                try self.collectSeams(split.second, parts[1], gpa, list);
+            },
         }
     }
 
@@ -2468,6 +2538,23 @@ fn barRects(outer: Rect, present: [4]bool) BarLayout {
     return .{ .rects = rects, .content = rest };
 }
 
+/// Pointer position along a split, as a whole percent. Each side keeps at least 80px when the span allows it.
+pub fn ratioAlong(axis: SplitAxis, bounds: Rect, x: i32, y: i32) u16 {
+    const total: u32 = if (axis == .horizontal) bounds.width else bounds.height;
+    if (total == 0) return 5000;
+    const origin: i32 = if (axis == .horizontal) bounds.x else bounds.y;
+    const along: i32 = if (axis == .horizontal) x else y;
+    const room: i32 = @intCast(total);
+    const margin: i32 = 80;
+    const lo: i32 = if (room > margin * 2) margin else 1;
+    const hi: i32 = if (room > margin * 2) room - margin else room - 1;
+    const clamped = std.math.clamp(along - origin, lo, hi);
+    var percent: u32 = @as(u32, @intCast(clamped)) * 100 / total;
+    if (percent < 1) percent = 1;
+    if (percent > 99) percent = 99;
+    return @intCast(percent * 100);
+}
+
 fn splitRects(split: Split, rect: Rect, first_fixed: ?u32, second_fixed: ?u32) [2]Rect {
     switch (split.axis) {
         .horizontal => {
@@ -3018,6 +3105,47 @@ test "a named window moves into the empty sibling" {
     try std.testing.expect(firefox.visible);
     try std.testing.expect(terminal.rect.x >= 400);
     try std.testing.expectEqual(@as(i32, 0), firefox.rect.x);
+}
+
+test "split ratio sets one split and undo restores it" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try session.apply(.{ .move_to_pane = .{ .target = .{ .title = "Terminal" } } });
+    const node = session.focusedSplit().?;
+    const before = session.undoDepth();
+
+    try session.apply(.{ .set_ratio = .{ .ratio_bps = 7000 } });
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    const firefox = arranged.placement(titled(&session, "Firefox")).?;
+    const terminal = arranged.placement(titled(&session, "Terminal")).?;
+    try std.testing.expect(firefox.visible);
+    try std.testing.expect(terminal.visible);
+    try std.testing.expectEqual(@as(u32, 560), firefox.rect.width);
+    try std.testing.expectEqual(@as(i32, 560), terminal.rect.x);
+    try std.testing.expectEqual(before + 1, session.undoDepth());
+
+    try session.apply(.{ .set_ratio = .{ .node = node, .ratio_bps = 3000 } });
+    var again = try session.arrange(screen, session.gpa);
+    defer again.deinit();
+    try std.testing.expectEqual(@as(u32, 240), again.placement(titled(&session, "Firefox")).?.rect.width);
+    try std.testing.expectError(error.BadCommand, session.apply(.{ .set_ratio = .{ .node = node, .ratio_bps = 0 } }));
+    try std.testing.expectError(error.BadCommand, session.apply(.{ .set_ratio = .{ .node = node, .ratio_bps = 7050 } }));
+    var stayed = try session.arrange(screen, session.gpa);
+    defer stayed.deinit();
+    try std.testing.expectEqual(@as(u32, 240), stayed.placement(titled(&session, "Firefox")).?.rect.width);
+
+    try session.apply(.undo);
+    var back = try session.arrange(screen, session.gpa);
+    defer back.deinit();
+    try std.testing.expectEqual(@as(u32, 560), back.placement(titled(&session, "Firefox")).?.rect.width);
+    try session.apply(.undo);
+    var half = try session.arrange(screen, session.gpa);
+    defer half.deinit();
+    try std.testing.expectEqual(@as(u32, 400), half.placement(titled(&session, "Firefox")).?.rect.width);
 }
 
 test "one pane can show tab bars on two edges" {

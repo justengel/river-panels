@@ -86,7 +86,7 @@ The spare laptop can run Ubuntu the same way. Install Ubuntu, add River, and kee
 
 ## The layout engine
 
-This tree is the layout. Panes, tabs, and floats are data. A dialog is a float whose parent is another window. One pane can hold a tab bar on more than one edge. A label is an icon, a name, or vertical text, and the name can run horizontal or vertical on its own. A new panel tabs into the focused pane, splits that pane, or floats. A pin refuses to close. Collapse, maximize, and moving between workspaces are the same edits. `split` opens an empty sibling and focuses it. `panel move --pane focused` moves a window into that pane. Undo puts the previous layout back.
+This tree is the layout. Panes, tabs, and floats are data. A dialog is a float whose parent is another window. One pane can hold a tab bar on more than one edge. A label is an icon, a name, or vertical text, and the name can run horizontal or vertical on its own. A new panel tabs into the focused pane, splits that pane, or floats. A pin refuses to close. Collapse, maximize, and moving between workspaces are the same edits. `split` opens an empty sibling and focuses it. `panel move --pane focused` moves a window into that pane. Undo puts the previous layout back. Dragging the boundary between two panes sets that split's share, the same edit as `split ratio --percent`, and a short click leaves the share.
 
 The command line is flags, so a person and an assistant emit the same edits. `river-panels run examples/desk.panels` reads that script. `river-panels [--json] [--session <file>] <command>` runs one command, and `--session` replays a saved command log before it. `list` prints one row per panel:
 

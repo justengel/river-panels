@@ -140,6 +140,25 @@ const Drag = struct {
     home_h: u32 = 0,
     /// A parentless float. Its rectangle follows the pointer.
     floating: bool = false,
+    /// The split under the pointer. Motion sets its ratio with no undo entry.
+    ratio_node: ?layout.NodeId = null,
+    ratio_bps: u16 = 5000,
+    ratio_axis: layout.SplitAxis = .horizontal,
+    ratio_bounds: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+};
+
+const Grip = struct {
+    split: layout.NodeId,
+    surface: u32,
+    shell: u32,
+    node: u32,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    placed: bool = false,
+    seen: bool = false,
+    pixels: []u32,
 };
 const Point = struct { x: i32, y: i32 };
 const ListPick = union(enum) {
@@ -242,6 +261,7 @@ pub const Conn = struct {
     compositor: u32 = 0,
     shm: u32 = 0,
     bars: std.ArrayList(Bar) = .empty,
+    grips: std.ArrayList(Grip) = .empty,
     maps: std.ArrayList(Map) = .empty,
     out_fds: std.ArrayList(OutFd) = .empty,
 
@@ -258,6 +278,8 @@ pub const Conn = struct {
             self.gpa.free(bar.pixels);
         }
         self.bars.deinit(self.gpa);
+        for (self.grips.items) |grip| self.gpa.free(grip.pixels);
+        self.grips.deinit(self.gpa);
         if (self.list) |list| self.gpa.free(list.pixels);
         if (self.sheet) |sheet| self.gpa.free(sheet.pixels);
         for (self.maps.items) |map| {
@@ -488,7 +510,9 @@ pub const Conn = struct {
                 _ = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
-                if (self.drag) |drag| if (drag.floating) self.shiftFloat(drag);
+                if (self.drag) |drag| {
+                    if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) self.shiftFloat(drag);
+                }
                 if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             3 => {
@@ -514,8 +538,13 @@ pub const Conn = struct {
         if (self.drag) |drag| {
             return .{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
         }
-        const bar = self.barBySurface(self.pointer_surface) orelse return null;
-        return .{ .x = bar.x + self.pointer_x, .y = bar.y + self.pointer_y };
+        if (self.barBySurface(self.pointer_surface)) |bar| {
+            return .{ .x = bar.x + self.pointer_x, .y = bar.y + self.pointer_y };
+        }
+        if (self.gripBySurface(self.pointer_surface)) |grip| {
+            return .{ .x = grip.x + self.pointer_x, .y = grip.y + self.pointer_y };
+        }
+        return null;
     }
 
     fn slotAt(self: *const Conn, point: ?Point) ?Hit {
@@ -555,6 +584,10 @@ pub const Conn = struct {
             return;
         }
         if (button != btn_left) return;
+        if (self.gripBySurface(self.pointer_surface)) |grip| {
+            self.beginRatio(grip);
+            return;
+        }
         if (self.list != null) {
             if (self.listRow()) |pick| switch (pick) {
                 .edge => |edge| self.chooseEdge(edge),
@@ -1073,9 +1106,59 @@ pub const Conn = struct {
         self.markDirty();
     }
 
+    fn gripBySurface(self: *const Conn, surface: u32) ?*const Grip {
+        for (self.grips.items) |*grip| if (grip.surface == surface) return grip;
+        return null;
+    }
+
+    fn beginRatio(self: *Conn, grip: *const Grip) void {
+        const output = self.adapter.output orelse return;
+        const found = self.adapter.session.seams(output, self.gpa) catch return;
+        defer self.gpa.free(found);
+        var hit: ?layout.Seam = null;
+        for (found) |seam| {
+            if (seam.node == grip.split) hit = seam;
+        }
+        const seam = hit orelse return;
+        var bounds = seam.bounds;
+        bounds.x += self.adapter.origin_x;
+        bounds.y += self.adapter.origin_y;
+        self.drag = .{
+            .origin_x = grip.x,
+            .origin_y = grip.y,
+            .press_x = self.pointer_x,
+            .press_y = self.pointer_y,
+            .ratio_node = grip.split,
+            .ratio_bps = seam.ratio_bps,
+            .ratio_axis = seam.axis,
+            .ratio_bounds = bounds,
+        };
+    }
+
+    fn shiftRatio(self: *Conn, drag: Drag) void {
+        const node = drag.ratio_node orelse return;
+        const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
+        self.adapter.session.setRatio(node, layout.ratioAlong(drag.ratio_axis, drag.ratio_bounds, point.x, point.y));
+        self.markDirty();
+    }
+
+    fn releaseRatio(self: *Conn, drag: Drag) void {
+        const node = drag.ratio_node orelse return;
+        if (self.pointer_x == drag.press_x and self.pointer_y == drag.press_y) return;
+        const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
+        const next = layout.ratioAlong(drag.ratio_axis, drag.ratio_bounds, point.x, point.y);
+        self.adapter.session.setRatio(node, drag.ratio_bps);
+        self.adapter.apply(.{ .set_ratio = .{ .node = node, .ratio_bps = next } }) catch {};
+        self.markDirty();
+    }
+
     fn releaseTab(self: *Conn) void {
         const drag = self.drag orelse return;
         self.drag = null;
+        if (drag.ratio_node != null) {
+            self.releaseRatio(drag);
+            return;
+        }
         const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
         const hit = self.slotAt(point);
         if (drag.floating) {
@@ -1504,8 +1587,138 @@ pub const Conn = struct {
             self.gpa.free(gone.pixels);
             _ = self.bars.orderedRemove(index);
         }
+        try self.syncGrips();
+        for (self.bars.items) |bar| {
+            const raised = try begin(&self.out, self.gpa, bar.node, op_place_top);
+            end(&self.out, raised);
+        }
         try self.paintGrant();
         try self.raiseList();
+    }
+
+    fn syncGrips(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        const output = self.adapter.output orelse return;
+        const found = self.adapter.session.seams(output, self.gpa) catch return;
+        defer self.gpa.free(found);
+        for (self.grips.items) |*grip| grip.seen = false;
+        for (found) |seam| {
+            const area = gripArea(seam, self.adapter.origin_x, self.adapter.origin_y) orelse continue;
+            const grip = try self.gripFor(seam.node);
+            grip.seen = true;
+            const held = if (self.drag) |drag| drag.ratio_node == seam.node else false;
+            if (held) continue;
+            const moved = grip.x != area.x or grip.y != area.y or !grip.placed;
+            grip.x = area.x;
+            grip.y = area.y;
+            if (moved) {
+                const at = try begin(&self.out, self.gpa, grip.node, op_set_position);
+                try putI32(&self.out, self.gpa, area.x);
+                try putI32(&self.out, self.gpa, area.y);
+                end(&self.out, at);
+                grip.placed = true;
+            }
+            if (grip.width == area.width and grip.height == area.height and grip.pixels.len != 0) {
+                const raised = try begin(&self.out, self.gpa, grip.node, op_place_top);
+                end(&self.out, raised);
+                continue;
+            }
+            const painted = try self.gpa.alloc(u32, area.width * area.height);
+            @memset(painted, color_idle);
+            try self.commitGrip(grip, area.width, area.height, painted);
+            const raised = try begin(&self.out, self.gpa, grip.node, op_place_top);
+            end(&self.out, raised);
+        }
+        var index: usize = 0;
+        while (index < self.grips.items.len) {
+            if (self.grips.items[index].seen) {
+                index += 1;
+                continue;
+            }
+            const gone = self.grips.items[index];
+            try self.destroyObject(gone.node);
+            try self.destroyObject(gone.shell);
+            try self.destroyObject(gone.surface);
+            self.gpa.free(gone.pixels);
+            _ = self.grips.orderedRemove(index);
+        }
+    }
+
+    fn gripFor(self: *Conn, split: layout.NodeId) !*Grip {
+        for (self.grips.items) |*grip| if (grip.split == split) return grip;
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        try self.grips.append(self.gpa, .{
+            .split = split,
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        });
+        return &self.grips.items[self.grips.items.len - 1];
+    }
+
+    fn commitGrip(self: *Conn, slot: *Grip, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-grip", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, slot.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, slot.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, slot.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, slot.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(slot.pixels);
+        slot.pixels = painted;
+        slot.width = width;
+        slot.height = height;
     }
 
     fn stampIds(self: *Conn, specs: *std.ArrayList(BarSpec)) void {
@@ -3921,6 +4134,109 @@ fn expectSplit(conn: *Conn, output: layout.Rect, dragged_x: ?i32, dragged_y: ?i3
             try std.testing.expect(terminal.rect.y < 300);
         }
     }
+}
+
+const grip_thickness: u32 = 6;
+
+fn gripArea(seam: layout.Seam, origin_x: i32, origin_y: i32) ?layout.Rect {
+    const total: u32 = if (seam.axis == .horizontal) seam.bounds.width else seam.bounds.height;
+    if (total <= grip_thickness) return null;
+    const span: u32 = @intCast((@as(u64, total) * seam.ratio_bps) / 10000);
+    if (seam.axis == .horizontal) {
+        const boundary = seam.bounds.x + @as(i32, @intCast(span));
+        const y = seam.bounds.y + @as(i32, layout.bar_thickness);
+        const bottom = seam.bounds.y + @as(i32, @intCast(seam.bounds.height));
+        if (bottom <= y) return null;
+        var x = boundary - @divTrunc(@as(i32, grip_thickness), 2);
+        const left = seam.bounds.x;
+        const right_limit = seam.bounds.x + @as(i32, @intCast(seam.bounds.width)) - @as(i32, grip_thickness);
+        if (x < left) x = left;
+        if (x > right_limit) x = right_limit;
+        return .{
+            .x = x + origin_x,
+            .y = y + origin_y,
+            .width = grip_thickness,
+            .height = @intCast(bottom - y),
+        };
+    }
+    const boundary = seam.bounds.y + @as(i32, @intCast(span));
+    const y = boundary - @as(i32, grip_thickness);
+    if (y < seam.bounds.y) return null;
+    return .{
+        .x = seam.bounds.x + origin_x,
+        .y = y + origin_y,
+        .width = seam.bounds.width,
+        .height = grip_thickness,
+    };
+}
+
+test "dragging a split boundary sets the ratio and a short click does not" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    try conn.adapter.apply(.{ .split = .{ .toward = .right } });
+    try conn.adapter.apply(.{ .move_to_pane = .{ .target = .{ .title = "Terminal" } } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    try std.testing.expectEqual(@as(usize, 1), conn.grips.items.len);
+    const grip = conn.grips.items[0];
+    try std.testing.expectEqual(@as(i32, 397), grip.x);
+    try std.testing.expectEqual(@as(i32, 28), grip.y);
+    try std.testing.expectEqual(@as(u32, 6), grip.width);
+    try std.testing.expectEqual(@as(u32, 572), grip.height);
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const before = conn.adapter.session.undoDepth();
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, grip.surface, 3, 100);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer stayed.deinit();
+    try std.testing.expectEqual(@as(u32, 400), stayed.placement(titledId(&conn, "Firefox")).?.rect.width);
+    try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 163, 100);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    const firefox = arranged.placement(titledId(&conn, "Firefox")).?;
+    const terminal = arranged.placement(titledId(&conn, "Terminal")).?;
+    try std.testing.expect(firefox.visible);
+    try std.testing.expect(terminal.visible);
+    try std.testing.expectEqual(@as(u32, 560), firefox.rect.width);
+    try std.testing.expectEqual(@as(i32, 560), terminal.rect.x);
+    try std.testing.expectEqual(before + 1, conn.adapter.session.undoDepth());
+
+    try conn.adapter.apply(.undo);
+    var restored = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(u32, 400), restored.placement(titledId(&conn, "Firefox")).?.rect.width);
+    try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
 }
 
 test "the bar list pins the focused window and unpins it" {

@@ -128,6 +128,13 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         return .{ .list = .{ .json = boolean(toks[1..], "json") } };
     }
     if (eql(toks[0], "split")) {
+        if (toks.len >= 2 and eql(toks[1], "ratio")) {
+            try only(toks[2..], &.{ "percent", "node" });
+            const percent = try number(try required(toks[2..], "percent"));
+            if (percent < 1 or percent > 99) return error.BadFlag;
+            const node: ?layout.NodeId = if (try flag(toks[2..], "node")) |text| try number(text) else null;
+            return .{ .layout = .{ .set_ratio = .{ .node = node, .ratio_bps = @intCast(percent * 100) } } };
+        }
         try only(toks[1..], &.{ "direction" });
         const dir = try required(toks[1..], "direction");
         return .{ .layout = .{ .split = .{ .toward = splitDir(dir) orelse return error.BadFlag } } };
@@ -447,6 +454,16 @@ test "flags add, open, split, and place a tab" {
     try std.testing.expectError(error.BadCommand, parseLine("new window Firefox", &buf));
     try std.testing.expectError(error.MissingFlag, parseLine("panel add", &buf));
     try std.testing.expectError(error.BadFlag, parseLine("split --direction sideways", &buf));
+
+    const ratio = try parseLine("split ratio --percent 70", &buf);
+    try std.testing.expectEqual(@as(u16, 7000), ratio.layout.set_ratio.ratio_bps);
+    try std.testing.expect(ratio.layout.set_ratio.node == null);
+    const named = try parseLine("split ratio --node 3 --percent 30", &buf);
+    try std.testing.expectEqual(@as(?layout.NodeId, 3), named.layout.set_ratio.node);
+    try std.testing.expectEqual(@as(u16, 3000), named.layout.set_ratio.ratio_bps);
+    try std.testing.expectError(error.BadFlag, parseLine("split ratio --percent 0", &buf));
+    try std.testing.expectError(error.BadFlag, parseLine("split ratio --percent 100", &buf));
+    try std.testing.expectError(error.MissingFlag, parseLine("split ratio", &buf));
 }
 
 test "two edges of one pane show up in the column list and in json" {

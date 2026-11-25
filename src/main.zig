@@ -268,6 +268,7 @@ fn writeUsage(io: std.Io) !void {
         \\panel move --workspace ID [--name NAME]
         \\panel move --pane focused [--name NAME]
         \\split --direction up|down|left|right
+        \\split ratio --percent N [--node ID]
         \\tabs place --edge top|bottom|left|right [--name NAME]
         \\tabs label --mode name|icon|id|vertical-text
         \\tabs names --orientation horizontal|vertical
