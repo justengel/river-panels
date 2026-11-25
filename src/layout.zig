@@ -141,7 +141,12 @@ pub const Command = union(enum) {
     /// Fill the output behind the windows. The image pixels are borrowed until applied.
     set_background: union(enum) {
         color: u32,
-        image: Wallpaper,
+        image: struct {
+            width: u32,
+            height: u32,
+            pixels: []const u32,
+            path: []const u8 = "",
+        },
     },
     change_edge: TabEdge,
     /// Move one tiled window onto an edge of its pane. Other edges stay.
@@ -370,6 +375,7 @@ const Snapshot = struct {
     split_toward: SplitToward,
     theme: Theme,
     background: DeskBackground,
+    background_path: ?[]u8 = null,
 };
 
 const ParentSlot = enum { first, second };
@@ -404,6 +410,10 @@ pub const Session = struct {
     split_toward: SplitToward = .right,
     theme: Theme = .{},
     background: DeskBackground = .none,
+    /// Path of the picture behind the windows, when the background is an image.
+    background_path: ?[]u8 = null,
+    /// Config file for this session. Null in a session that does not persist.
+    theme_path: ?[]u8 = null,
     undo_stack: std.ArrayList(Snapshot) = .empty,
     grants: GrantBook = .{},
 
@@ -417,6 +427,8 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         self.freeBackground(&self.background);
+        self.freeBackgroundPath();
+        if (self.theme_path) |path| self.gpa.free(path);
         self.freeGrantBook();
         self.freeWindowList(&self.windows);
         self.freeNodeList(&self.nodes);
@@ -444,27 +456,120 @@ pub const Session = struct {
         try writer.print("glyph-selected {s}\n", .{hex6(self.theme.glyph_selected)});
     }
 
+    /// Load a saved theme from the owner config file. A missing file keeps the
+    /// defaults and remembers the path. A missing picture keeps the colors and
+    /// leaves the output with no background.
+    pub fn loadTheme(self: *Session, path: []const u8) !void {
+        if (self.theme_path) |old| self.gpa.free(old);
+        self.theme_path = try self.gpa.dupe(u8, path);
+        const bytes = readWhole(self.gpa, path) catch |err| switch (err) {
+            error.MissingImage => return,
+            else => |left| return left,
+        };
+        defer self.gpa.free(bytes);
+        self.applyStored(bytes) catch {};
+    }
+
+    fn applyStored(self: *Session, text: []const u8) !void {
+        var theme = Theme{};
+        var saw = [_]bool{ false, false, false, false, false };
+        var kind: enum { missing, none, color, image } = .missing;
+        var color: u32 = 0;
+        var image: []const u8 = "";
+        var start: usize = 0;
+        while (start < text.len) {
+            const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+            const line = std.mem.trim(u8, text[start..end], " \t\r");
+            start = if (end < text.len) end + 1 else text.len;
+            if (line.len == 0) continue;
+            const space = std.mem.indexOfScalar(u8, line, ' ') orelse return error.BadImage;
+            const key = line[0..space];
+            const value = std.mem.trim(u8, line[space + 1 ..], " ");
+            if (std.mem.eql(u8, key, "bar")) {
+                theme.bar = try parseRgb(value);
+                saw[0] = true;
+            } else if (std.mem.eql(u8, key, "selected")) {
+                theme.selected = try parseRgb(value);
+                saw[1] = true;
+            } else if (std.mem.eql(u8, key, "unselected")) {
+                theme.unselected = try parseRgb(value);
+                saw[2] = true;
+            } else if (std.mem.eql(u8, key, "glyph")) {
+                theme.glyph = try parseRgb(value);
+                saw[3] = true;
+            } else if (std.mem.eql(u8, key, "glyph-selected")) {
+                theme.glyph_selected = try parseRgb(value);
+                saw[4] = true;
+            } else if (std.mem.eql(u8, key, "background")) {
+                if (std.mem.eql(u8, value, "none")) {
+                    kind = .none;
+                } else if (std.mem.startsWith(u8, value, "color ")) {
+                    kind = .color;
+                    color = try parseRgb(std.mem.trim(u8, value["color ".len..], " "));
+                } else if (std.mem.startsWith(u8, value, "image ")) {
+                    kind = .image;
+                    image = std.mem.trim(u8, value["image ".len..], " ");
+                    if (image.len == 0) return error.BadImage;
+                } else return error.BadImage;
+            } else return error.BadImage;
+        }
+        for (saw) |present| if (!present) return error.BadImage;
+        if (kind == .missing) return error.BadImage;
+
+        var loaded: ?Wallpaper = null;
+        var kept: ?[]u8 = null;
+        if (kind == .image) {
+            if (loadWallpaper(self.gpa, image)) |paper| {
+                errdefer self.gpa.free(paper.pixels);
+                kept = try self.gpa.dupe(u8, image);
+                loaded = paper;
+            } else |_| {}
+        }
+        self.theme = theme;
+        self.freeBackground(&self.background);
+        self.freeBackgroundPath();
+        switch (kind) {
+            .missing => unreachable,
+            .none => {},
+            .color => self.background = .{ .color = color },
+            .image => if (loaded) |paper| {
+                self.background = .{ .image = paper };
+                self.background_path = kept;
+            },
+        }
+    }
+
+    fn saveTheme(self: *Session) !void {
+        const path = self.theme_path orelse return;
+        try mkdirParents(path);
+        var allocating: std.Io.Writer.Allocating = .init(self.gpa);
+        defer allocating.deinit();
+        try self.writeTheme(&allocating.writer);
+        switch (self.background) {
+            .none => try allocating.writer.writeAll("background none\n"),
+            .color => |color| try allocating.writer.print("background color {s}\n", .{hex6(color)}),
+            .image => {
+                const picture = self.background_path orelse {
+                    try allocating.writer.writeAll("background none\n");
+                    try writeWhole(path, allocating.written());
+                    return;
+                };
+                try allocating.writer.print("background image {s}\n", .{picture});
+            },
+        }
+        try writeWhole(path, allocating.written());
+    }
+
+    fn freeBackgroundPath(self: *Session) void {
+        if (self.background_path) |path| self.gpa.free(path);
+        self.background_path = null;
+    }
+
     /// Read a PNG or PPM picture. A missing file is `MissingImage` and is not an edit.
     pub fn loadWallpaper(gpa: std.mem.Allocator, path: []const u8) !Wallpaper {
-        const linux = std.os.linux;
-        const zpath = try gpa.allocSentinel(u8, path.len, 0);
-        defer gpa.free(zpath);
-        @memcpy(zpath[0..path.len], path);
-        const opened = linux.open(zpath, .{}, 0);
-        if (linux.errno(opened) != .SUCCESS) return error.MissingImage;
-        const fd: linux.fd_t = @intCast(opened);
-        defer _ = linux.close(fd);
-        var bytes: std.ArrayList(u8) = .empty;
-        defer bytes.deinit(gpa);
-        var buf: [4096]u8 = undefined;
-        while (true) {
-            const n = linux.read(fd, &buf, buf.len);
-            if (linux.errno(n) != .SUCCESS) return error.BadImage;
-            if (n == 0) break;
-            if (bytes.items.len + n > (8 << 20)) return error.BadImage;
-            try bytes.appendSlice(gpa, buf[0..n]);
-        }
-        return parsePicture(gpa, bytes.items);
+        const bytes = try readWhole(gpa, path);
+        defer gpa.free(bytes);
+        return parsePicture(gpa, bytes);
     }
 
     pub fn applyBackground(self: *Session, request: BackgroundRequest) !void {
@@ -473,7 +578,12 @@ pub const Session = struct {
             .image => |path| {
                 const paper = try loadWallpaper(self.gpa, path);
                 defer self.gpa.free(paper.pixels);
-                try self.apply(.{ .set_background = .{ .image = paper } });
+                try self.apply(.{ .set_background = .{ .image = .{
+                    .width = paper.width,
+                    .height = paper.height,
+                    .pixels = paper.pixels,
+                    .path = path,
+                } } });
             },
         }
     }
@@ -1047,6 +1157,7 @@ pub const Session = struct {
     fn undo(self: *Session) !void {
         const snap = self.undo_stack.pop() orelse return error.NothingToUndo;
         self.restoreFrom(snap);
+        try self.saveTheme();
     }
 
     fn preflight(self: *const Session, cmd: Command) !void {
@@ -1145,20 +1256,30 @@ pub const Session = struct {
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
             .split => |spec| try self.cmdSplit(spec),
             .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
-            .set_theme => |theme| self.theme = theme,
+            .set_theme => |theme| {
+                self.theme = theme;
+                try self.saveTheme();
+            },
             .set_background => |spec| switch (spec) {
                 .color => |color| {
                     self.freeBackground(&self.background);
+                    self.freeBackgroundPath();
                     self.background = .{ .color = color };
+                    try self.saveTheme();
                 },
                 .image => |paper| {
                     const pixels = try self.gpa.dupe(u32, paper.pixels);
+                    errdefer self.gpa.free(pixels);
+                    const stored: ?[]u8 = if (paper.path.len == 0) null else try self.gpa.dupe(u8, paper.path);
                     self.freeBackground(&self.background);
+                    self.freeBackgroundPath();
                     self.background = .{ .image = .{
                         .width = paper.width,
                         .height = paper.height,
                         .pixels = pixels,
                     } };
+                    self.background_path = stored;
+                    try self.saveTheme();
                 },
             },
             .change_edge => |edge| try self.cmdChangeEdge(edge),
@@ -2302,6 +2423,13 @@ pub const Session = struct {
                 try nodes.append(self.gpa, null);
             }
         }
+        const background = try self.copyBackground();
+        errdefer {
+            var copy = background;
+            self.freeBackground(&copy);
+        }
+        const background_path = if (self.background_path) |path| try self.gpa.dupe(u8, path) else null;
+        errdefer if (background_path) |path| self.gpa.free(path);
         return .{
             .windows = windows,
             .nodes = nodes,
@@ -2311,7 +2439,8 @@ pub const Session = struct {
             .rule = self.rule,
             .split_toward = self.split_toward,
             .theme = self.theme,
-            .background = try self.copyBackground(),
+            .background = background,
+            .background_path = background_path,
         };
     }
 
@@ -2372,6 +2501,8 @@ pub const Session = struct {
         self.theme = snap.theme;
         self.freeBackground(&self.background);
         self.background = snap.background;
+        self.freeBackgroundPath();
+        self.background_path = snap.background_path;
     }
 
     fn destroySnapshot(self: *const Session, snap: *Snapshot) void {
@@ -2379,6 +2510,7 @@ pub const Session = struct {
         self.freeNodeList(&snap.nodes);
         snap.workspaces.deinit(self.gpa);
         self.freeBackground(&snap.background);
+        if (snap.background_path) |path| self.gpa.free(path);
     }
 
     fn freeWindowList(self: *const Session, list: *std.ArrayList(Window)) void {
@@ -2944,6 +3076,98 @@ fn ppmInt(bytes: []const u8, index: *usize) !u32 {
         index.* += 1;
     }
     return value;
+}
+
+/// `$XDG_CONFIG_HOME/river-panels/theme`, or `$HOME/.config/river-panels/theme`.
+pub fn themeStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const text = readWhole(gpa, "/proc/self/environ") catch return error.NoConfig;
+    defer gpa.free(text);
+    const config = envIn(text, "XDG_CONFIG_HOME");
+    if (config.len > 0) return std.fmt.allocPrint(gpa, "{s}/river-panels/theme", .{config});
+    const home = envIn(text, "HOME");
+    if (home.len == 0) return error.NoConfig;
+    return std.fmt.allocPrint(gpa, "{s}/.config/river-panels/theme", .{home});
+}
+
+fn envIn(text: []const u8, name: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, start, 0) orelse text.len;
+        const entry = text[start..end];
+        start = if (end < text.len) end + 1 else text.len;
+        if (entry.len > name.len and std.mem.startsWith(u8, entry, name) and entry[name.len] == '=') {
+            return entry[name.len + 1 ..];
+        }
+    }
+    return "";
+}
+
+fn readWhole(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    const linux = std.os.linux;
+    const zpath = try gpa.allocSentinel(u8, path.len, 0);
+    defer gpa.free(zpath);
+    @memcpy(zpath[0..path.len], path);
+    const opened = linux.open(zpath, .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.MissingImage;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) return error.BadImage;
+        if (n == 0) break;
+        if (bytes.items.len + n > (8 << 20)) return error.BadImage;
+        try bytes.appendSlice(gpa, buf[0..n]);
+    }
+    return try bytes.toOwnedSlice(gpa);
+}
+
+fn writeWhole(path: []const u8, bytes: []const u8) !void {
+    const linux = std.os.linux;
+    var zpath: [4096]u8 = undefined;
+    if (path.len >= zpath.len) return error.BadImage;
+    @memcpy(zpath[0..path.len], path);
+    zpath[path.len] = 0;
+    const opened = linux.open(zpath[0..path.len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (linux.errno(opened) != .SUCCESS) return error.BadImage;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const n = linux.write(fd, bytes.ptr, bytes.len);
+    if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.BadImage;
+}
+
+fn mkdirParents(path: []const u8) !void {
+    const linux = std.os.linux;
+    var buf: [4096]u8 = undefined;
+    if (path.len >= buf.len) return error.BadImage;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    var index: usize = 1;
+    while (index < path.len) : (index += 1) {
+        if (buf[index] != '/') continue;
+        buf[index] = 0;
+        const made = linux.mkdir(buf[0..index :0], 0o755);
+        const err = linux.errno(made);
+        buf[index] = '/';
+        if (err != .SUCCESS and err != .EXIST) return error.BadImage;
+    }
+}
+
+fn parseRgb(text: []const u8) !u32 {
+    if (text.len != 6) return error.BadImage;
+    var value: u32 = 0;
+    for (text) |byte| {
+        const digit: u32 = switch (byte) {
+            '0'...'9' => byte - '0',
+            'a'...'f' => byte - 'a' + 10,
+            'A'...'F' => byte - 'A' + 10,
+            else => return error.BadImage,
+        };
+        value = (value << 4) | digit;
+    }
+    return 0xFF000000 | value;
 }
 
 fn hex6(color: u32) [6]u8 {
@@ -3691,6 +3915,64 @@ test "a png background loads and a file that is neither png nor ppm is refused" 
     try session.apply(.undo);
     try std.testing.expectEqual(@as(u32, 0xFF112233), session.background.color);
     try std.testing.expectEqual(before, session.undoDepth());
+}
+
+test "a theme is saved in the config store and a new session loads it" {
+    var session = try fresh();
+    defer session.deinit();
+    const store = "/tmp/river-panels-theme-store/theme";
+    try session.loadTheme(store);
+
+    const painted = Theme{
+        .bar = 0xFF00AA44,
+        .selected = 0xFFCC2200,
+        .unselected = 0xFF0033AA,
+        .glyph = 0xFFFFFFFF,
+        .glyph_selected = 0xFFFFFF00,
+    };
+    try session.apply(.{ .set_theme = painted });
+    try session.applyBackground(.{ .color = 0xFF112233 });
+    const ppm = "P6\n1 1\n255\n" ++ "\xff\x60\x00";
+    try writeBytes("/tmp/river-panels-theme-orange.ppm", ppm);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-theme-orange.ppm" });
+
+    var loaded = try fresh();
+    defer loaded.deinit();
+    try loaded.loadTheme(store);
+    try std.testing.expectEqual(painted, loaded.theme);
+    try std.testing.expectEqual(@as(u32, 0xFFFF6000), loaded.background.image.pixels[0]);
+
+    try session.apply(.undo);
+    var after_image = try fresh();
+    defer after_image.deinit();
+    try after_image.loadTheme(store);
+    try std.testing.expectEqual(painted, after_image.theme);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), after_image.background.color);
+
+    try session.apply(.undo);
+    try session.apply(.undo);
+    var cleared = try fresh();
+    defer cleared.deinit();
+    try cleared.loadTheme(store);
+    try std.testing.expectEqual(Theme{}, cleared.theme);
+    try std.testing.expect(cleared.background == .none);
+
+    const missing =
+        \\bar AA0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\background image /tmp/river-panels-no-such-wallpaper.png
+        \\
+    ;
+    try writeBytes("/tmp/river-panels-theme-store/missing", missing);
+    var faded = try fresh();
+    defer faded.deinit();
+    try faded.loadTheme("/tmp/river-panels-theme-store/missing");
+    try std.testing.expectEqual(@as(u32, 0xFFAA0000), faded.theme.bar);
+    try std.testing.expectEqual(Theme{ .bar = 0xFFAA0000 }, faded.theme);
+    try std.testing.expect(faded.background == .none);
 }
 
 test "one pane can show tab bars on two edges" {

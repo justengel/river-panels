@@ -2323,6 +2323,10 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
 
     var conn = try Conn.init(gpa);
     defer conn.deinit();
+    if (layout.themeStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        conn.adapter.session.loadTheme(stored) catch {};
+    } else |_| {}
     try conn.start();
     var sent: usize = 0;
     try conn.flush(fd, &sent);
