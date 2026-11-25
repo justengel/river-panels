@@ -39,6 +39,11 @@ const Tracked = struct {
     admitted: bool = false,
     proposed_w: ?u32 = null,
     proposed_h: ?u32 = null,
+    committed_w: ?u32 = null,
+    committed_h: ?u32 = null,
+    // One extra proposal after the client commits a different size.
+    // A second mismatch is the size the client will keep.
+    reproposed: bool = false,
     close_requested: bool = false,
 };
 
@@ -130,9 +135,16 @@ pub const Adapter = struct {
                 self.gpa.free(self.windows.items[index].title);
                 _ = self.windows.orderedRemove(index);
             },
-            // A snapped size is not proposed again. The next proposal waits
-            // until the layout's content size changes.
-            .dimensions => {},
+            .dimensions => |event| {
+                const index = self.indexOf(event.window) orelse return;
+                self.windows.items[index].committed_w = event.width;
+                self.windows.items[index].committed_h = event.height;
+                if (self.windows.items[index].proposed_w == event.width and
+                    self.windows.items[index].proposed_h == event.height)
+                {
+                    self.windows.items[index].reproposed = false;
+                }
+            },
             .manage_start => try self.respond(true),
             .render_start => try self.respond(false),
         }
@@ -163,15 +175,25 @@ pub const Adapter = struct {
             const parent = self.windows.items[index].parent;
             const proposed_w = self.windows.items[index].proposed_w;
             const proposed_h = self.windows.items[index].proposed_h;
+            const committed_w = self.windows.items[index].committed_w;
+            const committed_h = self.windows.items[index].committed_h;
+            const reproposed = self.windows.items[index].reproposed;
             const placed = arranged.placement(layout_id);
             const tiled_collapse = if (placed) |p| p.collapsed and !p.floating else false;
 
             if (placed) |p| {
                 if (!tiled_collapse and p.rect.width > 0 and p.rect.height > 0) {
-                    if (manage and (proposed_w != p.rect.width or proposed_h != p.rect.height)) {
+                    const asked = proposed_w == p.rect.width and proposed_h == p.rect.height;
+                    const committed_differs = committed_w != null and committed_h != null and
+                        (committed_w != p.rect.width or committed_h != p.rect.height);
+                    if (manage and !asked) {
                         try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, p.rect.width, p.rect.height });
                         self.windows.items[index].proposed_w = p.rect.width;
                         self.windows.items[index].proposed_h = p.rect.height;
+                        self.windows.items[index].reproposed = false;
+                    } else if (manage and committed_differs and !reproposed) {
+                        try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, p.rect.width, p.rect.height });
+                        self.windows.items[index].reproposed = true;
                     }
                     try self.write("set_position {d} {d} {d}\n", .{
                         protocol,
@@ -453,21 +475,35 @@ test "a render sequence repeats position and visibility and does not propose a s
     , adapter.proposals());
 }
 
-test "a size already proposed is not proposed again" {
+test "a committed size that misses the layout is proposed once more" {
     var adapter = try fresh();
     defer adapter.deinit();
     try twoTabs(&adapter);
-    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 800, .height = 560 } });
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 700, .height = 500 } });
     try adapter.push(.manage_start);
     try std.testing.expectEqualStrings(
         \\set_position 10 0 28
         \\hide 10
+        \\propose_dimensions 11 800 572
         \\set_position 11 0 28
         \\show 11
         \\focus 11
         \\manage_finish
         \\
     , adapter.proposals());
+
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 700, .height = 500 } });
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "propose_dimensions");
+}
+
+test "a committed size that matches the layout is not proposed again" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 800, .height = 572 } });
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "propose_dimensions");
 }
 
 test "a parent announced after the window is tiled stays tiled" {
