@@ -10,6 +10,7 @@
 //! refusal is not an undo entry.
 
 const std = @import("std");
+const jpeg = @import("jpeg.zig");
 
 pub const WindowId = u64;
 pub const NodeId = u32;
@@ -565,7 +566,7 @@ pub const Session = struct {
         self.background_path = null;
     }
 
-    /// Read a PNG or PPM picture. A missing file is `MissingImage` and is not an edit.
+    /// Read a PNG, PPM, or baseline JPEG. A missing file is `MissingImage` and is not an edit.
     pub fn loadWallpaper(gpa: std.mem.Allocator, path: []const u8) !Wallpaper {
         const bytes = try readWhole(gpa, path);
         defer gpa.free(bytes);
@@ -2833,6 +2834,10 @@ fn parsePicture(gpa: std.mem.Allocator, bytes: []const u8) !Wallpaper {
         return parsePng(gpa, bytes);
     }
     if (bytes.len >= 2 and bytes[0] == 'P' and bytes[1] == '6') return parsePpm(gpa, bytes);
+    if (bytes.len >= 2 and bytes[0] == 0xFF and bytes[1] == 0xD8) {
+        const picture = try jpeg.decode(gpa, bytes);
+        return .{ .width = picture.width, .height = picture.height, .pixels = picture.pixels };
+    }
     return error.BadImage;
 }
 
@@ -3973,6 +3978,38 @@ test "a theme is saved in the config store and a new session loads it" {
     try std.testing.expectEqual(@as(u32, 0xFFAA0000), faded.theme.bar);
     try std.testing.expectEqual(Theme{ .bar = 0xFFAA0000 }, faded.theme);
     try std.testing.expect(faded.background == .none);
+}
+
+test "a baseline jpeg background loads and a progressive one is refused" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.loadTheme("/tmp/river-panels-theme-jpeg/theme");
+    try session.applyBackground(.{ .color = 0xFF112233 });
+    const before = session.undoDepth();
+
+    // ImageMagick baseline JPEG, 16x16 solid rgb(0, 64, 255), 4:2:0. Not a renamed PNG.
+    const jpeg_bytes =
+        "\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\xff\xdb\x00\x43\x00\x03\x02\x02\x03\x02\x02\x03\x03\x03\x03\x04\x03\x03\x04\x05\x08\x05\x05\x04\x04\x05\x0a\x07\x07\x06\x08\x0c\x0a\x0c\x0c\x0b\x0a\x0b\x0b\x0d\x0e\x12\x10\x0d\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17\x18\x16\x14\x18\x12\x14\x15\x14\xff\xdb\x00\x43\x01\x03\x04\x04\x05\x04\x05\x09\x05\x05\x09\x14\x0d\x0b\x0d\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\xff\xc0\x00\x11\x08\x00\x10\x00\x10\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x15\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xc4\x00\x15\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x09\xff\xc4\x00\x14\x11\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xda\x00\x0c\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00\x97\x00\x51\xb1\xfd\xff\xd9";
+    try writeBytes("/tmp/river-panels-wallpaper-blue.jpg", jpeg_bytes);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-blue.jpg" });
+    try std.testing.expectEqual(@as(u32, 16), session.background.image.width);
+    try std.testing.expectEqual(@as(u32, 16), session.background.image.height);
+    try std.testing.expectEqual(@as(u32, 0xFF0041FF), session.background.image.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF0041FF), session.background.image.pixels[16 * 16 - 1]);
+
+    var again = try fresh();
+    defer again.deinit();
+    try again.loadTheme("/tmp/river-panels-theme-jpeg/theme");
+    try std.testing.expectEqual(@as(u32, 0xFF0041FF), again.background.image.pixels[8 * 16 + 8]);
+
+    const progressive = "\xff\xd8\xff\xc2\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x11\x00\xff\xd9";
+    try writeBytes("/tmp/river-panels-wallpaper-progressive.jpg", progressive);
+    try std.testing.expectError(error.BadImage, session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-progressive.jpg" }));
+    try std.testing.expectEqual(@as(u32, 0xFF0041FF), session.background.image.pixels[0]);
+    try std.testing.expectEqual(before + 1, session.undoDepth());
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.background.color);
 }
 
 test "one pane can show tab bars on two edges" {
