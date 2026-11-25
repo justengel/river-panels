@@ -1009,9 +1009,10 @@ pub const Conn = struct {
         for (0..listRowCount(list.visiting)) |index| {
             const word = listWord(index, list.collapsed, list.flown, list.pinned, list.maximized);
             const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
-            fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, list_row_h, color_idle);
+            const theme = self.adapter.session.theme;
+            fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, list_row_h, theme.unselected);
             const text_y = row_y + glyphInset(list_row_h, 7);
-            paintWord(pixels, list.width, list.height, word, list.row_x + 4, text_y, color_selected);
+            paintWord(pixels, list.width, list.height, word, list.row_x + 4, text_y, theme.glyph);
         }
         try self.commitList(pixels);
     }
@@ -1378,6 +1379,11 @@ pub const Conn = struct {
         };
         switch (action) {
             .list => try writeAll(fd, "ok\n"),
+            .theme_show => {
+                const text = try self.adapter.session.themeText(self.gpa);
+                defer self.gpa.free(text);
+                try writeAll(fd, text);
+            },
             .layout => |cmd| {
                 self.adapter.apply(cmd) catch |err| {
                     var note: [64]u8 = undefined;
@@ -1613,7 +1619,7 @@ pub const Conn = struct {
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
             if (is_new) try born.append(self.gpa, slot.node);
-            const painted = try paintSlots(self.gpa, spec);
+            const painted = try paintSlots(self.gpa, spec, self.adapter.session.theme);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
@@ -2362,19 +2368,19 @@ fn copyWord(word: []const u8, dest: []u8) u8 {
     return @intCast(len);
 }
 
-fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec) ![]u32 {
+fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, theme: layout.Theme) ![]u32 {
     const count = try std.math.mul(u32, spec.width, spec.height);
     const pixels = try gpa.alloc(u32, count);
-    @memset(pixels, color_idle);
+    @memset(pixels, theme.bar);
     for (spec.slots.items) |slot| {
-        const color: u32 = if (slot.selected) color_selected else color_idle;
+        const color: u32 = if (slot.selected) theme.selected else theme.unselected;
         const local_x = slot.x - spec.x;
         const local_y = slot.y - spec.y;
         fillRect(pixels, spec, local_x, local_y, slot.width, slot.height, color);
         if (std.mem.eql(u8, spec.label[0..spec.label_len], "icon")) {
             fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
         } else {
-            const ink: u32 = if (slot.selected) color_ink else color_selected;
+            const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
             paintTitle(pixels, spec, slot, ink);
         }
     }
@@ -4414,6 +4420,66 @@ fn resizedRect(home: layout.Rect, side: layout.TabEdge, dx: i32, dy: i32) layout
         h = min_h;
     }
     return .{ .x = x, .y = y, .width = @intCast(w), .height = @intCast(h) };
+}
+
+test "a theme recolors the bar and the list and undo restores them" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+
+    const before = conn.adapter.session.undoDepth();
+    try conn.adapter.apply(.{ .set_theme = .{
+        .bar = 0xFF112233,
+        .selected = 0xFF00AA00,
+        .unselected = 0xFFCC0000,
+        .glyph = 0xFF0000FF,
+        .glyph_selected = 0xFFFFFF00,
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF00), conn.barPixel(404, 10).?);
+    try std.testing.expectEqual(before + 1, conn.adapter.session.undoDepth());
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.menuPixel(8, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.menuPixel(12, 12).?);
+
+    try conn.adapter.apply(.undo);
+    bytes.clearRetainingCapacity();
+    const restored = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, restored);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
 }
 
 test "dragging a split boundary sets the ratio and a short click does not" {

@@ -38,7 +38,7 @@ export fn demo_cmd(len: u32) i32 {
     var buf: [2048]u8 = undefined;
     const action = cli.parseLine(scratch[0..len], &buf) catch |err| return code(err);
     switch (action) {
-        .list => {},
+        .list, .theme_show => {},
         .grant => return 10,
         .layout => |cmd| session.apply(cmd) catch |err| return code(err),
     }

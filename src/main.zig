@@ -87,6 +87,12 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(init.io, allocating.written());
             return;
         },
+        .theme_show => {
+            const text = try session.themeText(init.gpa);
+            defer init.gpa.free(text);
+            try std.Io.File.stdout().writeStreamingAll(init.io, text);
+            return;
+        },
         .list => |spec| {
             listing.workspaces = spec.workspaces;
             listing.json = listing.json or spec.json;
@@ -131,7 +137,7 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
             return err;
         };
         switch (action) {
-            .list => {},
+            .list, .theme_show => {},
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(gpa);
                 defer allocating.deinit();
@@ -269,6 +275,8 @@ fn writeUsage(io: std.Io) !void {
         \\panel move --pane focused [--name NAME]
         \\split --direction up|down|left|right
         \\split ratio --percent N [--node ID]
+        \\theme set --bar RRGGBB --selected RRGGBB --unselected RRGGBB --glyph RRGGBB --glyph-selected RRGGBB
+        \\theme show
         \\tabs place --edge top|bottom|left|right [--name NAME]
         \\tabs label --mode name|icon|id|vertical-text
         \\tabs names --orientation horizontal|vertical
@@ -311,7 +319,7 @@ test "sample script keeps the pinned window and builds both workspaces" {
         var buf: [256]u8 = undefined;
         const action = try cli.parseLine(line, &buf);
         switch (action) {
-            .list => {},
+            .list, .theme_show => {},
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer allocating.deinit();

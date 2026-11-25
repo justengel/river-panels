@@ -53,6 +53,20 @@ pub const NewWindowRule = enum { tab, split, float };
 pub const SplitToward = enum { left, right, above, below };
 pub const SplitAxis = enum { horizontal, vertical };
 
+/// Colors the session paints. The default is the gray bar we already draw.
+pub const Theme = struct {
+    /// The bar around the slots.
+    bar: u32 = 0xFF2C2C2C,
+    /// The focused slot.
+    selected: u32 = 0xFFE6E6E6,
+    /// A slot that is not focused.
+    unselected: u32 = 0xFF2C2C2C,
+    /// Glyph on an unselected slot, and the right-click list text.
+    glyph: u32 = 0xFFE6E6E6,
+    /// Glyph on the focused slot.
+    glyph_selected: u32 = 0xFF1A1A1A,
+};
+
 pub const Target = union(enum) {
     focused,
     id: WindowId,
@@ -102,6 +116,8 @@ pub const Command = union(enum) {
         node: ?NodeId = null,
         ratio_bps: u16,
     },
+    /// Replace the colors the bars and the right-click list paint.
+    set_theme: Theme,
     change_edge: TabEdge,
     /// Move one tiled window onto an edge of its pane. Other edges stay.
     place_tab: struct {
@@ -327,6 +343,7 @@ const Snapshot = struct {
     next_window_id: WindowId,
     rule: NewWindowRule,
     split_toward: SplitToward,
+    theme: Theme,
 };
 
 const ParentSlot = enum { first, second };
@@ -359,6 +376,7 @@ pub const Session = struct {
     next_window_id: WindowId = 1,
     rule: NewWindowRule = .tab,
     split_toward: SplitToward = .right,
+    theme: Theme = .{},
     undo_stack: std.ArrayList(Snapshot) = .empty,
     grants: GrantBook = .{},
 
@@ -381,6 +399,21 @@ pub const Session = struct {
 
     pub fn undoDepth(self: *const Session) usize {
         return self.undo_stack.items.len;
+    }
+
+    pub fn themeText(self: *const Session, gpa: std.mem.Allocator) ![]u8 {
+        var allocating: std.Io.Writer.Allocating = .init(gpa);
+        errdefer allocating.deinit();
+        try self.writeTheme(&allocating.writer);
+        return try allocating.toOwnedSlice();
+    }
+
+    pub fn writeTheme(self: *const Session, writer: *std.Io.Writer) !void {
+        try writer.print("bar {s}\n", .{hex6(self.theme.bar)});
+        try writer.print("selected {s}\n", .{hex6(self.theme.selected)});
+        try writer.print("unselected {s}\n", .{hex6(self.theme.unselected)});
+        try writer.print("glyph {s}\n", .{hex6(self.theme.glyph)});
+        try writer.print("glyph-selected {s}\n", .{hex6(self.theme.glyph_selected)});
     }
 
     pub fn findTitle(self: *const Session, title: []const u8) ?WindowId {
@@ -990,6 +1023,7 @@ pub const Session = struct {
                 if (spec.ratio_bps < 100 or spec.ratio_bps > 9900 or spec.ratio_bps % 100 != 0) return error.BadCommand;
                 _ = try self.ratioNode(spec.node);
             },
+            .set_theme => {},
             .change_edge, .change_label_mode, .change_name_orientation => {
                 if (self.workspaces.items[self.focused_workspace].focused_pane == null) {
                     return error.NoFocusedPane;
@@ -1048,6 +1082,7 @@ pub const Session = struct {
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
             .split => |spec| try self.cmdSplit(spec),
             .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
+            .set_theme => |theme| self.theme = theme,
             .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
             .label_pane => |spec| self.paneMut(spec.pane).label_mode = spec.mode,
@@ -2197,6 +2232,7 @@ pub const Session = struct {
             .next_window_id = self.next_window_id,
             .rule = self.rule,
             .split_toward = self.split_toward,
+            .theme = self.theme,
         };
     }
 
@@ -2234,6 +2270,7 @@ pub const Session = struct {
         self.next_window_id = snap.next_window_id;
         self.rule = snap.rule;
         self.split_toward = snap.split_toward;
+        self.theme = snap.theme;
     }
 
     fn destroySnapshot(self: *const Session, snap: *Snapshot) void {
@@ -2553,6 +2590,19 @@ pub fn ratioAlong(axis: SplitAxis, bounds: Rect, x: i32, y: i32) u16 {
     if (percent < 1) percent = 1;
     if (percent > 99) percent = 99;
     return @intCast(percent * 100);
+}
+
+fn hex6(color: u32) [6]u8 {
+    const digits = "0123456789ABCDEF";
+    var buf: [6]u8 = undefined;
+    var value = color & 0xFFFFFF;
+    var index: usize = 6;
+    while (index > 0) {
+        index -= 1;
+        buf[index] = digits[value & 0xF];
+        value >>= 4;
+    }
+    return buf;
 }
 
 fn splitRects(split: Split, rect: Rect, first_fixed: ?u32, second_fixed: ?u32) [2]Rect {
@@ -3146,6 +3196,47 @@ test "split ratio sets one split and undo restores it" {
     var half = try session.arrange(screen, session.gpa);
     defer half.deinit();
     try std.testing.expectEqual(@as(u32, 400), half.placement(titled(&session, "Firefox")).?.rect.width);
+}
+
+test "theme set replaces the colors and undo restores them" {
+    var session = try fresh();
+    defer session.deinit();
+    const before = session.undoDepth();
+    const shown = try session.themeText(session.gpa);
+    defer session.gpa.free(shown);
+    try std.testing.expectEqualStrings(
+        \\bar 2C2C2C
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\
+    , shown);
+
+    const next = Theme{
+        .bar = 0xFF112233,
+        .selected = 0xFF00AA00,
+        .unselected = 0xFFCC0000,
+        .glyph = 0xFF0000FF,
+        .glyph_selected = 0xFFFFFF00,
+    };
+    try session.apply(.{ .set_theme = next });
+    try std.testing.expectEqual(next, session.theme);
+    try std.testing.expectEqual(before + 1, session.undoDepth());
+    const painted = try session.themeText(session.gpa);
+    defer session.gpa.free(painted);
+    try std.testing.expectEqualStrings(
+        \\bar 112233
+        \\selected 00AA00
+        \\unselected CC0000
+        \\glyph 0000FF
+        \\glyph-selected FFFF00
+        \\
+    , painted);
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(Theme{}, session.theme);
+    try std.testing.expectEqual(before, session.undoDepth());
 }
 
 test "one pane can show tab bars on two edges" {

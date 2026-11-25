@@ -16,6 +16,8 @@ pub const Action = union(enum) {
     layout: layout.Command,
     list: ListRequest,
     grant: grants.Command,
+    /// Print the colors. This is not a layout edit.
+    theme_show,
 };
 
 pub const Invocation = struct {
@@ -126,6 +128,24 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     if (eql(toks[0], "list")) {
         try only(toks[1..], &.{ "json" });
         return .{ .list = .{ .json = boolean(toks[1..], "json") } };
+    }
+    if (eql(toks[0], "theme")) {
+        if (toks.len < 2) return error.BadCommand;
+        if (eql(toks[1], "show")) {
+            try only(toks[2..], &.{});
+            return .theme_show;
+        }
+        if (eql(toks[1], "set")) {
+            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected" });
+            return .{ .layout = .{ .set_theme = .{
+                .bar = try rgb(try required(toks[2..], "bar")),
+                .selected = try rgb(try required(toks[2..], "selected")),
+                .unselected = try rgb(try required(toks[2..], "unselected")),
+                .glyph = try rgb(try required(toks[2..], "glyph")),
+                .glyph_selected = try rgb(try required(toks[2..], "glyph-selected")),
+            } } };
+        }
+        return error.BadCommand;
     }
     if (eql(toks[0], "split")) {
         if (toks.len >= 2 and eql(toks[1], "ratio")) {
@@ -407,6 +427,21 @@ fn grantPower(text: []const u8) ?layout.GrantPower {
     return null;
 }
 
+fn rgb(text: []const u8) error{BadFlag}!u32 {
+    if (text.len != 6) return error.BadFlag;
+    var value: u32 = 0;
+    for (text) |byte| {
+        const nibble: u32 = switch (byte) {
+            '0'...'9' => byte - '0',
+            'a'...'f' => byte - 'a' + 10,
+            'A'...'F' => byte - 'A' + 10,
+            else => return error.BadFlag,
+        };
+        value = (value << 4) | nibble;
+    }
+    return 0xFF000000 | value;
+}
+
 fn number(text: []const u8) error{BadFlag}!u32 {
     return intOf(u32, text);
 }
@@ -422,7 +457,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
     var buf: [256]u8 = undefined;
     const action = try parseLine(line, &buf);
     switch (action) {
-        .list => {},
+        .list, .theme_show => {},
         .layout => |cmd| try session.apply(cmd),
         .grant => |cmd| {
             var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -464,6 +499,16 @@ test "flags add, open, split, and place a tab" {
     try std.testing.expectError(error.BadFlag, parseLine("split ratio --percent 0", &buf));
     try std.testing.expectError(error.BadFlag, parseLine("split ratio --percent 100", &buf));
     try std.testing.expectError(error.MissingFlag, parseLine("split ratio", &buf));
+
+    const theme = try parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), theme.layout.set_theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), theme.layout.set_theme.selected);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), theme.layout.set_theme.unselected);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), theme.layout.set_theme.glyph);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF00), theme.layout.set_theme.glyph_selected);
+    try std.testing.expect(try parseLine("theme show", &buf) == .theme_show);
+    try std.testing.expectError(error.BadFlag, parseLine("theme set --bar gg0000 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf));
+    try std.testing.expectError(error.MissingFlag, parseLine("theme set --bar 112233", &buf));
 }
 
 test "two edges of one pane show up in the column list and in json" {

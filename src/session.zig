@@ -119,6 +119,7 @@ fn handle(
         const action = cli.parseLine(rest, &buf) catch return error.BadFixture;
         switch (action) {
             .list => {},
+            .theme_show => try adapter.session.writeTheme(writer),
             .layout => |cmd| adapter.apply(cmd) catch |err| switch (err) {
                 error.Pinned => try writer.writeAll("refused\n"),
                 else => |left| return left,
