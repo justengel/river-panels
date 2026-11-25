@@ -242,8 +242,6 @@ pub const Adapter = struct {
                 if (self.indexOf(above) != null) {
                     try self.write("place_above {d} {d}\n", .{ protocol, above });
                 }
-            } else if (placed) |p| {
-                if (p.visible and p.floating) try self.write("place_top {d}\n", .{protocol});
             }
             // Keyboard focus follows the layout when that window is in this
             // arrangement. A window on another workspace is hidden, so focus
@@ -256,6 +254,20 @@ pub const Adapter = struct {
                     fallback_z = depth;
                 }
             }
+        }
+        // A flyout hangs over the pane. A float stays above that.
+        for (order) |index| {
+            const layout_id = self.windows.items[index].layout_id orelse continue;
+            const placed = arranged.placement(layout_id) orelse continue;
+            if (!placed.visible or placed.floating or placed.z == 0) continue;
+            try self.write("place_top {d}\n", .{self.windows.items[index].protocol});
+        }
+        for (order) |index| {
+            if (self.windows.items[index].parent != null) continue;
+            const layout_id = self.windows.items[index].layout_id orelse continue;
+            const placed = arranged.placement(layout_id) orelse continue;
+            if (!placed.visible or !placed.floating) continue;
+            try self.write("place_top {d}\n", .{self.windows.items[index].protocol});
         }
         if (focus_protocol == null) focus_protocol = fallback;
 
@@ -485,6 +497,29 @@ test "a floated window is placed above the tiled windows" {
         \\show 11
         \\place_top 11
         \\focus 11
+        \\manage_finish
+        \\
+    , adapter.proposals());
+}
+
+test "a flyout is shown over the other tab and is not a second window" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .flyout = .{ .title = "Firefox" } });
+    try adapter.push(.manage_start);
+    try std.testing.expectEqualStrings(
+        \\propose_dimensions 10 400 286
+        \\set_position 10 0 28
+        \\show 10
+        \\use_ssd 10
+        \\set_tiled 10 15
+        \\set_position 11 0 28
+        \\show 11
+        \\use_ssd 11
+        \\set_tiled 11 15
+        \\place_top 10
+        \\focus 10
         \\manage_finish
         \\
     , adapter.proposals());

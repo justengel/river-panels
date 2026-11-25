@@ -261,7 +261,7 @@ fn writeUsage(io: std.Io) !void {
         \\       river-panels session [--fixture <file>]
         \\
         \\panel add|open --name NAME [--edge top|bottom|left|right] [--float]
-        \\panel close|pin|unpin|collapse|expand|maximize [--name NAME]
+        \\panel close|pin|unpin|collapse|expand|maximize|flyout|dock [--name NAME]
         \\panel restore
         \\panel focus --name NAME
         \\panel float [--name NAME] [--x N --y N --width N --height N]

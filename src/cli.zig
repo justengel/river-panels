@@ -241,6 +241,8 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     if (eql(verb, "close")) return .{ .layout = .{ .close = try plainTarget(rest) } };
     if (eql(verb, "pin")) return .{ .layout = .{ .pin = try plainTarget(rest) } };
     if (eql(verb, "unpin")) return .{ .layout = .{ .unpin = try plainTarget(rest) } };
+    if (eql(verb, "flyout")) return .{ .layout = .{ .flyout = try plainTarget(rest) } };
+    if (eql(verb, "dock")) return .{ .layout = .{ .dock = try plainTarget(rest) } };
     if (eql(verb, "collapse")) return .{ .layout = .{ .collapse = try plainTarget(rest) } };
     if (eql(verb, "expand")) return .{ .layout = .{ .expand = try plainTarget(rest) } };
     if (eql(verb, "maximize")) return .{ .layout = .{ .maximize = try plainTarget(rest) } };
@@ -469,6 +471,8 @@ test "pin, float, collapse, and workspace are flagged commands" {
     try std.testing.expect((try parseLine("panel close", &buf)).layout.close == .focused);
     try std.testing.expect((try parseLine("panel expand", &buf)).layout.expand == .focused);
     try std.testing.expect((try parseLine("panel collapse --name Notes", &buf)).layout.collapse.title.len > 0);
+    try std.testing.expectEqualStrings("Firefox", (try parseLine("panel flyout --name Firefox", &buf)).layout.flyout.title);
+    try std.testing.expect((try parseLine("panel dock", &buf)).layout.dock == .focused);
     try std.testing.expect((try parseLine("undo", &buf)).layout == .undo);
     try std.testing.expect((try parseLine("list", &buf)) == .list);
     try std.testing.expect((try parseLine("list --json", &buf)) == .list);

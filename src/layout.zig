@@ -134,6 +134,10 @@ pub const Command = union(enum) {
     visit: Target,
     /// Send a visiting window back. The current workspace stays.
     visit_end: Target,
+    /// Draw this tab smaller, hanging from its slot over the pane. The slot stays.
+    flyout: Target,
+    /// Put a flyout back as a normal tab filling the pane.
+    dock: Target,
     undo,
 };
 
@@ -260,6 +264,8 @@ const Window = struct {
     workspace: WorkspaceId,
     /// Set while this window is visiting. It is the workspace the window left.
     home: ?WorkspaceId = null,
+    /// Drawn smaller over its pane. The slot stays, and this is not a float.
+    flyout: bool = false,
     /// Bar of this window while it is a parentless float.
     chrome_edge: TabEdge = .top,
     chrome_label: LabelMode = .name,
@@ -400,6 +406,11 @@ pub const Session = struct {
     pub fn isVisiting(self: *const Session, id: WindowId) bool {
         const window = self.at(id) orelse return false;
         return window.home != null;
+    }
+
+    pub fn isFlyout(self: *const Session, id: WindowId) bool {
+        const window = self.at(id) orelse return false;
+        return window.flyout;
     }
 
     pub fn windowTitle(self: *const Session, id: WindowId) ?[]const u8 {
@@ -585,6 +596,7 @@ pub const Session = struct {
                 item.z,
             });
             if (item.collapsed) try writer.writeAll(" collapsed");
+            if (window.flyout) try writer.writeAll(" flyout");
             if (window.pinned) try writer.writeAll(" pinned");
             try writer.writeAll("\n");
         }
@@ -915,6 +927,11 @@ pub const Session = struct {
                 const id = try self.resolve(target);
                 if (self.at(id).?.home == null) return error.NotVisiting;
             },
+            .flyout => |target| {
+                const id = try self.resolve(target);
+                if (self.at(id).?.pane == null) return error.NoFocusedPane;
+            },
+            .dock => |target| _ = try self.resolve(target),
             .move_to_pane => |spec| {
                 _ = try self.resolve(spec.target);
                 if (spec.at) |anchor| _ = try self.resolve(anchor);
@@ -956,6 +973,8 @@ pub const Session = struct {
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
             .visit => |target| try self.cmdVisit(try self.resolve(target)),
             .visit_end => |target| try self.cmdVisitEnd(try self.resolve(target)),
+            .flyout => |target| self.cmdFlyout(try self.resolve(target)),
+            .dock => |target| self.cmdDock(try self.resolve(target)),
             .move_to_pane => |spec| {
                 const anchor_id = if (spec.at) |anchor| try self.resolve(anchor) else null;
                 try self.cmdMoveToPane(try self.resolve(spec.target), anchor_id);
@@ -999,11 +1018,22 @@ pub const Session = struct {
         self.workspaces.items[self.focused_workspace].maximized = id;
     }
 
+    fn cmdFlyout(self: *Session, id: WindowId) void {
+        self.focusWindow(id);
+        self.atMut(id).flyout = true;
+    }
+
+    fn cmdDock(self: *Session, id: WindowId) void {
+        self.focusWindow(id);
+        self.atMut(id).flyout = false;
+    }
+
     fn cmdPlace(self: *Session, id: WindowId, rect: Rect) void {
         if (self.at(id).?.pane != null) self.detachFromPane(id);
         const window = self.atMut(id);
         window.place = rect;
         window.floating = true;
+        window.flyout = false;
         window.collapsed = false;
         self.focusWindow(id);
     }
@@ -1261,8 +1291,10 @@ pub const Session = struct {
         try bar.insert(self.gpa, slot, id);
         self.paneMut(pane_id).selected = id;
         const window = self.atMut(id);
+        const stayed = window.pane == pane_id;
         window.pane = pane_id;
         window.floating = false;
+        if (!stayed) window.flyout = false;
         window.workspace = ws_id;
         window.collapsed = false;
         self.workspaces.items[ws_index].focused_pane = pane_id;
@@ -1415,6 +1447,7 @@ pub const Session = struct {
         const window = self.atMut(id);
         window.pane = null;
         window.floating = true;
+        window.flyout = false;
         self.removeTab(pane_id, id);
     }
 
@@ -1743,7 +1776,7 @@ pub const Session = struct {
     ) !void {
         const node = self.nodes.items[id] orelse return;
         switch (node) {
-            .pane => |pane| try layoutPane(id, pane, rect, placements, frames, tabs, gpa),
+            .pane => |pane| try self.layoutPane(id, pane, rect, placements, frames, tabs, gpa),
             .split => |split| {
                 const pair = splitRects(split, rect, self.fixedSpan(split.first, split.axis), self.fixedSpan(split.second, split.axis));
                 try self.layoutNode(split.first, pair[0], placements, frames, tabs, gpa);
@@ -1753,6 +1786,7 @@ pub const Session = struct {
     }
 
     fn layoutPane(
+        self: *const Session,
         id: NodeId,
         pane: Pane,
         rect: Rect,
@@ -1804,20 +1838,38 @@ pub const Session = struct {
             }
         }
 
-        for (pane.bars) |bar| {
-            for (bar.items) |wid| {
+        const laid = barRects(rect, present);
+        const filler = self.paneFiller(pane);
+        for (pane.bars, 0..) |bar, index| {
+            for (bar.items, 0..) |wid, slot| {
                 // A collapsed pane keeps its windows in the pane's rectangle.
                 // The content size is zero; the surface stays hidden.
+                // A flyout stays in its slot and hangs over the pane.
+                const window = self.at(wid) orelse continue;
+                const flown = !pane.collapsed and window.flyout;
+                const hang = hangRect(slotEdge(index), laid.rects[index], laid.content, slot, bar.items.len);
                 try placements.append(gpa, .{
                     .window = wid,
-                    .rect = if (pane.collapsed) rect else barRects(rect, present).content,
-                    .visible = !pane.collapsed and pane.selected == wid,
+                    .rect = if (pane.collapsed) rect else if (flown) hang else laid.content,
+                    .visible = !pane.collapsed and (flown or filler == wid),
                     .floating = false,
-                    .z = 0,
+                    .z = if (flown) 1 else 0,
                     .collapsed = pane.collapsed,
                 });
             }
         }
+    }
+
+    fn paneFiller(self: *const Session, pane: Pane) ?WindowId {
+        if (pane.selected) |id| {
+            if (self.at(id)) |window| if (!window.flyout) return id;
+        }
+        for (pane.bars) |bar| {
+            for (bar.items) |id| {
+                if (self.at(id)) |window| if (!window.flyout) return id;
+            }
+        }
+        return null;
     }
 
     fn layoutFloats(
@@ -2007,6 +2059,7 @@ pub const Session = struct {
                 .place = window.place,
                 .workspace = window.workspace,
                 .home = window.home,
+                .flyout = window.flyout,
                 .chrome_edge = window.chrome_edge,
                 .chrome_label = window.chrome_label,
             });
@@ -2276,6 +2329,59 @@ fn barStrip(rect: Rect, edge: TabEdge) Rect {
     };
 }
 
+fn hangRect(edge: TabEdge, bar: Rect, content: Rect, slot: usize, count: usize) Rect {
+    const along: u32 = switch (edge) {
+        .top, .bottom => bar.width,
+        .left, .right => bar.height,
+    };
+    const start = slotStart(along, count, slot);
+    const len = slotLen(along, count, slot);
+    const depth: u32 = switch (edge) {
+        .top, .bottom => if (content.height > 1) content.height / 2 else content.height,
+        .left, .right => if (content.width > 1) content.width / 2 else content.width,
+    };
+    return switch (edge) {
+        .top => .{
+            .x = bar.x + @as(i32, @intCast(start)),
+            .y = content.y,
+            .width = len,
+            .height = depth,
+        },
+        .bottom => .{
+            .x = bar.x + @as(i32, @intCast(start)),
+            .y = content.y + @as(i32, @intCast(content.height - depth)),
+            .width = len,
+            .height = depth,
+        },
+        .left => .{
+            .x = content.x,
+            .y = bar.y + @as(i32, @intCast(start)),
+            .width = depth,
+            .height = len,
+        },
+        .right => .{
+            .x = content.x + @as(i32, @intCast(content.width - depth)),
+            .y = bar.y + @as(i32, @intCast(start)),
+            .width = depth,
+            .height = len,
+        },
+    };
+}
+
+fn slotStart(total: u32, count: usize, slot: usize) u32 {
+    var start: u32 = 0;
+    for (0..slot) |index| start += slotLen(total, count, index);
+    return start;
+}
+
+fn slotLen(total: u32, count: usize, slot: usize) u32 {
+    if (count == 0 or total == 0) return 0;
+    const n: u32 = @intCast(count);
+    const base = total / n;
+    const extra = total % n;
+    return base + @intFromBool(slot < extra);
+}
+
 fn barRects(outer: Rect, present: [4]bool) BarLayout {
     var rest = outer;
     var rects: [4]Rect = @splat(.{ .x = 0, .y = 0, .width = 0, .height = 0 });
@@ -2418,6 +2524,63 @@ test "focusing a tab leaves its slot and shows that window across the content" {
     try std.testing.expect(!hidden.visible);
     try std.testing.expectEqual(frame.content, shown.rect);
     try std.testing.expectEqual(frame.content, hidden.rect);
+}
+
+test "a flyout hangs from its slot and dock fills the pane again" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const firefox = titled(&session, "Firefox");
+    const terminal = titled(&session, "Terminal");
+    try session.apply(.{ .flyout = .{ .title = "Firefox" } });
+
+    var flown = try session.arrange(screen, session.gpa);
+    defer flown.deinit();
+    const frame = flown.frame(1).?;
+    const content = Rect{ .x = 0, .y = 28, .width = 800, .height = 572 };
+    try std.testing.expectEqual(@as(usize, 1), flown.frames.len);
+    try std.testing.expectEqual(@as(usize, 2), frame.tabs.len);
+    try std.testing.expectEqual(firefox, frame.tabs[0]);
+    try std.testing.expectEqual(terminal, frame.tabs[1]);
+    try std.testing.expectEqual(content, frame.content);
+    try std.testing.expectEqual(firefox, frame.selected.?);
+    const over = flown.placement(firefox).?;
+    const under = flown.placement(terminal).?;
+    try std.testing.expect(over.visible);
+    try std.testing.expect(under.visible);
+    try std.testing.expect(!over.floating);
+    try std.testing.expect(!under.floating);
+    try std.testing.expect(over.z > under.z);
+    try std.testing.expectEqual(content, under.rect);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 28, .width = 400, .height = 286 }, over.rect);
+    try std.testing.expect(over.rect.width < content.width);
+    try std.testing.expect(over.rect.height < content.height);
+
+    try session.apply(.{ .dock = .{ .title = "Firefox" } });
+    var docked = try session.arrange(screen, session.gpa);
+    defer docked.deinit();
+    const back = docked.frame(1).?;
+    try std.testing.expectEqual(firefox, back.tabs[0]);
+    try std.testing.expectEqual(terminal, back.tabs[1]);
+    try std.testing.expectEqual(firefox, back.selected.?);
+    try std.testing.expect(docked.placement(firefox).?.visible);
+    try std.testing.expect(!docked.placement(terminal).?.visible);
+    try std.testing.expectEqual(content, docked.placement(firefox).?.rect);
+    try std.testing.expect(!docked.placement(firefox).?.floating);
+
+    try session.apply(.{ .flyout = .{ .title = "Firefox" } });
+    try session.apply(.{ .place = .{
+        .target = .{ .title = "Firefox" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    var lifted = try session.arrange(screen, session.gpa);
+    defer lifted.deinit();
+    try std.testing.expect(lifted.placement(firefox).?.floating);
+    try std.testing.expectEqual(@as(usize, 1), lifted.frame(1).?.tabs.len);
+    try std.testing.expectEqual(terminal, lifted.frame(1).?.tabs[0]);
+    try std.testing.expect(lifted.placement(terminal).?.visible);
+    try std.testing.expectEqual(content, lifted.placement(terminal).?.rect);
 }
 
 test "new windows tab into the focused pane and hide the other tab" {
