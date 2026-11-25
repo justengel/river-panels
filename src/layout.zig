@@ -55,6 +55,8 @@ pub const Command = union(enum) {
     new_window: struct {
         title: []const u8,
         icon: ?[]const u8 = null,
+        /// Application id from river_window_v1.app_id. Null leaves the window alone.
+        app_id: ?[]const u8 = null,
         parent: ?Target = null,
         /// Tab edge on the focused pane. Null keeps the focused tab's edge.
         edge: ?TabEdge = null,
@@ -182,10 +184,73 @@ pub const Arrangement = struct {
     }
 };
 
+pub const GrantPower = enum { see, capture, type, folder, full, manage };
+
+/// An app_id, or one window when River sent no app_id.
+pub const GrantName = union(enum) {
+    app: []u8,
+    window: WindowId,
+};
+
+pub const GrantSubject = union(enum) {
+    app: []u8,
+    window: WindowId,
+    path: []u8,
+    desk,
+};
+
+pub const GrantBy = union(enum) {
+    owner,
+    name: GrantName,
+};
+
+pub const GrantRow = struct {
+    id: u32,
+    holder: GrantName,
+    power: GrantPower,
+    subject: GrantSubject,
+    by: GrantBy,
+};
+
+pub const GrantAsk = union(enum) {
+    add: struct {
+        asker: ?GrantName,
+        holder: GrantName,
+        power: GrantPower,
+        subject: GrantSubject,
+    },
+    revoke: struct {
+        asker: ?GrantName,
+        id: u32,
+    },
+};
+
+const GrantGen = struct {
+    key: []u8,
+    generation: u32,
+};
+
+pub const GrantWatch = struct {
+    fd: i32,
+    key: []u8,
+    sent: u32,
+};
+
+/// One desk-wide list. Workspaces do not keep their own.
+pub const GrantBook = struct {
+    rows: std.ArrayList(GrantRow) = .empty,
+    asks: std.ArrayList(GrantAsk) = .empty,
+    gens: std.ArrayList(GrantGen) = .empty,
+    watches: std.ArrayList(GrantWatch) = .empty,
+    next_id: u32 = 1,
+};
+
 const Window = struct {
     id: WindowId,
     title: []u8,
     icon: []u8,
+    /// River's app_id. Null when the window stands alone.
+    app_id: ?[]u8 = null,
     pinned: bool,
     collapsed: bool,
     parent: ?WindowId,
@@ -273,6 +338,7 @@ pub const Session = struct {
     rule: NewWindowRule = .tab,
     split_toward: SplitToward = .right,
     undo_stack: std.ArrayList(Snapshot) = .empty,
+    grants: GrantBook = .{},
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Session {
         var self = Session{ .gpa = gpa };
@@ -283,6 +349,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        self.freeGrantBook();
         self.freeWindowList(&self.windows);
         self.freeNodeList(&self.nodes);
         self.workspaces.deinit(self.gpa);
@@ -338,6 +405,49 @@ pub const Session = struct {
     pub fn windowTitle(self: *const Session, id: WindowId) ?[]const u8 {
         const window = self.at(id) orelse return null;
         return window.title;
+    }
+
+    pub const WindowView = struct {
+        id: WindowId,
+        title: []const u8,
+        app_id: ?[]const u8,
+        workspace: WorkspaceId,
+        pinned: bool,
+    };
+
+    pub fn windowCount(self: *const Session) usize {
+        return self.windows.items.len;
+    }
+
+    pub fn windowView(self: *const Session, index: usize) WindowView {
+        const window = self.windows.items[index];
+        return .{
+            .id = window.id,
+            .title = window.title,
+            .app_id = window.app_id,
+            .workspace = window.workspace,
+            .pinned = window.pinned,
+        };
+    }
+
+    pub fn workspaceCount(self: *const Session) usize {
+        return self.workspaces.items.len;
+    }
+
+    pub fn workspaceIdAt(self: *const Session, index: usize) WorkspaceId {
+        return self.workspaces.items[index].id;
+    }
+
+    /// Stores the app_id River sent. An empty string clears it.
+    pub fn setAppId(self: *Session, id: WindowId, app: ?[]const u8) !void {
+        const index = self.windowIndex(id) orelse return error.UnknownWindow;
+        const window = &self.windows.items[index];
+        if (window.app_id) |old| self.gpa.free(old);
+        window.app_id = null;
+        if (app) |text| {
+            if (text.len == 0) return;
+            window.app_id = try self.gpa.dupe(u8, text);
+        }
     }
 
     /// Move a float while a drag is in progress. The drag records one undo on release.
@@ -861,6 +971,7 @@ pub const Session = struct {
         const parent = if (spec.parent) |target| try self.resolve(target) else null;
         const icon = spec.icon orelse spec.title;
         const id = try self.createWindow(spec.title, icon, parent);
+        if (spec.app_id) |app| try self.setAppId(id, app);
         if (parent) |owner| {
             self.adoptDialog(id, owner);
         } else if (spec.floating or self.rule == .float) {
@@ -1881,10 +1992,13 @@ pub const Session = struct {
             errdefer self.gpa.free(title);
             const icon = try self.gpa.dupe(u8, window.icon);
             errdefer self.gpa.free(icon);
+            const app_copy: ?[]u8 = if (window.app_id) |app| try self.gpa.dupe(u8, app) else null;
+            errdefer if (app_copy) |app| self.gpa.free(app);
             try windows.append(self.gpa, .{
                 .id = window.id,
                 .title = title,
                 .icon = icon,
+                .app_id = app_copy,
                 .pinned = window.pinned,
                 .collapsed = window.collapsed,
                 .parent = window.parent,
@@ -1961,8 +2075,62 @@ pub const Session = struct {
         for (list.items) |window| {
             self.gpa.free(window.title);
             self.gpa.free(window.icon);
+            if (window.app_id) |app| self.gpa.free(app);
         }
         list.deinit(self.gpa);
+    }
+
+    fn freeGrantName(gpa: std.mem.Allocator, name: GrantName) void {
+        switch (name) {
+            .app => |text| gpa.free(text),
+            .window => {},
+        }
+    }
+
+    fn freeGrantSubject(gpa: std.mem.Allocator, subject: GrantSubject) void {
+        switch (subject) {
+            .app, .path => |text| gpa.free(text),
+            .window, .desk => {},
+        }
+    }
+
+    fn freeGrantBy(gpa: std.mem.Allocator, by: GrantBy) void {
+        switch (by) {
+            .owner => {},
+            .name => |name| freeGrantName(gpa, name),
+        }
+    }
+
+    fn freeGrantRow(gpa: std.mem.Allocator, row: GrantRow) void {
+        freeGrantName(gpa, row.holder);
+        freeGrantSubject(gpa, row.subject);
+        freeGrantBy(gpa, row.by);
+    }
+
+    fn freeGrantAsk(gpa: std.mem.Allocator, ask: GrantAsk) void {
+        switch (ask) {
+            .add => |spec| {
+                if (spec.asker) |who| freeGrantName(gpa, who);
+                freeGrantName(gpa, spec.holder);
+                freeGrantSubject(gpa, spec.subject);
+            },
+            .revoke => |spec| if (spec.asker) |who| freeGrantName(gpa, who),
+        }
+    }
+
+    fn freeGrantBook(self: *Session) void {
+        const builtin = @import("builtin");
+        for (self.grants.rows.items) |row| freeGrantRow(self.gpa, row);
+        self.grants.rows.deinit(self.gpa);
+        for (self.grants.asks.items) |ask| freeGrantAsk(self.gpa, ask);
+        self.grants.asks.deinit(self.gpa);
+        for (self.grants.gens.items) |gen| self.gpa.free(gen.key);
+        self.grants.gens.deinit(self.gpa);
+        for (self.grants.watches.items) |watch| {
+            self.gpa.free(watch.key);
+            if (builtin.os.tag == .linux and watch.fd >= 0) _ = std.os.linux.close(watch.fd);
+        }
+        self.grants.watches.deinit(self.gpa);
     }
 
     fn freeNodeList(self: *const Session, list: *std.ArrayList(?Node)) void {

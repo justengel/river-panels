@@ -6,6 +6,7 @@ const layout = @import("layout.zig");
 const cli = @import("cli.zig");
 const session_mod = @import("session.zig");
 const wire = @import("wire.zig");
+const grants = @import("grants.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
@@ -42,13 +43,13 @@ pub fn main(init: std.process.Init) !void {
             try writeQuoted(&line, init.gpa, token);
         }
         try line.append(init.gpa, '\n');
-        var reply: [128]u8 = undefined;
-        const n = wire.sendControl(runtime, line.items, &reply) catch {
+        const reply = wire.exchange(init.gpa, runtime, line.items) catch {
             try report(init.io, init.gpa, "no river-panels session\n", .{});
             std.process.exit(1);
         };
-        try std.Io.File.stdout().writeStreamingAll(init.io, reply[0..n]);
-        if (!std.mem.eql(u8, reply[0..n], "ok\n")) std.process.exit(1);
+        defer init.gpa.free(reply);
+        try std.Io.File.stdout().writeStreamingAll(init.io, reply);
+        if (grantFailed(reply)) std.process.exit(1);
         return;
     }
 
@@ -73,6 +74,19 @@ pub fn main(init: std.process.Init) !void {
     };
     var listing = cli.ListRequest{ .json = invocation.json };
     switch (action) {
+        .grant => |cmd| {
+            var allocating: std.Io.Writer.Allocating = .init(init.gpa);
+            defer allocating.deinit();
+            grants.apply(&session, layout.default_output, cmd, &allocating.writer, -1) catch |err| {
+                try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            if (invocation.session) |path| {
+                try saveCommand(init.io, init.gpa, path, loaded orelse "", invocation.command);
+            }
+            try std.Io.File.stdout().writeStreamingAll(init.io, allocating.written());
+            return;
+        },
         .list => |spec| {
             listing.workspaces = spec.workspaces;
             listing.json = listing.json or spec.json;
@@ -118,6 +132,14 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
         };
         switch (action) {
             .list => {},
+            .grant => |cmd| {
+                var allocating: std.Io.Writer.Allocating = .init(gpa);
+                defer allocating.deinit();
+                grants.apply(session, layout.default_output, cmd, &allocating.writer, -1) catch |err| {
+                    try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                    return err;
+                };
+            },
             .layout => |cmd| session.apply(cmd) catch |err| switch (err) {
                 error.Pinned => try report(io, gpa, "line {}: refused to close (pinned)\n", .{current}),
                 else => |left| {
@@ -166,6 +188,18 @@ fn printListing(session: *const layout.Session, listing: cli.ListRequest, io: st
         try cli.writeList(session, layout.default_output, listing.json, gpa);
     defer gpa.free(text);
     try std.Io.File.stdout().writeStreamingAll(io, text);
+}
+
+fn grantFailed(reply: []const u8) bool {
+    const line = std.mem.trim(u8, reply, " \t\r\n");
+    const names = [_][]const u8{
+        "NoGrant",      "NoInput",      "Duplicate", "OwnWindow",
+        "Relative",     "BadSubject",   "UnknownGrant", "SelfManage",
+        "NoAsk",        "NoFocusedWindow", "Pinned", "bad",
+        "BadCommand",   "BadFlag",      "MissingFlag",
+    };
+    for (names) |name| if (std.mem.eql(u8, line, name)) return true;
+    return false;
 }
 
 fn report(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
@@ -241,6 +275,15 @@ fn writeUsage(io: std.Io) !void {
         \\panel previous
         \\visit [--name NAME]
         \\visit end [--name NAME]
+        \\grant add --holder APP --allow see|capture|type|folder|full|manage --subject SUBJECT
+        \\grant revoke --id ID
+        \\grant confirm
+        \\grant list
+        \\grant show
+        \\grant watch
+        \\grant see [--subject APP]
+        \\grant capture --subject APP
+        \\grant type --subject APP
         \\workspace use --id ID
         \\workspace list [--json]
         \\workspace next
@@ -267,6 +310,11 @@ test "sample script keeps the pinned window and builds both workspaces" {
         const action = try cli.parseLine(line, &buf);
         switch (action) {
             .list => {},
+            .grant => |cmd| {
+                var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+                defer allocating.deinit();
+                try grants.apply(&session, layout.default_output, cmd, &allocating.writer, -1);
+            },
             .layout => |cmd| session.apply(cmd) catch |err| switch (err) {
                 error.Pinned => {
                     refused += 1;

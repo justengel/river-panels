@@ -24,6 +24,7 @@ pub const Report = union(enum) {
     },
     window: Id,
     title: struct { window: Id, text: []const u8 },
+    app_id: struct { window: Id, text: ?[]const u8 },
     parent: struct { window: Id, parent: ?Id },
     closed: Id,
     dimensions: struct { window: Id, width: u32, height: u32 },
@@ -35,6 +36,7 @@ const Tracked = struct {
     protocol: Id,
     layout_id: ?layout.WindowId = null,
     title: []u8,
+    app_id: ?[]u8 = null,
     parent: ?Id = null,
     admitted: bool = false,
     proposed_w: ?u32 = null,
@@ -65,7 +67,10 @@ pub const Adapter = struct {
     }
 
     pub fn deinit(self: *Adapter) void {
-        for (self.windows.items) |item| self.gpa.free(item.title);
+        for (self.windows.items) |item| {
+            self.gpa.free(item.title);
+            if (item.app_id) |app| self.gpa.free(app);
+        }
         self.windows.deinit(self.gpa);
         self.text.deinit(self.gpa);
         self.session.deinit();
@@ -122,6 +127,22 @@ pub const Adapter = struct {
                     try self.session.apply(.{ .retitle = .{ .target = .{ .id = id }, .title = copy } });
                 }
             },
+            .app_id => |event| {
+                const index = self.indexOf(event.window) orelse return error.UnknownWindow;
+                if (self.windows.items[index].app_id) |old| self.gpa.free(old);
+                if (event.text) |text| {
+                    if (text.len == 0) {
+                        self.windows.items[index].app_id = null;
+                    } else {
+                        self.windows.items[index].app_id = try self.gpa.dupe(u8, text);
+                    }
+                } else {
+                    self.windows.items[index].app_id = null;
+                }
+                if (self.windows.items[index].layout_id) |id| {
+                    try self.session.setAppId(id, self.windows.items[index].app_id);
+                }
+            },
             .parent => |event| {
                 const index = self.indexOf(event.window) orelse return error.UnknownWindow;
                 if (self.windows.items[index].admitted) return;
@@ -133,6 +154,7 @@ pub const Adapter = struct {
                     try self.session.release(.{ .id = layout_id });
                 }
                 self.gpa.free(self.windows.items[index].title);
+                if (self.windows.items[index].app_id) |app| self.gpa.free(app);
                 _ = self.windows.orderedRemove(index);
             },
             .dimensions => |event| {
@@ -280,6 +302,7 @@ pub const Adapter = struct {
                 defer if (fallback.len > 0) self.gpa.free(fallback);
                 try self.session.apply(.{ .new_window = .{
                     .title = title,
+                    .app_id = self.windows.items[index].app_id,
                     .parent = if (parent_id) |id| layout.Target{ .id = id } else null,
                 } });
                 self.windows.items[index].layout_id = self.session.next_window_id - 1;

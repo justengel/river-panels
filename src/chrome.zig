@@ -14,12 +14,14 @@
 
 const std = @import("std");
 const layout = @import("layout.zig");
+const grants = @import("grants.zig");
 
-/// xkbcommon keysyms. Tab, Up, and Down.
+/// xkbcommon keysyms. Tab, Up, Down, and Return.
 pub const Keysym = struct {
     pub const tab: u32 = 0xff09;
     pub const up: u32 = 0xff52;
     pub const down: u32 = 0xff54;
+    pub const ret: u32 = 0xff0d;
 };
 
 /// `river_seat_v1.modifiers`. Alt is mod1.
@@ -32,14 +34,18 @@ const Binding = struct {
     keysym: u32,
     modifiers: u32,
     action: []const u8,
-    command: layout.Command,
+    kind: union(enum) {
+        layout: layout.Command,
+        confirm,
+    },
 };
 
 const bindings = [_]Binding{
-    .{ .keysym = Keysym.tab, .modifiers = Mod.alt, .action = "panel next", .command = .{ .cycle_panel = .next } },
-    .{ .keysym = Keysym.tab, .modifiers = Mod.alt | Mod.shift, .action = "panel previous", .command = .{ .cycle_panel = .previous } },
-    .{ .keysym = Keysym.down, .modifiers = Mod.alt, .action = "workspace next", .command = .{ .cycle_workspace = .next } },
-    .{ .keysym = Keysym.up, .modifiers = Mod.alt, .action = "workspace previous", .command = .{ .cycle_workspace = .previous } },
+    .{ .keysym = Keysym.tab, .modifiers = Mod.alt, .action = "panel next", .kind = .{ .layout = .{ .cycle_panel = .next } } },
+    .{ .keysym = Keysym.tab, .modifiers = Mod.alt | Mod.shift, .action = "panel previous", .kind = .{ .layout = .{ .cycle_panel = .previous } } },
+    .{ .keysym = Keysym.down, .modifiers = Mod.alt, .action = "workspace next", .kind = .{ .layout = .{ .cycle_workspace = .next } } },
+    .{ .keysym = Keysym.up, .modifiers = Mod.alt, .action = "workspace previous", .kind = .{ .layout = .{ .cycle_workspace = .previous } } },
+    .{ .keysym = Keysym.ret, .modifiers = Mod.alt, .action = "grant confirm", .kind = .confirm },
 };
 
 pub const binding_count: usize = bindings.len;
@@ -61,7 +67,10 @@ pub fn bindingText(gpa: std.mem.Allocator) ![]u8 {
 /// of the same key; that does not cycle again.
 pub fn press(session: *layout.Session, keysym: u32, modifiers: u32) !void {
     const binding = find(keysym, modifiers) orelse return error.Unbound;
-    try session.apply(binding.command);
+    switch (binding.kind) {
+        .layout => |cmd| try session.apply(cmd),
+        .confirm => try grants.confirm(session),
+    }
 }
 
 pub fn release(keysym: u32, modifiers: u32) !void {
@@ -197,6 +206,7 @@ test "bindings are the four session keys" {
         \\binding 65289 9 panel previous
         \\binding 65364 8 workspace next
         \\binding 65362 8 workspace previous
+        \\binding 65293 8 grant confirm
         \\
     , text);
 }

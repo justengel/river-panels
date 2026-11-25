@@ -14,6 +14,7 @@ const layout = @import("layout.zig");
 const cli = @import("cli.zig");
 const river = @import("river.zig");
 const chrome = @import("chrome.zig");
+const grants = @import("grants.zig");
 
 pub fn run(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     var adapter = try river.Adapter.init(gpa);
@@ -55,6 +56,11 @@ fn handle(
         const id = try integer(river.Id, next(&rest));
         if (rest.len != 0) return error.BadFixture;
         try adapter.push(.{ .window = id });
+    } else if (std.mem.eql(u8, word, "app_id")) {
+        const id = try integer(river.Id, next(&rest));
+        if (rest.len == 0) return error.BadFixture;
+        const text: ?[]const u8 = if (std.mem.eql(u8, rest, "none")) null else rest;
+        try adapter.push(.{ .app_id = .{ .window = id, .text = text } });
     } else if (std.mem.eql(u8, word, "title")) {
         const id = try integer(river.Id, next(&rest));
         if (rest.len == 0) return error.BadFixture;
@@ -93,7 +99,10 @@ fn handle(
         const phase = next(&rest);
         if (rest.len != 0) return error.BadFixture;
         if (std.mem.eql(u8, phase, "press")) {
-            try chrome.press(&adapter.session, keysym, modifiers);
+            chrome.press(&adapter.session, keysym, modifiers) catch |err| switch (err) {
+                error.Unbound, error.NoAsk, error.NoFocusedWindow => {},
+                else => |left| return left,
+            };
         } else if (std.mem.eql(u8, phase, "release")) {
             try chrome.release(keysym, modifiers);
         } else return error.BadFixture;
@@ -113,6 +122,12 @@ fn handle(
             .layout => |cmd| adapter.apply(cmd) catch |err| switch (err) {
                 error.Pinned => try writer.writeAll("refused\n"),
                 else => |left| return left,
+            },
+            .grant => |cmd| {
+                const output = adapter.output orelse layout.default_output;
+                grants.apply(&adapter.session, output, cmd, writer, -1) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                };
             },
         }
     } else return error.BadFixture;
@@ -176,6 +191,7 @@ test "the session admits two windows and emits proposals and shell geometry" {
         \\binding 65289 9 panel previous
         \\binding 65364 8 workspace next
         \\binding 65362 8 workspace previous
+        \\binding 65293 8 grant confirm
         \\propose_dimensions 10 800 572
         \\set_position 10 0 28
         \\hide 10
@@ -225,7 +241,7 @@ test "Alt+Tab cycles panels and a release does not" {
         \\
     );
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqual(@as(usize, 4), count(text, "binding "));
+    try std.testing.expectEqual(@as(usize, 5), count(text, "binding "));
     try std.testing.expectEqual(@as(usize, 1), count(text, "focus 11\n"));
     try std.testing.expectEqual(@as(usize, 2), count(text, "focus 10\n"));
     try std.testing.expect(std.mem.indexOf(u8, lastAfter(text, "manage_finish\n"), "tab 1 top 0 0 0 400 28 1 Firefox\n") != null);
@@ -309,4 +325,184 @@ test "pinned close is refused and the window stays" {
 
 test "a bad connection line is an error" {
     try std.testing.expectError(error.BadFixture, run(std.testing.allocator, "nope\n"));
+}
+
+fn expectOrder(text: []const u8, parts: []const []const u8) !void {
+    var start: usize = 0;
+    for (parts) |part| {
+        const at = std.mem.indexOfPos(u8, text, start, part) orelse {
+            std.debug.print("missing `{s}` after {d} in:\n{s}\n", .{ part, start, text });
+            return error.TestExpectedEqual;
+        };
+        start = at + part.len;
+    }
+}
+
+test "grants are one desk list the owner confirms" {
+    const text = try run(std.testing.allocator,
+        \\output 1 0 0 800 600
+        \\window 10
+        \\title 10 Firefox
+        \\app_id 10 app-a
+        \\window 11
+        \\title 11 Terminal
+        \\app_id 11 app-b
+        \\window 12
+        \\title 12 Notes
+        \\app_id 12 app-c
+        \\window 13
+        \\title 13 Solo
+        \\manage
+        \\command panel focus --name Firefox
+        \\command grant see --subject app-b
+        \\command grant capture --subject app-b
+        \\command grant type --subject app-b
+        \\command grant see
+        \\command grant list
+        \\command grant add --holder app-a --allow see --subject app-b
+        \\command grant list
+        \\command grant confirm
+        \\command grant show
+        \\command grant see --subject app-b
+        \\command grant see --subject app-c
+        \\command grant add --holder app-a --allow see --subject app-b
+        \\command grant add --holder app-a --allow see --subject app-a
+        \\command grant add --holder app-a --allow full --subject app-b
+        \\command panel focus --name Terminal
+        \\command grant show
+        \\command panel focus --name Firefox
+        \\command grant add --holder app-a --allow capture --subject app-b
+        \\command grant confirm
+        \\command grant add --holder app-a --allow type --subject app-b
+        \\command grant confirm
+        \\command grant capture --subject app-b
+        \\command grant type --subject app-b
+        \\command grant revoke --id 2
+        \\command grant confirm
+        \\command grant capture --subject app-b
+        \\command grant revoke --id 3
+        \\command grant confirm
+        \\command grant type --subject app-b
+        \\command grant add --holder app-a --allow folder --subject /home/owner/notes
+        \\command grant confirm
+        \\command grant list
+        \\command grant show
+        \\command panel focus --name Terminal
+        \\command grant show
+        \\command panel focus --name Firefox
+        \\command grant add --holder app-a --allow folder --subject notes
+        \\command grant add --holder app-a --allow full --subject desk
+        \\command grant confirm
+        \\command grant see --subject app-c
+        \\command grant list
+        \\command grant add --holder app-a --allow see --subject app-c
+        \\command grant show
+        \\command grant confirm
+        \\command grant add --holder app-a --allow capture --subject app-c
+        \\key 65293 8 press
+        \\key 65293 8 release
+        \\command grant list
+        \\command grant add --holder app-a --allow manage --subject desk
+        \\command grant confirm
+        \\command grant add --holder app-a --allow see --subject app-d
+        \\command grant list
+        \\command grant add --holder app-a --allow manage --subject desk
+        \\command panel focus --name Terminal
+        \\command grant revoke --id 8
+        \\command grant list
+        \\command grant confirm
+        \\command grant list
+        \\command panel focus --name Firefox
+        \\command grant add --holder app-a --allow see --subject app-e
+        \\command grant show
+        \\command grant confirm
+        \\command panel pin --name Terminal
+        \\command grant revoke --id 1
+        \\command grant confirm
+        \\command panel close --name Terminal
+        \\command grant list
+        \\command panel move --workspace 2 --name Terminal
+        \\command grant list
+        \\command workspace use --id 2
+        \\command grant list
+        \\command panel focus --name Solo
+        \\command grant see
+        \\command grant add --holder Solo --allow see --subject app-a
+        \\command grant confirm
+        \\command grant list
+        \\
+    );
+    defer std.testing.allocator.free(text);
+    try expectOrder(text, &.{
+        "NoGrant\n",
+        "NoGrant\n",
+        "NoGrant\n",
+        "Firefox workspace 1 0 28 800 572\n",
+        "id holder allow subject by\n",
+        "asked\n",
+        "pending app-a see app-b\n",
+        "ok\n",
+        "generation 2\n",
+        "1 app-a see app-b owner\n",
+        "Terminal workspace 1 0 28 800 572\n",
+        "NoGrant\n",
+        "Duplicate\n",
+        "OwnWindow\n",
+        "BadSubject\n",
+        "generation 0\n",
+        "asked\n",
+        "ok\n",
+        "asked\n",
+        "ok\n",
+        "allowed\n",
+        "NoInput\n",
+        "asked\n",
+        "ok\n",
+        "NoGrant\n",
+        "asked\n",
+        "ok\n",
+        "NoGrant\n",
+        "asked\n",
+        "ok\n",
+        "4 app-a folder /home/owner/notes owner\n",
+        "4 app-a folder /home/owner/notes owner\n",
+        "generation 0\n",
+        "Relative\n",
+        "asked\n",
+        "ok\n",
+        "Notes workspace 1 0 28 800 572\n",
+        "5 app-a full desk owner\n",
+        "asked\n",
+        "pending app-a see app-c\n",
+        "ok\n",
+        "asked\n",
+        "7 app-a capture app-c owner\n",
+        "asked\n",
+        "ok\n",
+        "ok\n",
+        "9 app-a see app-d app-a\n",
+        "SelfManage\n",
+        "asked\n",
+        "8 app-a manage desk owner\n",
+        "ok\n",
+        "asked\n",
+        "pending app-a see app-e\n",
+        "ok\n",
+        "refused\n",
+        "4 app-a folder /home/owner/notes owner\n",
+        "4 app-a folder /home/owner/notes owner\n",
+        "4 app-a folder /home/owner/notes owner\n",
+        "Solo workspace 1 0 28 800 572\n",
+        "asked\n",
+        "ok\n",
+        "Solo see app-a owner\n",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, text, "5 app-a full desk owner\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "app-b full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "app-c full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "folder notes") == null);
+    const after_pin = lastAfter(text, "refused\n");
+    try std.testing.expect(std.mem.indexOf(u8, after_pin, "manage desk") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after_pin, "see app-b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "binding 65293 8 grant confirm\n") != null);
 }

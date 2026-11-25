@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const layout = @import("layout.zig");
+const grants = @import("grants.zig");
 
 pub const ListRequest = struct {
     workspaces: bool = false,
@@ -14,6 +15,7 @@ pub const ListRequest = struct {
 pub const Action = union(enum) {
     layout: layout.Command,
     list: ListRequest,
+    grant: grants.Command,
 };
 
 pub const Invocation = struct {
@@ -146,6 +148,51 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             try only(rest, &.{ "orientation" });
             const mode = nameOrientation(try required(rest, "orientation")) orelse return error.BadFlag;
             return .{ .layout = .{ .change_name_orientation = mode } };
+        }
+        return error.BadCommand;
+    }
+    if (eql(toks[0], "grant")) {
+        if (toks.len < 2) return error.BadCommand;
+        if (eql(toks[1], "add")) {
+            const rest = toks[2..];
+            try only(rest, &.{ "holder", "allow", "subject" });
+            const allow = grantPower(try required(rest, "allow")) orelse return error.BadFlag;
+            const holder = try required(rest, "holder");
+            const subject = try required(rest, "subject");
+            if (holder.len == 0 or subject.len == 0) return error.BadFlag;
+            return .{ .grant = .{ .add = .{ .holder = holder, .allow = allow, .subject = subject } } };
+        }
+        if (eql(toks[1], "revoke")) {
+            try only(toks[2..], &.{ "id" });
+            return .{ .grant = .{ .revoke = try number(try required(toks[2..], "id")) } };
+        }
+        if (eql(toks[1], "confirm")) {
+            try only(toks[2..], &.{});
+            return .{ .grant = .confirm };
+        }
+        if (eql(toks[1], "list")) {
+            try only(toks[2..], &.{});
+            return .{ .grant = .list };
+        }
+        if (eql(toks[1], "show")) {
+            try only(toks[2..], &.{});
+            return .{ .grant = .show };
+        }
+        if (eql(toks[1], "watch")) {
+            try only(toks[2..], &.{});
+            return .{ .grant = .watch };
+        }
+        if (eql(toks[1], "see")) {
+            try only(toks[2..], &.{ "subject" });
+            return .{ .grant = .{ .see = try flag(toks[2..], "subject") } };
+        }
+        if (eql(toks[1], "capture")) {
+            try only(toks[2..], &.{ "subject" });
+            return .{ .grant = .{ .capture = try required(toks[2..], "subject") } };
+        }
+        if (eql(toks[1], "type")) {
+            try only(toks[2..], &.{ "subject" });
+            return .{ .grant = .{ .type_into = try required(toks[2..], "subject") } };
         }
         return error.BadCommand;
     }
@@ -337,6 +384,16 @@ fn nameOrientation(text: []const u8) ?layout.NameOrientation {
     return null;
 }
 
+fn grantPower(text: []const u8) ?layout.GrantPower {
+    if (eql(text, "see")) return .see;
+    if (eql(text, "capture")) return .capture;
+    if (eql(text, "type")) return .type;
+    if (eql(text, "folder")) return .folder;
+    if (eql(text, "full")) return .full;
+    if (eql(text, "manage")) return .manage;
+    return null;
+}
+
 fn number(text: []const u8) error{BadFlag}!u32 {
     return intOf(u32, text);
 }
@@ -354,6 +411,11 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
     switch (action) {
         .list => {},
         .layout => |cmd| try session.apply(cmd),
+        .grant => |cmd| {
+            var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer allocating.deinit();
+            try grants.apply(session, screen, cmd, &allocating.writer, -1);
+        },
     }
 }
 

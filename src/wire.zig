@@ -20,6 +20,7 @@ const river = @import("river.zig");
 const chrome = @import("chrome.zig");
 const cli = @import("cli.zig");
 const layout = @import("layout.zig");
+const grants = @import("grants.zig");
 
 const display_id: u32 = 1;
 const op_sync: u16 = 0;
@@ -204,6 +205,8 @@ pub const Conn = struct {
     output: ?OutputSlot = null,
     bindings_sent: bool = false,
     finished: bool = false,
+    /// Set when a grant watch keeps the control socket open.
+    hold_fd: ?i32 = null,
     compositor: u32 = 0,
     shm: u32 = 0,
     bars: std.ArrayList(Bar) = .empty,
@@ -292,6 +295,7 @@ pub const Conn = struct {
         if (self.nodeOf(object) != null) {
             switch (opcode) {
                 4 => try self.onTitle(object, &rest),
+                3 => try self.onAppId(object, &rest),
                 2 => try self.onDimensions(object, &rest),
                 5 => try self.onParent(object, &rest),
                 0 => try self.adapter.push(.{ .closed = object }),
@@ -403,6 +407,12 @@ pub const Conn = struct {
             .width = slot.width,
             .height = slot.height,
         } });
+    }
+
+    fn onAppId(self: *Conn, window: u32, rest: *[]const u8) !void {
+        const text = takeString(rest) catch return;
+        const app: ?[]const u8 = if (text.len == 0) null else text;
+        self.adapter.push(.{ .app_id = .{ .window = window, .text = app } }) catch {};
     }
 
     fn onTitle(self: *Conn, window: u32, rest: *[]const u8) !void {
@@ -1080,6 +1090,19 @@ pub const Conn = struct {
                 }
                 try writeAll(fd, "ok\n");
             },
+            .grant => |cmd| {
+                var allocating: std.Io.Writer.Allocating = .init(self.gpa);
+                defer allocating.deinit();
+                const output = self.adapter.output orelse layout.default_output;
+                grants.apply(&self.adapter.session, output, cmd, &allocating.writer, if (cmd == .watch) fd else -1) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                try writeAll(fd, allocating.written());
+                if (cmd == .watch) self.hold_fd = fd;
+            },
         }
     }
 
@@ -1483,26 +1506,57 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     }
 
     var buf: [4096]u8 = undefined;
+    var polls: [34]linux.pollfd = undefined;
     while (true) {
-        var fds = [_]linux.pollfd{
-            .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
-            .{ .fd = listener orelse -1, .events = linux.POLL.IN, .revents = 0 },
-        };
-        const polled = linux.poll(&fds, if (listener == null) 1 else 2, -1);
+        polls[0] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+        var nfds: usize = 1;
+        if (listener) |control_fd| {
+            polls[nfds] = .{ .fd = control_fd, .events = linux.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+        const watch_at = nfds;
+        const watches = conn.adapter.session.grants.watches.items;
+        var watch_index: usize = 0;
+        while (watch_index < watches.len and nfds < polls.len) : (watch_index += 1) {
+            polls[nfds] = .{
+                .fd = watches[watch_index].fd,
+                .events = linux.POLL.IN | linux.POLL.HUP,
+                .revents = 0,
+            };
+            nfds += 1;
+        }
+        const polled = linux.poll(&polls, @intCast(nfds), -1);
         if (linux.errno(polled) != .SUCCESS) return error.Socket;
-        if ((fds[0].revents & linux.POLL.HUP) != 0 and (fds[0].revents & linux.POLL.IN) == 0) return;
-        if ((fds[0].revents & linux.POLL.IN) != 0) {
+        if ((polls[0].revents & linux.POLL.HUP) != 0 and (polls[0].revents & linux.POLL.IN) == 0) return;
+        if ((polls[0].revents & linux.POLL.IN) != 0) {
             const n = linux.read(fd, &buf, buf.len);
             if (linux.errno(n) != .SUCCESS) return error.Socket;
             if (n == 0) return;
             try conn.push(buf[0..n]);
         }
-        if (listener != null and (fds[1].revents & linux.POLL.IN) != 0) {
+        if (listener != null and nfds > 1 and (polls[1].revents & linux.POLL.IN) != 0) {
             const client = linux.accept4(listener.?, null, null, linux.SOCK.CLOEXEC);
             if (linux.errno(client) == .SUCCESS) {
                 const control: linux.fd_t = @intCast(client);
-                defer _ = linux.close(control);
-                try conn.readControl(control);
+                conn.hold_fd = null;
+                conn.readControl(control) catch |err| {
+                    _ = linux.close(control);
+                    return err;
+                };
+                if (conn.hold_fd == null) _ = linux.close(control);
+            }
+        }
+        var slot = watch_at;
+        while (slot < nfds) : (slot += 1) {
+            const rev = polls[slot].revents;
+            if ((rev & linux.POLL.HUP) != 0 or (rev & linux.POLL.ERR) != 0 or (rev & linux.POLL.NVAL) != 0) {
+                grants.dropWatch(&conn.adapter.session, polls[slot].fd);
+                continue;
+            }
+            if ((rev & linux.POLL.IN) != 0) {
+                var discard: [256]u8 = undefined;
+                const n = linux.read(polls[slot].fd, &discard, discard.len);
+                if (linux.errno(n) != .SUCCESS or n == 0) grants.dropWatch(&conn.adapter.session, polls[slot].fd);
             }
         }
         if (conn.out.items.len > sent) try conn.flush(fd, &sent);
@@ -1540,7 +1594,36 @@ fn openControl(runtime: []const u8) !linux.fd_t {
     const bound = linux.bind(fd, @ptrCast(&addr), controlLength(runtime));
     if (linux.errno(bound) != .SUCCESS) return error.Socket;
     if (linux.errno(linux.fchmod(fd, 0o600)) != .SUCCESS) return error.Socket;
+    // fchmod on the socket fd does not change the inode a path stat sees.
+    if (linux.errno(linux.chmod(@ptrCast(&addr.path), 0o600)) != .SUCCESS) return error.Socket;
     if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.Socket;
+    return fd;
+}
+
+pub fn exchange(gpa: std.mem.Allocator, runtime: []const u8, line: []const u8) ![]u8 {
+    const fd = try connectControl(runtime);
+    defer _ = linux.close(fd);
+    try writeAll(fd, line);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [512]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) return error.Socket;
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn connectControl(runtime: []const u8) !linux.fd_t {
+    const addr = try controlAddress(runtime);
+    const opened = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.Socket;
+    const fd: linux.fd_t = @intCast(opened);
+    errdefer _ = linux.close(fd);
+    const connected = linux.connect(fd, @ptrCast(&addr), controlLength(runtime));
+    if (linux.errno(connected) != .SUCCESS) return error.Socket;
     return fd;
 }
 
@@ -2011,7 +2094,7 @@ test "two windows become propose, position, hide, and show" {
         index = item.next;
     }
     try std.testing.expect(proposed_firefox and proposed_terminal and hid and showed and saw_position and focused and finished);
-    try std.testing.expectEqual(@as(usize, 4), enabled);
+    try std.testing.expectEqual(@as(usize, 5), enabled);
     const focused_id = conn.adapter.session.focusedId().?;
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused_id).?);
 }
@@ -4133,4 +4216,131 @@ fn oneWindow(out: *std.ArrayList(u8), id: u32, title: []const u8) !void {
     const named = try server(out, gpa, id, 4);
     try putString(out, gpa, title);
     end(out, named);
+}
+
+fn acceptControl(listener: linux.fd_t) !linux.fd_t {
+    const client = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(client) != .SUCCESS) return error.Socket;
+    return @intCast(client);
+}
+
+fn readClosed(fd: linux.fd_t, gpa: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) return error.Socket;
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn readLine(fd: linux.fd_t, gpa: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    while (true) {
+        var byte: [1]u8 = undefined;
+        const n = linux.read(fd, &byte, 1);
+        if (linux.errno(n) != .SUCCESS) return error.Socket;
+        if (n == 0) break;
+        try out.append(gpa, byte[0]);
+        if (byte[0] == '\n') break;
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn controlRound(conn: *Conn, listener: linux.fd_t, runtime: []const u8, line: []const u8) ![]u8 {
+    const client = try connectControl(runtime);
+    defer _ = linux.close(client);
+    try writeAll(client, line);
+    const accepted = try acceptControl(listener);
+    conn.hold_fd = null;
+    try conn.readControl(accepted);
+    if (conn.hold_fd == null) _ = linux.close(accepted);
+    return try readClosed(client, conn.gpa);
+}
+
+test "a grant watch is bound to the focused app" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.adapter.push(.{ .output = .{ .id = 1, .width = 800, .height = 600 } });
+    try conn.adapter.push(.{ .window = 10 });
+    try conn.adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try conn.adapter.push(.{ .app_id = .{ .window = 10, .text = "app-a" } });
+    try conn.adapter.push(.{ .window = 11 });
+    try conn.adapter.push(.{ .title = .{ .window = 11, .text = "Terminal" } });
+    try conn.adapter.push(.{ .app_id = .{ .window = 11, .text = "app-b" } });
+    try conn.adapter.push(.manage_start);
+
+    const runtime = "/tmp/river-panels-grant-sock";
+    const made = linux.mkdir(runtime, 0o700);
+    if (linux.errno(made) != .SUCCESS and linux.errno(made) != .EXIST) return error.Socket;
+    defer {
+        unlinkControl(runtime);
+        _ = linux.rmdir(runtime);
+    }
+    const listener = try openControl(runtime);
+    defer _ = linux.close(listener);
+    var stx = std.mem.zeroes(linux.Statx);
+    const statted = linux.statx(linux.AT.FDCWD, "/tmp/river-panels-grant-sock/river-panels.sock", 0, .{ .MODE = true }, &stx);
+    if (linux.errno(statted) != .SUCCESS) return error.Socket;
+    try std.testing.expectEqual(@as(u16, 0o600), stx.mode & 0o777);
+
+    const focused = try controlRound(&conn, listener, runtime, "panel focus --name Firefox\n");
+    defer conn.gpa.free(focused);
+    try std.testing.expectEqualStrings("ok\n", focused);
+
+    const watch_a = try connectControl(runtime);
+    defer _ = linux.close(watch_a);
+    try writeAll(watch_a, "grant watch\n");
+    const server_a = try acceptControl(listener);
+    conn.hold_fd = null;
+    try conn.readControl(server_a);
+    try std.testing.expect(conn.hold_fd != null);
+    const opened = try readLine(watch_a, conn.gpa);
+    defer conn.gpa.free(opened);
+    try std.testing.expectEqualStrings("generation 0\n", opened);
+
+    const asked = try controlRound(&conn, listener, runtime, "grant add --holder app-a --allow see --subject app-b\n");
+    defer conn.gpa.free(asked);
+    try std.testing.expectEqualStrings("asked\n", asked);
+    const bumped = try readLine(watch_a, conn.gpa);
+    defer conn.gpa.free(bumped);
+    try std.testing.expectEqualStrings("generation 1\n", bumped);
+
+    const shown = try controlRound(&conn, listener, runtime, "grant show\n");
+    defer conn.gpa.free(shown);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "generation 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "pending app-a see app-b\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "1 app-a") == null);
+
+    const away = try controlRound(&conn, listener, runtime, "panel focus --name Terminal\n");
+    defer conn.gpa.free(away);
+    const watch_b = try connectControl(runtime);
+    defer _ = linux.close(watch_b);
+    try writeAll(watch_b, "grant watch\n");
+    const server_b = try acceptControl(listener);
+    conn.hold_fd = null;
+    try conn.readControl(server_b);
+    const opened_b = try readLine(watch_b, conn.gpa);
+    defer conn.gpa.free(opened_b);
+    try std.testing.expectEqualStrings("generation 0\n", opened_b);
+
+    const hidden = try controlRound(&conn, listener, runtime, "grant show\n");
+    defer conn.gpa.free(hidden);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "app-a") == null);
+
+    const committed = try controlRound(&conn, listener, runtime, "grant confirm\n");
+    defer conn.gpa.free(committed);
+    try std.testing.expectEqualStrings("ok\n", committed);
+    const moved = try readLine(watch_a, conn.gpa);
+    defer conn.gpa.free(moved);
+    try std.testing.expectEqualStrings("generation 2\n", moved);
+
+    var quiet = linux.pollfd{ .fd = watch_b, .events = linux.POLL.IN, .revents = 0 };
+    const polled = linux.poll(@ptrCast(&quiet), 1, 0);
+    try std.testing.expect(linux.errno(polled) == .SUCCESS);
+    try std.testing.expectEqual(@as(i16, 0), quiet.revents & linux.POLL.IN);
 }
