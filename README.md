@@ -151,7 +151,7 @@ The bar's x and y are the `set_position` of its `river_shell_surface_v1` node. T
 
 Alt+Tab and Shift+Alt+Tab are Tab with mod1, and Tab with shift and mod1. They apply `panel next` and `panel previous`. Alt+Down and Alt+Up are Down and Up with mod1. They apply `workspace next` and `workspace previous`. A press cycles. A release of the same key does not.
 
-The shell draws the focused workspace. A window on another workspace is not given a second bar. Each output draws the bars of the windows that belong to it, using that output's size, and an empty output has no bars. An output factor defaults to 1, because river-window-management-v1 does not report a scale, and `output scale --id ID --factor N` lays that output's windows and its 28px bar out in physical pixels divided by N. A collapsed pane's content rectangle is empty, and the window adapter still hides that window instead of proposing a zero size.
+The shell draws the focused workspace. A window on another workspace is not given a second bar. Each output draws the bars of the windows that belong to it, using that output's size, and an empty output has no bars. An output factor defaults to 1, because river-window-management-v1 does not report a scale, and `output scale --id ID --factor N` lays that output's windows and its 28px bar out in physical pixels divided by N. `session password` stores a salted hash in the owner config directory, `session lock` covers every output, and `session unlock --password` removes that cover only when the hash matches. A collapsed pane's content rectangle is empty, and the window adapter still hides that window instead of proposing a zero size.
 
 ## The session
 

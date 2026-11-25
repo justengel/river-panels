@@ -93,6 +93,36 @@ pub fn writeShell(session: *const layout.Session, output: layout.Rect, origin_x:
     return writeFrames(session, &arranged, origin_x, origin_y, gpa);
 }
 
+/// One cover line per output while the desk is locked. An open desk is empty.
+pub fn writeCovers(session: *const layout.Session, gpa: std.mem.Allocator) ![]u8 {
+    if (!session.isLocked()) return gpa.dupe(u8, "");
+    var order = try gpa.alloc(usize, session.outputLen());
+    defer gpa.free(order);
+    for (order, 0..) |*slot, index| slot.* = index;
+    var i: usize = 1;
+    while (i < order.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and session.outputInfo(order[j - 1]).id > session.outputInfo(order[j]).id) : (j -= 1) {
+            const tmp = order[j - 1];
+            order[j - 1] = order[j];
+            order[j] = tmp;
+        }
+    }
+    var allocating: std.Io.Writer.Allocating = .init(gpa);
+    errdefer allocating.deinit();
+    for (order) |index| {
+        const info = session.outputInfo(index);
+        try allocating.writer.print("cover {} {} {} {} {}\n", .{
+            info.id,
+            info.x,
+            info.y,
+            info.width,
+            info.height,
+        });
+    }
+    return try allocating.toOwnedSlice();
+}
+
 /// Bars for the windows on one monitor. One monitor keeps today's geometry.
 /// An output with no windows on the focused workspace is an empty string.
 pub fn writeOutputShell(session: *const layout.Session, id: layout.OutputId, gpa: std.mem.Allocator) ![]u8 {

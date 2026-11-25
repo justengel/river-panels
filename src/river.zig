@@ -334,7 +334,9 @@ pub const Adapter = struct {
         if (focus_protocol == null) focus_protocol = fallback;
 
         if (manage) {
-            if (focus_protocol) |id| try self.write("focus {d}\n", .{id});
+            if (self.session.isLocked()) {
+                try self.write("clear_focus\n", .{});
+            } else if (focus_protocol) |id| try self.write("focus {d}\n", .{id});
             try self.write("manage_finish\n", .{});
         } else {
             try self.write("render_finish\n", .{});

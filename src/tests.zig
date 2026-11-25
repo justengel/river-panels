@@ -203,6 +203,94 @@ test "output scale lays a monitor out in logical pixels and one undo restores th
     try std.testing.expect(std.mem.indexOf(u8, bar, "shell 1 top 0 0 1280 28 name horizontal\n") != null);
 }
 
+test "a passphrase locks every output and undo does not unlock" {
+    const layout = @import("layout.zig");
+    const chrome = @import("chrome.zig");
+    const grants = @import("grants.zig");
+    const store = "/tmp/river-panels-lock-e37a/lock";
+    _ = std.os.linux.unlink(store);
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try session.loadLock(store);
+    try session.noteOutputAt(1, 0, 0, 800, 600);
+    try session.noteOutputAt(2, 800, 0, 1280, 720);
+
+    try std.testing.expectError(error.NoPassphrase, apply(&session, "session lock"));
+    try std.testing.expect(!session.isLocked());
+    const open = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(open);
+    try std.testing.expectEqualStrings("", open);
+
+    const depth = session.undoDepth();
+    try apply(&session, "session password --password river-panels-secret");
+    try std.testing.expectEqual(depth, session.undoDepth());
+    const stored = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, store, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(stored);
+    try std.testing.expect(stored.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, stored, "river-panels-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, store, "river-panels/src") == null);
+
+    var again = try layout.Session.init(std.testing.allocator);
+    defer again.deinit();
+    try again.loadLock(store);
+    try again.noteOutput(1, 800, 600);
+    try apply(&again, "session lock");
+    try std.testing.expect(again.isLocked());
+    try apply(&again, "session unlock --password river-panels-secret");
+    try std.testing.expect(!again.isLocked());
+
+    try apply(&session, "panel add --name Firefox");
+    const added = session.undoDepth();
+    try apply(&session, "undo");
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    try std.testing.expectEqual(depth, session.undoDepth());
+    try apply(&session, "session lock");
+    try apply(&session, "session unlock --password river-panels-secret");
+    try apply(&session, "panel add --name Firefox");
+    try std.testing.expectEqual(added, session.undoDepth());
+
+    try apply(&session, "session lock");
+    try std.testing.expect(session.isLocked());
+    try std.testing.expectEqual(added, session.undoDepth());
+    const covered = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(covered);
+    try std.testing.expectEqualStrings(
+        \\cover 1 0 0 800 600
+        \\cover 2 800 0 1280 720
+        \\
+    , covered);
+
+    try std.testing.expectError(error.Locked, apply(&session, "panel add --name Terminal"));
+    try std.testing.expect(session.findTitle("Terminal") == null);
+    try std.testing.expectError(error.Locked, apply(&session, "undo"));
+    try std.testing.expect(session.isLocked());
+    try std.testing.expect(session.findTitle("Firefox") != null);
+    try std.testing.expectError(error.Locked, apply(&session, "session password --password other-secret"));
+    try std.testing.expectError(error.Locked, apply(&session, "session lock"));
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    try std.testing.expectError(error.Locked, grants.apply(&session, .{ .x = 0, .y = 0, .width = 800, .height = 600 }, .list, &sink.writer, -1));
+
+    try std.testing.expectError(error.BadPassword, apply(&session, "session unlock --password nope"));
+    try std.testing.expect(session.isLocked());
+    const still = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(still);
+    try std.testing.expectEqualStrings(covered, still);
+
+    try apply(&session, "session unlock --password river-panels-secret");
+    try std.testing.expect(!session.isLocked());
+    const gone = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(gone);
+    try std.testing.expectEqualStrings("", gone);
+    try std.testing.expectEqual(added, session.undoDepth());
+    try apply(&session, "undo");
+    try std.testing.expect(!session.isLocked());
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    try apply(&session, "session lock");
+    try std.testing.expect(session.isLocked());
+}
+
 fn apply(session: *@import("layout.zig").Session, line: []const u8) !void {
     const cli = @import("cli.zig");
     var buf: [128]u8 = undefined;

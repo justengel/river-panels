@@ -100,7 +100,7 @@ fn handle(
         if (rest.len != 0) return error.BadFixture;
         if (std.mem.eql(u8, phase, "press")) {
             chrome.press(&adapter.session, keysym, modifiers) catch |err| switch (err) {
-                error.Unbound, error.NoAsk, error.NoFocusedWindow => {},
+                error.Unbound, error.NoAsk, error.NoFocusedWindow, error.Locked => {},
                 else => |left| return left,
             };
         } else if (std.mem.eql(u8, phase, "release")) {

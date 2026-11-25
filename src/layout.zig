@@ -207,6 +207,12 @@ pub const Command = union(enum) {
         output: OutputId,
         factor: u32,
     },
+    /// Store a hash of this passphrase. The text is not kept.
+    set_passphrase: []const u8,
+    /// Cover every output. Refused until a passphrase hash is stored.
+    lock_screen,
+    /// Check the hash and remove the cover.
+    unlock: []const u8,
     /// Move one window into the focused pane. Split still opens an empty sibling.
     /// `at` is the slot the window takes. Null appends.
     move_to_pane: struct {
@@ -453,6 +459,11 @@ pub const Session = struct {
     background_path: ?[]u8 = null,
     /// Config file for this session. Null in a session that does not persist.
     theme_path: ?[]u8 = null,
+    /// Owner file that holds the passphrase hash. Null until a store is named.
+    lock_path: ?[]u8 = null,
+    /// Salted hash of the passphrase. The passphrase itself is not stored.
+    pass_hash: ?[]u8 = null,
+    locked: bool = false,
     undo_stack: std.ArrayList(Snapshot) = .empty,
     grants: GrantBook = .{},
 
@@ -468,6 +479,8 @@ pub const Session = struct {
         self.freeBackground(&self.background);
         self.freeBackgroundPath();
         if (self.theme_path) |path| self.gpa.free(path);
+        if (self.lock_path) |path| self.gpa.free(path);
+        if (self.pass_hash) |hash| self.gpa.free(hash);
         self.freeGrantBook();
         self.freeWindowList(&self.windows);
         self.freeNodeList(&self.nodes);
@@ -640,6 +653,10 @@ pub const Session = struct {
     }
 
     pub fn apply(self: *Session, cmd: Command) !void {
+        if (cmd == .unlock) return self.cmdUnlock(cmd.unlock);
+        if (self.locked) return error.Locked;
+        if (cmd == .set_passphrase) return self.cmdPassphrase(cmd.set_passphrase);
+        if (cmd == .lock_screen) return self.cmdLock();
         if (cmd == .undo) return self.undo();
         try self.preflight(cmd);
         if (self.sameOutput(cmd) or self.sameFactor(cmd)) return;
@@ -748,6 +765,50 @@ pub const Session = struct {
     pub fn isPinned(self: *const Session, id: WindowId) bool {
         const window = self.at(id) orelse return false;
         return window.pinned;
+    }
+
+    pub fn isLocked(self: *const Session) bool {
+        return self.locked;
+    }
+
+    /// Remember where the passphrase hash lives and load it. A missing file
+    /// means no passphrase yet. The file is outside the repo.
+    pub fn loadLock(self: *Session, path: []const u8) !void {
+        if (self.lock_path) |old| self.gpa.free(old);
+        self.lock_path = try self.gpa.dupe(u8, path);
+        if (self.pass_hash) |old| self.gpa.free(old);
+        self.pass_hash = null;
+        const bytes = readWhole(self.gpa, path) catch |err| switch (err) {
+            error.MissingImage => return,
+            else => |left| return left,
+        };
+        defer self.gpa.free(bytes);
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0) return;
+        self.pass_hash = try self.gpa.dupe(u8, trimmed);
+    }
+
+    fn cmdPassphrase(self: *Session, phrase: []const u8) !void {
+        if (phrase.len == 0) return error.BadPassword;
+        if (self.lock_path == null) self.lock_path = try lockStoreFromEnv(self.gpa);
+        const path = self.lock_path.?;
+        const hashed = try hashPassphrase(self.gpa, phrase);
+        errdefer self.gpa.free(hashed);
+        try mkdirParents(path);
+        try writePrivate(path, hashed);
+        if (self.pass_hash) |old| self.gpa.free(old);
+        self.pass_hash = hashed;
+    }
+
+    fn cmdLock(self: *Session) !void {
+        if (self.pass_hash == null) return error.NoPassphrase;
+        self.locked = true;
+    }
+
+    fn cmdUnlock(self: *Session, phrase: []const u8) !void {
+        const hash = self.pass_hash orelse return error.NoPassphrase;
+        if (!passphraseMatches(hash, phrase)) return error.BadPassword;
+        self.locked = false;
     }
 
     pub fn isMaximized(self: *const Session, id: WindowId) bool {
@@ -1409,6 +1470,7 @@ pub const Session = struct {
                 if (spec.factor == 0) return error.BadFactor;
                 if (self.outputIndex(spec.output) == null) return error.UnknownOutput;
             },
+            .set_passphrase, .lock_screen, .unlock => {},
             .visit => |target| {
                 const id = try self.resolve(target);
                 if (self.at(id).?.home != null) return error.Visiting;
@@ -1493,6 +1555,7 @@ pub const Session = struct {
                 const index = self.outputIndex(spec.output) orelse return error.UnknownOutput;
                 self.outputs.items[index].factor = spec.factor;
             },
+            .set_passphrase, .lock_screen, .unlock => {},
             .visit => |target| try self.cmdVisit(try self.resolve(target)),
             .visit_end => |target| try self.cmdVisitEnd(try self.resolve(target)),
             .flyout => |target| self.cmdFlyout(try self.resolve(target)),
@@ -3355,13 +3418,99 @@ fn ppmInt(bytes: []const u8, index: *usize) !u32 {
 
 /// `$XDG_CONFIG_HOME/river-panels/theme`, or `$HOME/.config/river-panels/theme`.
 pub fn themeStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/theme", .{root});
+}
+
+/// `$XDG_CONFIG_HOME/river-panels/lock`, or `$HOME/.config/river-panels/lock`.
+pub fn lockStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/lock", .{root});
+}
+
+fn configRootFromEnv(gpa: std.mem.Allocator) ![]u8 {
     const text = readWhole(gpa, "/proc/self/environ") catch return error.NoConfig;
     defer gpa.free(text);
     const config = envIn(text, "XDG_CONFIG_HOME");
-    if (config.len > 0) return std.fmt.allocPrint(gpa, "{s}/river-panels/theme", .{config});
+    if (config.len > 0) return std.fmt.allocPrint(gpa, "{s}/river-panels", .{config});
     const home = envIn(text, "HOME");
     if (home.len == 0) return error.NoConfig;
-    return std.fmt.allocPrint(gpa, "{s}/.config/river-panels/theme", .{home});
+    return std.fmt.allocPrint(gpa, "{s}/.config/river-panels", .{home});
+}
+
+fn hashPassphrase(gpa: std.mem.Allocator, phrase: []const u8) ![]u8 {
+    var salt: [16]u8 = undefined;
+    try readRandom(&salt);
+    var digest: [32]u8 = undefined;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(&salt);
+    hasher.update(phrase);
+    hasher.final(&digest);
+    const text = try gpa.alloc(u8, 32 + 1 + 64);
+    errdefer gpa.free(text);
+    writeHex(text[0..32], &salt);
+    text[32] = ' ';
+    writeHex(text[33..97], &digest);
+    return text;
+}
+
+fn passphraseMatches(stored: []const u8, phrase: []const u8) bool {
+    if (stored.len != 97 or stored[32] != ' ') return false;
+    var salt: [16]u8 = undefined;
+    var expect: [32]u8 = undefined;
+    if (!readHex(stored[0..32], &salt)) return false;
+    if (!readHex(stored[33..97], &expect)) return false;
+    var digest: [32]u8 = undefined;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(&salt);
+    hasher.update(phrase);
+    hasher.final(&digest);
+    var diff: u8 = 0;
+    for (digest, expect) |got, want| diff |= got ^ want;
+    return diff == 0;
+}
+
+fn writeHex(out: []u8, bytes: []const u8) void {
+    const digits = "0123456789abcdef";
+    for (bytes, 0..) |byte, index| {
+        out[index * 2] = digits[byte >> 4];
+        out[index * 2 + 1] = digits[byte & 0x0f];
+    }
+}
+
+fn readHex(text: []const u8, out: []u8) bool {
+    if (text.len != out.len * 2) return false;
+    for (out, 0..) |*slot, index| {
+        const hi = hexDigit(text[index * 2]) orelse return false;
+        const lo = hexDigit(text[index * 2 + 1]) orelse return false;
+        slot.* = (hi << 4) | lo;
+    }
+    return true;
+}
+
+fn hexDigit(byte: u8) ?u8 {
+    return switch (byte) {
+        '0'...'9' => byte - '0',
+        'a'...'f' => byte - 'a' + 10,
+        'A'...'F' => byte - 'A' + 10,
+        else => null,
+    };
+}
+
+fn readRandom(buf: []u8) !void {
+    const linux = std.os.linux;
+    const opened = linux.open("/dev/urandom", .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.NoConfig;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const n = linux.read(fd, buf[filled..].ptr, buf.len - filled);
+        if (linux.errno(n) != .SUCCESS or n == 0) return error.NoConfig;
+        filled += n;
+    }
 }
 
 fn envIn(text: []const u8, name: []const u8) []const u8 {
@@ -3400,18 +3549,28 @@ fn readWhole(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 fn writeWhole(path: []const u8, bytes: []const u8) !void {
+    try writeFile(path, bytes, 0o644);
+}
+
+fn writePrivate(path: []const u8, bytes: []const u8) !void {
+    try writeFile(path, bytes, 0o600);
+}
+
+fn writeFile(path: []const u8, bytes: []const u8, mode: linuxMode) !void {
     const linux = std.os.linux;
     var zpath: [4096]u8 = undefined;
     if (path.len >= zpath.len) return error.BadImage;
     @memcpy(zpath[0..path.len], path);
     zpath[path.len] = 0;
-    const opened = linux.open(zpath[0..path.len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const opened = linux.open(zpath[0..path.len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, mode);
     if (linux.errno(opened) != .SUCCESS) return error.BadImage;
     const fd: linux.fd_t = @intCast(opened);
     defer _ = linux.close(fd);
     const n = linux.write(fd, bytes.ptr, bytes.len);
     if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.BadImage;
 }
+
+const linuxMode = std.os.linux.mode_t;
 
 fn mkdirParents(path: []const u8) !void {
     const linux = std.os.linux;

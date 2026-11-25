@@ -41,6 +41,7 @@ pub fn apply(
     writer: *std.Io.Writer,
     watch_fd: i32,
 ) !void {
+    if (session.isLocked()) return error.Locked;
     switch (cmd) {
         .add => |spec| try add(session, spec, writer),
         .revoke => |id| try revoke(session, id, writer),

@@ -251,6 +251,24 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         try only(toks[1..], &.{ "name" });
         return .{ .layout = .{ .visit = try targetOf(toks[1..]) } };
     }
+    if (eql(toks[0], "session")) {
+        if (toks.len < 2) return error.BadCommand;
+        if (eql(toks[1], "password")) {
+            try only(toks[2..], &.{ "password" });
+            const phrase = try required(toks[2..], "password");
+            if (phrase.len == 0) return error.BadFlag;
+            return .{ .layout = .{ .set_passphrase = phrase } };
+        }
+        if (eql(toks[1], "lock")) {
+            try only(toks[2..], &.{});
+            return .{ .layout = .lock_screen };
+        }
+        if (eql(toks[1], "unlock")) {
+            try only(toks[2..], &.{ "password" });
+            return .{ .layout = .{ .unlock = try required(toks[2..], "password") } };
+        }
+        return error.BadCommand;
+    }
     if (eql(toks[0], "output")) {
         if (toks.len < 2) return error.BadCommand;
         if (eql(toks[1], "list")) {

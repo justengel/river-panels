@@ -45,6 +45,7 @@ const op_place_top: u16 = 2;
 const op_place_bottom: u16 = 3;
 const op_place_above: u16 = 4;
 const op_focus: u16 = 1;
+const op_clear_focus: u16 = 3;
 const op_use_ssd: u16 = 7;
 const op_set_tiled: u16 = 9;
 const op_content_clip: u16 = 22;
@@ -113,6 +114,20 @@ const BarSpec = struct {
     slots: std.ArrayList(Slot) = .empty,
     output: u32 = 0,
 };
+const Cover = struct {
+    output: u32,
+    surface: u32,
+    shell: u32,
+    node: u32,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    placed: bool = false,
+    seen: bool = false,
+    pixels: []u32,
+};
+
 const Bar = struct {
     pane: u32,
     output: u32 = 0,
@@ -288,6 +303,7 @@ pub const Conn = struct {
     compositor: u32 = 0,
     shm: u32 = 0,
     bars: std.ArrayList(Bar) = .empty,
+    covers: std.ArrayList(Cover) = .empty,
     grips: std.ArrayList(Grip) = .empty,
     desk: ?Desk = null,
     maps: std.ArrayList(Map) = .empty,
@@ -306,6 +322,8 @@ pub const Conn = struct {
             self.gpa.free(bar.pixels);
         }
         self.bars.deinit(self.gpa);
+        for (self.covers.items) |cover| self.gpa.free(cover.pixels);
+        self.covers.deinit(self.gpa);
         for (self.grips.items) |grip| self.gpa.free(grip.pixels);
         self.grips.deinit(self.gpa);
         if (self.desk) |desk| self.gpa.free(desk.pixels);
@@ -614,6 +632,7 @@ pub const Conn = struct {
     }
 
     fn pressPointer(self: *Conn, button: u32) void {
+        if (self.adapter.session.isLocked()) return;
         if (button == btn_right) {
             self.openList();
             return;
@@ -1367,7 +1386,7 @@ pub const Conn = struct {
         const slot = self.keyOf(object) orelse return;
         switch (opcode) {
             0 => chrome.press(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
-                error.NoFocusedWindow, error.Unbound => {},
+                error.NoFocusedWindow, error.Unbound, error.Locked => {},
                 else => |left| return left,
             },
             1 => chrome.release(slot.keysym, slot.modifiers) catch |err| switch (err) {
@@ -1532,6 +1551,10 @@ pub const Conn = struct {
             const window = try idOf(nextToken(&rest));
             const at = try begin(&self.out, self.gpa, self.seat, op_focus);
             try putU32(&self.out, self.gpa, window);
+            end(&self.out, at);
+        } else if (std.mem.eql(u8, word, "clear_focus")) {
+            if (self.seat == 0) return;
+            const at = try begin(&self.out, self.gpa, self.seat, op_clear_focus);
             end(&self.out, at);
         } else if (std.mem.eql(u8, word, "use_ssd")) {
             const window = try idOf(nextToken(&rest));
@@ -1723,6 +1746,174 @@ pub const Conn = struct {
         try self.paintDesk();
         try self.paintGrant();
         try self.raiseList();
+        try self.paintCovers();
+    }
+
+    fn paintCovers(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        const text = chrome.writeCovers(&self.adapter.session, self.gpa) catch return;
+        defer self.gpa.free(text);
+        for (self.covers.items) |*cover| cover.seen = false;
+        var rest = text;
+        while (rest.len > 0) {
+            const newline = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            var line: []const u8 = rest[0..newline];
+            rest = if (newline < rest.len) rest[newline + 1 ..] else rest[newline..newline];
+            const kind = coverField(&line) orelse continue;
+            if (!std.mem.eql(u8, kind, "cover")) continue;
+            const id = idOf(coverField(&line) orelse continue) catch continue;
+            const x = signed(coverField(&line) orelse continue) catch continue;
+            const y = signed(coverField(&line) orelse continue) catch continue;
+            const width = idOf(coverField(&line) orelse continue) catch continue;
+            const height = idOf(coverField(&line) orelse continue) catch continue;
+            if (width == 0 or height == 0) continue;
+            const cover = self.coverFor(id) catch continue;
+            const moved = cover.x != x or cover.y != y or !cover.placed;
+            cover.x = x;
+            cover.y = y;
+            cover.seen = true;
+            if (moved) {
+                const at = begin(&self.out, self.gpa, cover.node, op_set_position) catch continue;
+                putI32(&self.out, self.gpa, x) catch continue;
+                putI32(&self.out, self.gpa, y) catch continue;
+                end(&self.out, at);
+                cover.placed = true;
+            }
+            if (cover.width != width or cover.height != height) {
+                const painted = self.gpa.alloc(u32, width * height) catch continue;
+                @memset(painted, 0xFF16161A);
+                self.commitCover(cover, width, height, painted) catch {
+                    self.gpa.free(painted);
+                    continue;
+                };
+            }
+            self.setCoverInput(cover) catch continue;
+            const raised = begin(&self.out, self.gpa, cover.node, op_place_top) catch continue;
+            end(&self.out, raised);
+        }
+        var index: usize = 0;
+        while (index < self.covers.items.len) {
+            if (self.covers.items[index].seen) {
+                index += 1;
+                continue;
+            }
+            const gone = self.covers.items[index];
+            self.destroyObject(gone.node) catch {};
+            self.destroyObject(gone.shell) catch {};
+            self.destroyObject(gone.surface) catch {};
+            self.gpa.free(gone.pixels);
+            _ = self.covers.orderedRemove(index);
+        }
+    }
+
+    fn coverField(line: *[]const u8) ?[]const u8 {
+        const text = line.*;
+        var at: usize = 0;
+        while (at < text.len and text[at] == ' ') at += 1;
+        if (at >= text.len) {
+            line.* = text[at..];
+            return null;
+        }
+        var stop = at;
+        while (stop < text.len and text[stop] != ' ') stop += 1;
+        line.* = text[stop..];
+        return text[at..stop];
+    }
+
+    fn coverFor(self: *Conn, output: u32) !*Cover {
+        for (self.covers.items) |*cover| if (cover.output == output) return cover;
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        try self.covers.append(self.gpa, .{
+            .output = output,
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        });
+        return &self.covers.items[self.covers.items.len - 1];
+    }
+
+    fn commitCover(self: *Conn, cover: *Cover, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-lock", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, cover.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, cover.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, cover.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, cover.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(cover.pixels);
+        cover.pixels = painted;
+        cover.width = width;
+        cover.height = height;
+    }
+
+    fn setCoverInput(self: *Conn, cover: *const Cover) !void {
+        if (self.compositor == 0 or cover.width == 0 or cover.height == 0) return;
+        const region = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, created);
+        const add = try begin(&self.out, self.gpa, region, op_region_add);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(cover.width));
+        try putI32(&self.out, self.gpa, @intCast(cover.height));
+        end(&self.out, add);
+        const set = try begin(&self.out, self.gpa, cover.surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, set);
+        const drop = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, drop);
     }
 
     fn paintDesk(self: *Conn) !void {
@@ -2362,6 +2553,10 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     if (layout.themeStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
         conn.adapter.session.loadTheme(stored) catch {};
+    } else |_| {}
+    if (layout.lockStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        conn.adapter.session.loadLock(stored) catch {};
     } else |_| {}
     try conn.start();
     var sent: usize = 0;
@@ -3371,6 +3566,67 @@ test "a pointer press on a tab slot focuses that window" {
     try conn.push(bytes.items);
     const after = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(after).?);
+}
+
+test "a lock covers every output and clients lose pointer and keyboard" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.adapter.session.loadLock("/tmp/river-panels-lock-wire/lock");
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const second = try server(&bytes, std.testing.allocator, 4, op_output_event);
+    try putU32(&bytes, std.testing.allocator, 21);
+    end(&bytes, second);
+    const position = try server(&bytes, std.testing.allocator, 21, 2);
+    try putI32(&bytes, std.testing.allocator, 800);
+    try putI32(&bytes, std.testing.allocator, 0);
+    end(&bytes, position);
+    const dimensions = try server(&bytes, std.testing.allocator, 21, 3);
+    try putI32(&bytes, std.testing.allocator, 1280);
+    try putI32(&bytes, std.testing.allocator, 720);
+    end(&bytes, dimensions);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    try conn.adapter.apply(.{ .set_passphrase = "river-panels-secret" });
+    try conn.adapter.apply(.lock_screen);
+    const mark = conn.out.items.len;
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, again);
+    const drawn = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, drawn);
+    try conn.push(bytes.items);
+
+    const fresh = conn.out.items[mark..];
+    try std.testing.expect(sawSeat(fresh, op_clear_focus, 0));
+    try std.testing.expect(!sawWindowFocus(fresh));
+    try std.testing.expect(bufferCount(&conn, 800, 600, 800 * 4) >= 1);
+    try std.testing.expect(bufferCount(&conn, 1280, 720, 1280 * 4) >= 1);
+    try std.testing.expect(sawRegion(fresh, 800, 600));
+    try std.testing.expect(sawRegion(fresh, 1280, 720));
+
+    const before = conn.adapter.session.focusedId();
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(before, conn.adapter.session.focusedId());
+    try std.testing.expect(conn.adapter.session.isLocked());
 }
 
 test "the grants panel paints each row and a click asks to revoke it" {
@@ -5852,6 +6108,40 @@ fn hasPosition(conn: *const Conn, x: i32, y: i32) bool {
             const px = std.mem.readInt(i32, item.view.body[0..4], .little);
             const py = std.mem.readInt(i32, item.view.body[4..8], .little);
             if (px == x and py == y) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn sawWindowFocus(bytes: []const u8) bool {
+    var index: usize = 0;
+    while (nextMessage(bytes, index)) |item| {
+        if (item.view.object == 30 and item.view.opcode == op_focus and item.view.body.len >= 4) {
+            const window = std.mem.readInt(u32, item.view.body[0..4], .little);
+            if (window == 10 or window == 11) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn sawSeat(bytes: []const u8, opcode: u16, body_len: usize) bool {
+    var index: usize = 0;
+    while (nextMessage(bytes, index)) |item| {
+        if (item.view.object == 30 and item.view.opcode == opcode and item.view.body.len == body_len) return true;
+        index = item.next;
+    }
+    return false;
+}
+
+fn sawRegion(bytes: []const u8, width: i32, height: i32) bool {
+    var index: usize = 0;
+    while (nextMessage(bytes, index)) |item| {
+        if (item.view.opcode == op_region_add and item.view.body.len >= 16) {
+            const w = std.mem.readInt(i32, item.view.body[8..12], .little);
+            const h = std.mem.readInt(i32, item.view.body[12..16], .little);
+            if (w == width and h == height) return true;
         }
         index = item.next;
     }
