@@ -1636,29 +1636,31 @@ pub const Session = struct {
             if (ws.maximized != null and ws.maximized.? == window.id) {
                 rect = output;
                 collapsed = false;
-            } else if (collapsed) {
+            } else if (collapsed and window.parent != null) {
                 rect.height = @min(bar_thickness, rect.height);
             }
             const visible = self.floatVisible(window, ws.maximized);
             const depth = self.dialogDepth(window.id);
             var client = rect;
-            // A parentless float keeps a bar. A dialog stays a bare rectangle over its parent.
-            if (window.parent == null and visible and !collapsed) {
+            // A parentless float keeps a bar, and a collapsed one keeps only that bar.
+            // A dialog stays a bare rectangle over its parent.
+            if (window.parent == null and visible) {
+                const outer = if (collapsed) barStrip(rect, window.chrome_edge) else rect;
                 var present: [4]bool = @splat(false);
                 present[edgeSlot(window.chrome_edge)] = true;
-                const bars = barRects(rect, present);
+                const bars = barRects(outer, present);
                 client = bars.content;
                 const tab_start = tabs.items.len;
                 try tabs.append(gpa, window.id);
                 try frames.append(gpa, .{
                     .pane = floatBarPane(window.id),
-                    .outer = rect,
+                    .outer = outer,
                     .content = client,
                     .bar = bars.rects[edgeSlot(window.chrome_edge)],
                     .edge = window.chrome_edge,
                     .label_mode = window.chrome_label,
                     .name_orientation = .horizontal,
-                    .collapsed = false,
+                    .collapsed = collapsed,
                     .selected = window.id,
                     .tab_start = tab_start,
                     .tab_len = 1,
@@ -1667,7 +1669,7 @@ pub const Session = struct {
             try placements.append(gpa, .{
                 .window = window.id,
                 .rect = client,
-                .visible = visible,
+                .visible = visible and !(window.parent == null and collapsed),
                 .floating = true,
                 .z = if (depth > 0) 100 + depth else 10,
                 .collapsed = collapsed,
@@ -1994,6 +1996,27 @@ const BarLayout = struct {
     rects: [4]Rect,
     content: Rect,
 };
+
+fn barStrip(rect: Rect, edge: TabEdge) Rect {
+    const across = @min(bar_thickness, rect.height);
+    const down = @min(bar_thickness, rect.width);
+    return switch (edge) {
+        .top => .{ .x = rect.x, .y = rect.y, .width = rect.width, .height = across },
+        .bottom => .{
+            .x = rect.x,
+            .y = rect.y + @as(i32, @intCast(rect.height - across)),
+            .width = rect.width,
+            .height = across,
+        },
+        .left => .{ .x = rect.x, .y = rect.y, .width = down, .height = rect.height },
+        .right => .{
+            .x = rect.x + @as(i32, @intCast(rect.width - down)),
+            .y = rect.y,
+            .width = down,
+            .height = rect.height,
+        },
+    };
+}
 
 fn barRects(outer: Rect, present: [4]bool) BarLayout {
     var rest = outer;

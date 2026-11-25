@@ -71,9 +71,10 @@ const color_ink: u32 = 0xFF1A1A1A;
 const color_icon: u32 = 0xFF3D7A5A;
 const btn_left: u32 = 0x110;
 const btn_right: u32 = 0x111;
-const list_row_w: u32 = 48;
+const list_row_w: u32 = 56;
 const list_row_h: u32 = 16;
 const list_rows = [_][]const u8{ "top", "left", "bottom", "right", "name", "icon", "id", "float" };
+const list_row_count = list_rows.len + 1;
 
 const NodeSlot = struct { window: u32, node: u32 };
 const OutFd = struct { at: usize, len: usize, fd: i32 };
@@ -139,6 +140,7 @@ const ListPick = union(enum) {
     edge: layout.TabEdge,
     label: layout.LabelMode,
     float: void,
+    collapse: void,
 };
 const EdgeList = struct {
     surface: u32,
@@ -151,6 +153,8 @@ const EdgeList = struct {
     pane: u32,
     edge: [8]u8 = @splat(0),
     edge_len: u8 = 0,
+    /// The pane was collapsed when the list opened, so the last row says expand.
+    collapsed: bool = false,
     pixels: []u32,
 };
 const Hit = struct {
@@ -510,6 +514,7 @@ pub const Conn = struct {
                 .edge => |edge| self.chooseEdge(edge),
                 .label => |mode| self.chooseLabel(mode),
                 .float => self.chooseFloat(),
+                .collapse => self.chooseCollapse(),
             } else self.closeList();
             return;
         }
@@ -529,7 +534,7 @@ pub const Conn = struct {
         const down = self.pointer_y - list.row_y;
         if (down < 0) return null;
         const index = @divFloor(down, @as(i32, @intCast(list_row_h)));
-        if (index < 0 or index >= @as(i32, @intCast(list_rows.len))) return null;
+        if (index < 0 or index >= @as(i32, @intCast(list_row_count))) return null;
         return switch (index) {
             0 => .{ .edge = .top },
             1 => .{ .edge = .left },
@@ -539,6 +544,7 @@ pub const Conn = struct {
             5 => .{ .label = .icon },
             6 => .{ .label = .id },
             7 => .float,
+            8 => .collapse,
             else => null,
         };
     }
@@ -563,6 +569,7 @@ pub const Conn = struct {
         list.row_y = anchor.y;
         list.width = output.width;
         list.height = output.height;
+        list.collapsed = self.paneCollapsed(pane);
         self.paintList() catch return;
         self.placeList() catch return;
         self.setCursorDefault() catch {};
@@ -637,6 +644,44 @@ pub const Conn = struct {
         self.markDirty();
     }
 
+    fn chooseCollapse(self: *Conn) void {
+        const list = self.list orelse return;
+        const pane = list.pane;
+        const collapsing = !list.collapsed;
+        const output = self.adapter.output orelse {
+            self.closeList();
+            return;
+        };
+        var picked: ?layout.WindowId = null;
+        if (self.adapter.session.arrange(output, self.gpa)) |arranged_value| {
+            var arranged = arranged_value;
+            defer arranged.deinit();
+            for (arranged.frames) |frame| {
+                if (frame.pane != pane) continue;
+                if (frame.selected) |id| picked = id;
+            }
+        } else |_| {}
+        self.closeList();
+        if (picked) |id| {
+            if (collapsing) {
+                self.adapter.apply(.{ .collapse = .{ .id = id } }) catch {};
+            } else {
+                self.adapter.apply(.{ .expand = .{ .id = id } }) catch {};
+            }
+        }
+        self.markDirty();
+    }
+
+    fn paneCollapsed(self: *const Conn, pane: u32) bool {
+        const output = self.adapter.output orelse return false;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return false;
+        defer arranged.deinit();
+        for (arranged.frames) |frame| {
+            if (frame.pane == pane) return frame.collapsed;
+        }
+        return false;
+    }
+
     fn chooseLabel(self: *Conn, mode: layout.LabelMode) void {
         const list = self.list orelse return;
         const pane = list.pane;
@@ -705,7 +750,8 @@ pub const Conn = struct {
         const count = try std.math.mul(u32, list.width, list.height);
         const pixels = try self.gpa.alloc(u32, count);
         @memset(pixels, 0);
-        for (list_rows, 0..) |word, index| {
+        for (0..list_row_count) |index| {
+            const word = if (index < list_rows.len) list_rows[index] else if (list.collapsed) "expand" else "collapse";
             const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
             fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, list_row_h, color_idle);
             const text_y = row_y + glyphInset(list_row_h, 7);
@@ -1620,7 +1666,7 @@ fn listAnchor(point: Point, output: layout.Rect, origin_x: i32, origin_y: i32) P
     const limit_x: i32 = @intCast(output.width);
     const limit_y: i32 = @intCast(output.height);
     const rows_w: i32 = @intCast(list_row_w);
-    const rows_h: i32 = @as(i32, @intCast(list_row_h)) * @as(i32, @intCast(list_rows.len));
+    const rows_h: i32 = @as(i32, @intCast(list_row_h)) * @as(i32, @intCast(list_row_count));
     if (x + rows_w > limit_x) x = limit_x - rows_w;
     if (y + rows_h > limit_y) y = limit_y - rows_h;
     if (x < 0) x = 0;
@@ -2223,7 +2269,8 @@ test "a right-click lists the four edges and a choice places that bar" {
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 60).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 76).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 152).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 32);
@@ -2355,7 +2402,8 @@ test "the edge list can label slots with a name, an icon, or an id" {
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 92).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 108).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 152).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 96);
@@ -2458,7 +2506,8 @@ test "choosing float detaches the focused window" {
     try conn.push(bytes.items);
     const list = conn.list orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 152).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 128);
@@ -2503,6 +2552,201 @@ test "choosing float detaches the focused window" {
     try std.testing.expect(after.placement(terminal).?.floating);
     try std.testing.expectEqual(content, after.placement(firefox).?.rect);
     try std.testing.expectEqual(@as(usize, 1), after.frames[0].tabs.len);
+}
+
+test "the bar list collapses the pane and expands it again" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const list = conn.list orelse return error.TestExpectedEqual;
+    // "collapse" starts one column in. The row below the list stays clear.
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
+    try std.testing.expectEqual(color_idle, conn.menuPixel(12, 140).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(13, 140).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 152).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 32, 144);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.list == null);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    const strip = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 28 };
+    const empty = layout.Rect{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    try std.testing.expectEqual(@as(usize, 1), arranged.frames.len);
+    try std.testing.expect(arranged.frames[0].collapsed);
+    try std.testing.expectEqual(strip, arranged.frames[0].bar);
+    try std.testing.expectEqual(empty, arranged.frames[0].content);
+    try std.testing.expectEqual(@as(usize, 2), arranged.frames[0].tabs.len);
+    const terminal = titledId(&conn, "Terminal");
+    const firefox = titledId(&conn, "Firefox");
+    try std.testing.expect(!arranged.placement(terminal).?.visible);
+    try std.testing.expect(!arranged.placement(firefox).?.visible);
+    try std.testing.expect(arranged.placement(terminal).?.collapsed);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+    var held = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer held.deinit();
+    try std.testing.expect(held.frames[0].collapsed);
+    try std.testing.expectEqual(empty, held.frames[0].content);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const again = conn.list orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 140).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, again.surface, 32, 144);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    var opened = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer opened.deinit();
+    try std.testing.expect(!opened.frames[0].collapsed);
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, opened.frames[0].content);
+    try std.testing.expect(opened.placement(firefox).?.visible);
+    try std.testing.expect(!opened.placement(terminal).?.visible);
+}
+
+test "the bar list collapses a float to its bar" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const lifted = otherBar(&conn, barNamed(&conn, 1));
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, lifted.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, lifted.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const list = conn.list orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(color_idle, conn.menuPixel(92, 200).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(93, 200).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 112, 204);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    const terminal = titledId(&conn, "Terminal");
+    const firefox = titledId(&conn, "Firefox");
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    const placed = arranged.placement(terminal).?;
+    try std.testing.expect(placed.floating);
+    try std.testing.expect(placed.collapsed);
+    try std.testing.expect(!placed.visible);
+    try std.testing.expectEqual(@as(u32, 0), placed.rect.height);
+    const bar = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 28 };
+    var found = false;
+    for (arranged.frames) |frame| {
+        if (layout.floatBarWindow(frame.pane) == null) continue;
+        found = true;
+        try std.testing.expect(frame.collapsed);
+        try std.testing.expectEqual(bar, frame.bar);
+        try std.testing.expectEqual(@as(u32, 0), frame.content.height);
+    }
+    try std.testing.expect(found);
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 28 }, arranged.frame(1).?.bar);
+    try std.testing.expect(arranged.placement(firefox).?.visible);
+
+    bytes.clearRetainingCapacity();
+    const shrunk = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, shrunk);
+    try conn.push(bytes.items);
+    const strip = otherBar(&conn, barNamed(&conn, 1));
+    try std.testing.expectEqual(@as(i32, 80), strip.x);
+    try std.testing.expectEqual(@as(i32, 60), strip.y);
+    try std.testing.expectEqual(@as(u32, 480), strip.width);
+    try std.testing.expectEqual(@as(u32, 28), strip.height);
+    try std.testing.expectEqual(@as(usize, 0), zeroBuffers(&conn));
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, strip.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const expand = conn.list orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(color_selected, conn.menuPixel(92, 200).?);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, expand.surface, 112, 204);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    var opened = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer opened.deinit();
+    try std.testing.expectEqual(layout.Rect{ .x = 80, .y = 88, .width = 480, .height = 292 }, opened.placement(terminal).?.rect);
+    try std.testing.expect(opened.placement(terminal).?.visible);
+    try std.testing.expect(!opened.placement(terminal).?.collapsed);
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, opened.placement(firefox).?.rect);
 }
 
 test "a parentless float paints its own bar and leaves the tiled bar" {
