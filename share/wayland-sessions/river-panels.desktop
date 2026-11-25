@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=River Panels
+Comment=River running the river-panels session
+Exec=river -c "river-panels session"
+Type=Application
+DesktopNames=river
