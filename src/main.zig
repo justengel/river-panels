@@ -87,6 +87,10 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(init.io, allocating.written());
             return;
         },
+        .theme_background => |request| session.applyBackground(request) catch |err| {
+            try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        },
         .theme_show => {
             const text = try session.themeText(init.gpa);
             defer init.gpa.free(text);
@@ -138,6 +142,10 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
         };
         switch (action) {
             .list, .theme_show => {},
+            .theme_background => |request| session.applyBackground(request) catch |err| {
+                try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                return err;
+            },
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(gpa);
                 defer allocating.deinit();
@@ -277,6 +285,8 @@ fn writeUsage(io: std.Io) !void {
         \\split ratio --percent N [--node ID]
         \\theme set --bar RRGGBB --selected RRGGBB --unselected RRGGBB --glyph RRGGBB --glyph-selected RRGGBB
         \\theme show
+        \\theme background --color RRGGBB
+        \\theme background --image PATH
         \\tabs place --edge top|bottom|left|right [--name NAME]
         \\tabs label --mode name|icon|id|vertical-text
         \\tabs names --orientation horizontal|vertical
@@ -320,6 +330,7 @@ test "sample script keeps the pinned window and builds both workspaces" {
         const action = try cli.parseLine(line, &buf);
         switch (action) {
             .list, .theme_show => {},
+            .theme_background => |request| try session.applyBackground(request),
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer allocating.deinit();

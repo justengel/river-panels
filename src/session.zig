@@ -120,6 +120,9 @@ fn handle(
         switch (action) {
             .list => {},
             .theme_show => try adapter.session.writeTheme(writer),
+            .theme_background => |request| adapter.session.applyBackground(request) catch |err| {
+                try writer.print("{s}\n", .{@errorName(err)});
+            },
             .layout => |cmd| adapter.apply(cmd) catch |err| switch (err) {
                 error.Pinned => try writer.writeAll("refused\n"),
                 else => |left| return left,

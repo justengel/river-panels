@@ -39,6 +39,7 @@ export fn demo_cmd(len: u32) i32 {
     const action = cli.parseLine(scratch[0..len], &buf) catch |err| return code(err);
     switch (action) {
         .list, .theme_show => {},
+        .theme_background => |request| session.applyBackground(request) catch |err| return code(err),
         .grant => return 10,
         .layout => |cmd| session.apply(cmd) catch |err| return code(err),
     }

@@ -18,6 +18,7 @@ pub const Action = union(enum) {
     grant: grants.Command,
     /// Print the colors. This is not a layout edit.
     theme_show,
+    theme_background: layout.BackgroundRequest,
 };
 
 pub const Invocation = struct {
@@ -134,6 +135,15 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         if (eql(toks[1], "show")) {
             try only(toks[2..], &.{});
             return .theme_show;
+        }
+        if (eql(toks[1], "background")) {
+            try only(toks[2..], &.{ "color", "image" });
+            const color = try flag(toks[2..], "color");
+            const image = try flag(toks[2..], "image");
+            if (color != null and image != null) return error.BadFlag;
+            if (color) |text| return .{ .theme_background = .{ .color = try rgb(text) } };
+            if (image) |path| return .{ .theme_background = .{ .image = path } };
+            return error.MissingFlag;
         }
         if (eql(toks[1], "set")) {
             try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected" });
@@ -458,6 +468,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
     const action = try parseLine(line, &buf);
     switch (action) {
         .list, .theme_show => {},
+        .theme_background => |request| try session.applyBackground(request),
         .layout => |cmd| try session.apply(cmd),
         .grant => |cmd| {
             var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -509,6 +520,13 @@ test "flags add, open, split, and place a tab" {
     try std.testing.expect(try parseLine("theme show", &buf) == .theme_show);
     try std.testing.expectError(error.BadFlag, parseLine("theme set --bar gg0000 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf));
     try std.testing.expectError(error.MissingFlag, parseLine("theme set --bar 112233", &buf));
+
+    const fill = try parseLine("theme background --color ff00ff", &buf);
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), fill.theme_background.color);
+    const picture = try parseLine("theme background --image /tmp/desk.ppm", &buf);
+    try std.testing.expectEqualStrings("/tmp/desk.ppm", picture.theme_background.image);
+    try std.testing.expectError(error.BadFlag, parseLine("theme background --color ff00ff --image /tmp/desk.ppm", &buf));
+    try std.testing.expectError(error.MissingFlag, parseLine("theme background", &buf));
 }
 
 test "two edges of one pane show up in the column list and in json" {

@@ -67,6 +67,26 @@ pub const Theme = struct {
     glyph_selected: u32 = 0xFF1A1A1A,
 };
 
+/// A picture the session has already read. Pixels are `0xAARRGGBB`.
+pub const Wallpaper = struct {
+    width: u32,
+    height: u32,
+    pixels: []u32,
+};
+
+/// What is painted behind the windows. `none` leaves the output black.
+pub const DeskBackground = union(enum) {
+    none,
+    color: u32,
+    image: Wallpaper,
+};
+
+/// `theme background`. The image is a path; the session reads it before the edit.
+pub const BackgroundRequest = union(enum) {
+    color: u32,
+    image: []const u8,
+};
+
 pub const Target = union(enum) {
     focused,
     id: WindowId,
@@ -118,6 +138,11 @@ pub const Command = union(enum) {
     },
     /// Replace the colors the bars and the right-click list paint.
     set_theme: Theme,
+    /// Fill the output behind the windows. The image pixels are borrowed until applied.
+    set_background: union(enum) {
+        color: u32,
+        image: Wallpaper,
+    },
     change_edge: TabEdge,
     /// Move one tiled window onto an edge of its pane. Other edges stay.
     place_tab: struct {
@@ -344,6 +369,7 @@ const Snapshot = struct {
     rule: NewWindowRule,
     split_toward: SplitToward,
     theme: Theme,
+    background: DeskBackground,
 };
 
 const ParentSlot = enum { first, second };
@@ -377,6 +403,7 @@ pub const Session = struct {
     rule: NewWindowRule = .tab,
     split_toward: SplitToward = .right,
     theme: Theme = .{},
+    background: DeskBackground = .none,
     undo_stack: std.ArrayList(Snapshot) = .empty,
     grants: GrantBook = .{},
 
@@ -389,6 +416,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        self.freeBackground(&self.background);
         self.freeGrantBook();
         self.freeWindowList(&self.windows);
         self.freeNodeList(&self.nodes);
@@ -414,6 +442,40 @@ pub const Session = struct {
         try writer.print("unselected {s}\n", .{hex6(self.theme.unselected)});
         try writer.print("glyph {s}\n", .{hex6(self.theme.glyph)});
         try writer.print("glyph-selected {s}\n", .{hex6(self.theme.glyph_selected)});
+    }
+
+    /// Read a PPM picture. A missing file is `MissingImage` and is not an edit.
+    pub fn loadWallpaper(gpa: std.mem.Allocator, path: []const u8) !Wallpaper {
+        const linux = std.os.linux;
+        const zpath = try gpa.allocSentinel(u8, path.len, 0);
+        defer gpa.free(zpath);
+        @memcpy(zpath[0..path.len], path);
+        const opened = linux.open(zpath, .{}, 0);
+        if (linux.errno(opened) != .SUCCESS) return error.MissingImage;
+        const fd: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(fd);
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = linux.read(fd, &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) return error.BadImage;
+            if (n == 0) break;
+            if (bytes.items.len + n > (8 << 20)) return error.BadImage;
+            try bytes.appendSlice(gpa, buf[0..n]);
+        }
+        return parsePpm(gpa, bytes.items);
+    }
+
+    pub fn applyBackground(self: *Session, request: BackgroundRequest) !void {
+        switch (request) {
+            .color => |color| try self.apply(.{ .set_background = .{ .color = color } }),
+            .image => |path| {
+                const paper = try loadWallpaper(self.gpa, path);
+                defer self.gpa.free(paper.pixels);
+                try self.apply(.{ .set_background = .{ .image = paper } });
+            },
+        }
     }
 
     pub fn findTitle(self: *const Session, title: []const u8) ?WindowId {
@@ -1024,6 +1086,7 @@ pub const Session = struct {
                 _ = try self.ratioNode(spec.node);
             },
             .set_theme => {},
+            .set_background => {},
             .change_edge, .change_label_mode, .change_name_orientation => {
                 if (self.workspaces.items[self.focused_workspace].focused_pane == null) {
                     return error.NoFocusedPane;
@@ -1083,6 +1146,21 @@ pub const Session = struct {
             .split => |spec| try self.cmdSplit(spec),
             .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
             .set_theme => |theme| self.theme = theme,
+            .set_background => |spec| switch (spec) {
+                .color => |color| {
+                    self.freeBackground(&self.background);
+                    self.background = .{ .color = color };
+                },
+                .image => |paper| {
+                    const pixels = try self.gpa.dupe(u32, paper.pixels);
+                    self.freeBackground(&self.background);
+                    self.background = .{ .image = .{
+                        .width = paper.width,
+                        .height = paper.height,
+                        .pixels = pixels,
+                    } };
+                },
+            },
             .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
             .label_pane => |spec| self.paneMut(spec.pane).label_mode = spec.mode,
@@ -2233,7 +2311,28 @@ pub const Session = struct {
             .rule = self.rule,
             .split_toward = self.split_toward,
             .theme = self.theme,
+            .background = try self.copyBackground(),
         };
+    }
+
+    fn copyBackground(self: *const Session) !DeskBackground {
+        return switch (self.background) {
+            .none => .none,
+            .color => |color| .{ .color = color },
+            .image => |paper| .{ .image = .{
+                .width = paper.width,
+                .height = paper.height,
+                .pixels = try self.gpa.dupe(u32, paper.pixels),
+            } },
+        };
+    }
+
+    fn freeBackground(self: *const Session, background: *DeskBackground) void {
+        switch (background.*) {
+            .image => |paper| self.gpa.free(paper.pixels),
+            .none, .color => {},
+        }
+        background.* = .none;
     }
 
     fn copyNode(self: *const Session, node: Node) !Node {
@@ -2271,12 +2370,15 @@ pub const Session = struct {
         self.rule = snap.rule;
         self.split_toward = snap.split_toward;
         self.theme = snap.theme;
+        self.freeBackground(&self.background);
+        self.background = snap.background;
     }
 
     fn destroySnapshot(self: *const Session, snap: *Snapshot) void {
         self.freeWindowList(&snap.windows);
         self.freeNodeList(&snap.nodes);
         snap.workspaces.deinit(self.gpa);
+        self.freeBackground(&snap.background);
     }
 
     fn freeWindowList(self: *const Session, list: *std.ArrayList(Window)) void {
@@ -2590,6 +2692,54 @@ pub fn ratioAlong(axis: SplitAxis, bounds: Rect, x: i32, y: i32) u16 {
     if (percent < 1) percent = 1;
     if (percent > 99) percent = 99;
     return @intCast(percent * 100);
+}
+
+fn parsePpm(gpa: std.mem.Allocator, bytes: []const u8) !Wallpaper {
+    if (bytes.len < 3 or bytes[0] != 'P' or bytes[1] != '6') return error.BadImage;
+    var index: usize = 2;
+    const width = try ppmInt(bytes, &index);
+    const height = try ppmInt(bytes, &index);
+    const maxv = try ppmInt(bytes, &index);
+    if (maxv != 255 or width == 0 or height == 0 or width > 8192 or height > 8192) return error.BadImage;
+    if (index >= bytes.len) return error.BadImage;
+    const mark = bytes[index];
+    if (mark != ' ' and mark != '\n' and mark != '\t' and mark != '\r') return error.BadImage;
+    index += 1;
+    const count = std.math.mul(usize, width, height) catch return error.BadImage;
+    const need = std.math.mul(usize, count, 3) catch return error.BadImage;
+    if (bytes.len < index + need) return error.BadImage;
+    const pixels = try gpa.alloc(u32, count);
+    var pixel: usize = 0;
+    while (pixel < count) : (pixel += 1) {
+        const at = index + pixel * 3;
+        pixels[pixel] = 0xFF000000 |
+            (@as(u32, bytes[at]) << 16) |
+            (@as(u32, bytes[at + 1]) << 8) |
+            @as(u32, bytes[at + 2]);
+    }
+    return .{ .width = @intCast(width), .height = @intCast(height), .pixels = pixels };
+}
+
+fn ppmInt(bytes: []const u8, index: *usize) !u32 {
+    while (index.* < bytes.len) {
+        const byte = bytes[index.*];
+        if (byte == '#') {
+            while (index.* < bytes.len and bytes[index.*] != '\n') index.* += 1;
+            continue;
+        }
+        if (byte == ' ' or byte == '\n' or byte == '\t' or byte == '\r') {
+            index.* += 1;
+            continue;
+        }
+        break;
+    }
+    if (index.* >= bytes.len or bytes[index.*] < '0' or bytes[index.*] > '9') return error.BadImage;
+    var value: u32 = 0;
+    while (index.* < bytes.len and bytes[index.*] >= '0' and bytes[index.*] <= '9') {
+        value = value * 10 + (bytes[index.*] - '0');
+        index.* += 1;
+    }
+    return value;
 }
 
 fn hex6(color: u32) [6]u8 {
@@ -3236,6 +3386,49 @@ test "theme set replaces the colors and undo restores them" {
 
     try session.apply(.undo);
     try std.testing.expectEqual(Theme{}, session.theme);
+    try std.testing.expectEqual(before, session.undoDepth());
+}
+
+fn writeBytes(path: [*:0]const u8, bytes: []const u8) !void {
+    const linux = std.os.linux;
+    const opened = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (linux.errno(opened) != .SUCCESS) return error.BadImage;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const n = linux.write(fd, bytes.ptr, bytes.len);
+    if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.BadImage;
+}
+
+test "a background color and image undo, and a missing image is refused" {
+    var session = try fresh();
+    defer session.deinit();
+    const before = session.undoDepth();
+    try session.applyBackground(.{ .color = 0xFFFF00FF });
+    try std.testing.expect(session.background == .color);
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), session.background.color);
+    try std.testing.expectEqual(before + 1, session.undoDepth());
+
+    try std.testing.expectError(error.MissingImage, session.applyBackground(.{ .image = "/tmp/river-panels-no-such-wallpaper.ppm" }));
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), session.background.color);
+    try std.testing.expectEqual(before + 1, session.undoDepth());
+
+    const ppm = "P6\n2 1\n255\n" ++ "\xff\x00\xff" ++ "\x00\xff\x00";
+    try writeBytes("/tmp/river-panels-wallpaper-test.ppm", ppm);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-test.ppm" });
+    try std.testing.expectEqual(@as(u32, 2), session.background.image.width);
+    try std.testing.expectEqual(@as(u32, 1), session.background.image.height);
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), session.background.image.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), session.background.image.pixels[1]);
+
+    try writeBytes("/tmp/river-panels-wallpaper-bad.ppm", "hello");
+    try std.testing.expectError(error.BadImage, session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-bad.ppm" }));
+    try std.testing.expectEqual(@as(u32, 2), session.background.image.width);
+    try std.testing.expectEqual(before + 2, session.undoDepth());
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), session.background.color);
+    try session.apply(.undo);
+    try std.testing.expect(session.background == .none);
     try std.testing.expectEqual(before, session.undoDepth());
 }
 

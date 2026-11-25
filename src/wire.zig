@@ -42,6 +42,7 @@ const op_show: u16 = 5;
 const op_close: u16 = 1;
 const op_set_position: u16 = 1;
 const op_place_top: u16 = 2;
+const op_place_bottom: u16 = 3;
 const op_place_above: u16 = 4;
 const op_focus: u16 = 1;
 const op_use_ssd: u16 = 7;
@@ -159,6 +160,17 @@ const GripKind = union(enum) {
     },
 };
 
+const Desk = struct {
+    surface: u32,
+    shell: u32,
+    node: u32,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    pixels: []u32,
+};
+
 const Grip = struct {
     kind: GripKind,
     surface: u32,
@@ -274,6 +286,7 @@ pub const Conn = struct {
     shm: u32 = 0,
     bars: std.ArrayList(Bar) = .empty,
     grips: std.ArrayList(Grip) = .empty,
+    desk: ?Desk = null,
     maps: std.ArrayList(Map) = .empty,
     out_fds: std.ArrayList(OutFd) = .empty,
 
@@ -292,6 +305,7 @@ pub const Conn = struct {
         self.bars.deinit(self.gpa);
         for (self.grips.items) |grip| self.gpa.free(grip.pixels);
         self.grips.deinit(self.gpa);
+        if (self.desk) |desk| self.gpa.free(desk.pixels);
         if (self.list) |list| self.gpa.free(list.pixels);
         if (self.sheet) |sheet| self.gpa.free(sheet.pixels);
         for (self.maps.items) |map| {
@@ -1384,6 +1398,19 @@ pub const Conn = struct {
                 defer self.gpa.free(text);
                 try writeAll(fd, text);
             },
+            .theme_background => |request| {
+                self.adapter.session.applyBackground(request) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                if (self.manager != 0) {
+                    const at = try begin(&self.out, self.gpa, self.manager, op_manage_dirty);
+                    end(&self.out, at);
+                }
+                try writeAll(fd, "ok\n");
+            },
             .layout => |cmd| {
                 self.adapter.apply(cmd) catch |err| {
                     var note: [64]u8 = undefined;
@@ -1660,8 +1687,161 @@ pub const Conn = struct {
             const raised = try begin(&self.out, self.gpa, bar.node, op_place_top);
             end(&self.out, raised);
         }
+        try self.paintDesk();
         try self.paintGrant();
         try self.raiseList();
+    }
+
+    fn paintDesk(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        const output = self.adapter.output orelse {
+            try self.dropDesk();
+            return;
+        };
+        if (output.width == 0 or output.height == 0) return;
+        const painted = switch (self.adapter.session.background) {
+            .none => {
+                try self.dropDesk();
+                return;
+            },
+            .color => |color| try self.fillDesk(output.width, output.height, color),
+            .image => |paper| try self.scaleDesk(output.width, output.height, paper),
+        };
+        const x = output.x + self.adapter.origin_x;
+        const y = output.y + self.adapter.origin_y;
+        if (self.desk == null) try self.createDesk();
+        const desk = &self.desk.?;
+        const moved = desk.x != x or desk.y != y or desk.width == 0;
+        desk.x = x;
+        desk.y = y;
+        if (moved) {
+            const at = try begin(&self.out, self.gpa, desk.node, op_set_position);
+            try putI32(&self.out, self.gpa, x);
+            try putI32(&self.out, self.gpa, y);
+            end(&self.out, at);
+        }
+        const same = desk.width == output.width and desk.height == output.height and std.mem.eql(u32, desk.pixels, painted);
+        if (!same) try self.commitDesk(desk, output.width, output.height, painted) else self.gpa.free(painted);
+        const lowered = try begin(&self.out, self.gpa, desk.node, op_place_bottom);
+        end(&self.out, lowered);
+    }
+
+    fn fillDesk(self: *Conn, width: u32, height: u32, color: u32) ![]u32 {
+        const count = try std.math.mul(u32, width, height);
+        const pixels = try self.gpa.alloc(u32, count);
+        @memset(pixels, color);
+        return pixels;
+    }
+
+    fn scaleDesk(self: *Conn, width: u32, height: u32, paper: layout.Wallpaper) ![]u32 {
+        const count = try std.math.mul(u32, width, height);
+        const pixels = try self.gpa.alloc(u32, count);
+        if (paper.width == 0 or paper.height == 0 or paper.pixels.len < paper.width * paper.height) {
+            @memset(pixels, 0xFF000000);
+            return pixels;
+        }
+        var y: u32 = 0;
+        while (y < height) : (y += 1) {
+            const sy = y * paper.height / height;
+            var x: u32 = 0;
+            while (x < width) : (x += 1) {
+                const sx = x * paper.width / width;
+                pixels[y * width + x] = paper.pixels[sy * paper.width + sx];
+            }
+        }
+        return pixels;
+    }
+
+    fn createDesk(self: *Conn) !void {
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        const region = self.allocId();
+        const made = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, made);
+        const set = try begin(&self.out, self.gpa, surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, set);
+        const drop = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, drop);
+        self.desk = .{
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        };
+    }
+
+    fn commitDesk(self: *Conn, slot: *Desk, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-desk", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, slot.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, slot.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, slot.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, slot.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(slot.pixels);
+        slot.pixels = painted;
+        slot.width = width;
+        slot.height = height;
+    }
+
+    fn dropDesk(self: *Conn) !void {
+        const desk = self.desk orelse return;
+        try self.destroyObject(desk.node);
+        try self.destroyObject(desk.shell);
+        try self.destroyObject(desk.surface);
+        self.gpa.free(desk.pixels);
+        self.desk = null;
     }
 
     fn syncGrips(self: *Conn) !void {
@@ -4420,6 +4600,71 @@ fn resizedRect(home: layout.Rect, side: layout.TabEdge, dx: i32, dy: i32) layout
         h = min_h;
     }
     return .{ .x = x, .y = y, .width = @intCast(w), .height = @intCast(h) };
+}
+
+test "a background fills the output behind the bars and undo removes it" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.desk == null);
+    const bars = (shellSurface(&conn, 4) orelse return error.TestExpectedEqual).count;
+
+    const before = conn.adapter.session.undoDepth();
+    try conn.adapter.apply(.{ .set_background = .{ .color = 0xFFFF00FF } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+    const desk = conn.desk orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u32, 800), desk.width);
+    try std.testing.expectEqual(@as(u32, 600), desk.height);
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), desk.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), desk.pixels[desk.pixels.len - 1]);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+    try std.testing.expect(nodeLowered(&conn, desk.node));
+    try std.testing.expectEqual(bars + 1, (shellSurface(&conn, 4) orelse return error.TestExpectedEqual).count);
+
+    var sample = [_]u32{ 0xFFFF00FF, 0xFF00FF00 };
+    try conn.adapter.apply(.{ .set_background = .{ .image = .{ .width = 2, .height = 1, .pixels = &sample } } });
+    bytes.clearRetainingCapacity();
+    const scaled = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, scaled);
+    try conn.push(bytes.items);
+    const again = conn.desk orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u32, 0xFFFF00FF), again.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), again.pixels[400]);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(before + 2, conn.adapter.session.undoDepth());
+
+    try conn.adapter.apply(.undo);
+    try conn.adapter.apply(.undo);
+    bytes.clearRetainingCapacity();
+    const cleared = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, cleared);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.desk == null);
+    try std.testing.expect(conn.adapter.session.background == .none);
+    try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+}
+
+fn nodeLowered(conn: *const Conn, node: u32) bool {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == node and item.view.opcode == op_place_bottom and item.view.body.len == 0) return true;
+        index = item.next;
+    }
+    return false;
 }
 
 test "a theme recolors the bar and the list and undo restores them" {
