@@ -457,7 +457,7 @@ test "a script pins, floats, collapses, and moves between workspaces" {
     try std.testing.expect(session.findTitle("Terminal") != null);
     const columns = try writeList(&session, screen, false, std.testing.allocator);
     defer std.testing.allocator.free(columns);
-    try std.testing.expect(std.mem.indexOf(u8, columns, "100 80 400 280") != null);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "100 108 400 252") != null);
     try std.testing.expect(std.mem.indexOf(u8, columns, " 1 Notes\n") != null);
     try std.testing.expect(session.findTitle("Terminal") != null);
 }

@@ -457,8 +457,8 @@ test "a floated window is placed above the tiled windows" {
         \\show 10
         \\use_ssd 10
         \\set_tiled 10 15
-        \\propose_dimensions 11 480 320
-        \\set_position 11 80 60
+        \\propose_dimensions 11 480 292
+        \\set_position 11 80 88
         \\show 11
         \\place_top 11
         \\focus 11

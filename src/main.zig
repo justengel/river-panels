@@ -280,7 +280,7 @@ test "sample script keeps the pinned window and builds both workspaces" {
 
     const columns = try cli.writeList(&session, layout.default_output, false, std.testing.allocator);
     defer std.testing.allocator.free(columns);
-    try std.testing.expect(std.mem.indexOf(u8, columns, "100 80 400 280") != null);
+    try std.testing.expect(std.mem.indexOf(u8, columns, "100 108 400 252") != null);
 
     var notes = false;
     var terminal = false;

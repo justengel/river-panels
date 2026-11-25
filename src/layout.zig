@@ -16,6 +16,17 @@ pub const NodeId = u32;
 pub const WorkspaceId = u32;
 
 pub const bar_thickness: u32 = 28;
+/// Pane ids for a float's own bar sit above every tree node.
+pub const float_bar_bit: NodeId = 0x80000000;
+
+pub fn floatBarPane(id: WindowId) NodeId {
+    return float_bar_bit | @as(NodeId, @truncate(id));
+}
+
+pub fn floatBarWindow(pane: NodeId) ?WindowId {
+    if (pane & float_bar_bit == 0) return null;
+    return pane & ~float_bar_bit;
+}
 pub const max_undo: usize = 64;
 
 pub const Rect = struct {
@@ -84,6 +95,16 @@ pub const Command = union(enum) {
     /// Label the slots of one pane. The focused pane stays put.
     label_pane: struct {
         pane: NodeId,
+        mode: LabelMode,
+    },
+    /// Move the bar of a parentless float. The window stays floating.
+    float_edge: struct {
+        target: Target,
+        edge: TabEdge,
+    },
+    /// Label the bar of a parentless float.
+    float_label: struct {
+        target: Target,
         mode: LabelMode,
     },
     change_name_orientation: NameOrientation,
@@ -166,6 +187,9 @@ const Window = struct {
     pane: ?NodeId,
     place: ?Rect,
     workspace: WorkspaceId,
+    /// Bar of this window while it is a parentless float.
+    chrome_edge: TabEdge = .top,
+    chrome_label: LabelMode = .name,
 };
 
 const Pane = struct {
@@ -348,7 +372,7 @@ pub const Session = struct {
                 }
             }
         }
-        try self.layoutFloats(ws, output, &placements, gpa);
+        try self.layoutFloats(ws, output, &placements, &built, &tabs, gpa);
 
         const tab_storage = try tabs.toOwnedSlice(gpa);
         errdefer gpa.free(tab_storage);
@@ -743,6 +767,8 @@ pub const Session = struct {
                 const node = self.nodes.items[spec.pane] orelse return error.NoFocusedPane;
                 if (node != .pane) return error.NoFocusedPane;
             },
+            .float_edge => |spec| _ = try self.resolve(spec.target),
+            .float_label => |spec| _ = try self.resolve(spec.target),
             .move_to_workspace => |spec| _ = try self.resolve(spec.target),
             .move_to_pane => |spec| {
                 _ = try self.resolve(spec.target);
@@ -778,6 +804,8 @@ pub const Session = struct {
             .change_edge => |edge| try self.cmdChangeEdge(edge),
             .change_label_mode => |mode| self.focusedPane().?.label_mode = mode,
             .label_pane => |spec| self.paneMut(spec.pane).label_mode = spec.mode,
+            .float_edge => |spec| self.atMut(try self.resolve(spec.target)).chrome_edge = spec.edge,
+            .float_label => |spec| self.atMut(try self.resolve(spec.target)).chrome_label = spec.mode,
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
@@ -1591,6 +1619,8 @@ pub const Session = struct {
         ws: Workspace,
         output: Rect,
         placements: *std.ArrayList(Placement),
+        frames: *std.ArrayList(BuiltFrame),
+        tabs: *std.ArrayList(WindowId),
         gpa: std.mem.Allocator,
     ) !void {
         for (self.windows.items) |window| {
@@ -1605,9 +1635,32 @@ pub const Session = struct {
             }
             const visible = self.floatVisible(window, ws.maximized);
             const depth = self.dialogDepth(window.id);
+            var client = rect;
+            // A parentless float keeps a bar. A dialog stays a bare rectangle over its parent.
+            if (window.parent == null and visible and !collapsed) {
+                var present: [4]bool = @splat(false);
+                present[edgeSlot(window.chrome_edge)] = true;
+                const bars = barRects(rect, present);
+                client = bars.content;
+                const tab_start = tabs.items.len;
+                try tabs.append(gpa, window.id);
+                try frames.append(gpa, .{
+                    .pane = floatBarPane(window.id),
+                    .outer = rect,
+                    .content = client,
+                    .bar = bars.rects[edgeSlot(window.chrome_edge)],
+                    .edge = window.chrome_edge,
+                    .label_mode = window.chrome_label,
+                    .name_orientation = .horizontal,
+                    .collapsed = false,
+                    .selected = window.id,
+                    .tab_start = tab_start,
+                    .tab_len = 1,
+                });
+            }
             try placements.append(gpa, .{
                 .window = window.id,
-                .rect = rect,
+                .rect = client,
                 .visible = visible,
                 .floating = true,
                 .z = if (depth > 0) 100 + depth else 10,
@@ -1742,6 +1795,8 @@ pub const Session = struct {
                 .pane = window.pane,
                 .place = window.place,
                 .workspace = window.workspace,
+                .chrome_edge = window.chrome_edge,
+                .chrome_label = window.chrome_label,
             });
         }
         for (self.nodes.items) |slot| {
@@ -2113,6 +2168,52 @@ test "split rule puts the next window in a sibling pane" {
     try std.testing.expectEqual(Rect{ .x = 400, .y = 28, .width = 400, .height = 572 }, terminal.rect);
 }
 
+test "a parentless float keeps its own bar and the tiled bar" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const outer = Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    try session.apply(.{ .place = .{ .target = .{ .title = "Terminal" }, .rect = outer } });
+
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    const tiled = arranged.frame(1).?;
+    try std.testing.expectEqual(TabEdge.top, tiled.edge);
+    try std.testing.expectEqual(@as(usize, 1), tiled.tabs.len);
+    try std.testing.expectEqual(titled(&session, "Firefox"), tiled.tabs[0]);
+
+    var floated: ?PaneFrame = null;
+    for (arranged.frames) |frame| {
+        if (frame.pane == tiled.pane) continue;
+        floated = frame;
+    }
+    const bar = floated orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(TabEdge.top, bar.edge);
+    try std.testing.expectEqual(LabelMode.name, bar.label_mode);
+    try std.testing.expectEqual(Rect{ .x = 80, .y = 60, .width = 480, .height = 28 }, bar.bar);
+    try std.testing.expectEqual(Rect{ .x = 80, .y = 88, .width = 480, .height = 292 }, bar.content);
+    try std.testing.expectEqual(@as(usize, 1), bar.tabs.len);
+    try std.testing.expectEqual(titled(&session, "Terminal"), bar.tabs[0]);
+    const client = arranged.placement(titled(&session, "Terminal")).?;
+    try std.testing.expect(client.floating);
+    try std.testing.expect(client.visible);
+    try std.testing.expectEqual(bar.content, client.rect);
+    const stayed = arranged.placement(titled(&session, "Firefox")).?;
+    try std.testing.expect(!stayed.floating);
+    try std.testing.expectEqual(tiled.content, stayed.rect);
+
+    try session.apply(.{ .new_window = .{ .title = "Save", .parent = .{ .title = "Firefox" } } });
+    var again = try session.arrange(screen, session.gpa);
+    defer again.deinit();
+    const save = again.placement(titled(&session, "Save")).?;
+    try std.testing.expect(save.floating);
+    try std.testing.expectEqual(Rect{ .x = 200, .y = 164, .width = 400, .height = 300 }, save.rect);
+    for (again.frames) |frame| {
+        for (frame.tabs) |tab| try std.testing.expect(tab != titled(&session, "Save"));
+    }
+}
+
 test "float rule stays out of the pane tree" {
     var session = try fresh();
     defer session.deinit();
@@ -2124,7 +2225,8 @@ test "float rule stays out of the pane tree" {
     const firefox = arranged.placement(titled(&session, "Firefox")).?;
     try std.testing.expect(firefox.floating);
     try std.testing.expect(firefox.visible);
-    try std.testing.expectEqual(default_float, firefox.rect);
+    try std.testing.expectEqual(Rect{ .x = 80, .y = 88, .width = 480, .height = 292 }, firefox.rect);
+    try std.testing.expectEqual(Rect{ .x = 80, .y = 60, .width = 480, .height = 28 }, arranged.frames[0].bar);
 }
 
 test "a dialog floats over its parent even when new windows tab" {
@@ -2332,7 +2434,7 @@ test "place drags a tab out to a float and retitle keeps the icon" {
 
     var arranged = try session.arrange(screen, session.gpa);
     defer arranged.deinit();
-    try std.testing.expectEqual(dropped, arranged.placement(titled(&session, "Terminal")).?.rect);
+    try std.testing.expectEqual(Rect{ .x = 40, .y = 78, .width = 300, .height = 172 }, arranged.placement(titled(&session, "Terminal")).?.rect);
     try std.testing.expect(arranged.placement(titled(&session, "Terminal")).?.floating);
 
     try session.apply(.{ .retitle = .{ .target = .{ .title = "Firefox" }, .title = "Browser" } });
