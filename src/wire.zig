@@ -163,6 +163,9 @@ const EdgeList = struct {
     pane: u32,
     edge: [8]u8 = @splat(0),
     edge_len: u8 = 0,
+    /// The tab under the pointer when the list opened.
+    name: [64]u8 = @splat(0),
+    name_len: u8 = 0,
     /// The pane was collapsed when the list opened, so the last row says expand.
     collapsed: bool = false,
     /// The selected window is a flyout, so that row says dock.
@@ -624,7 +627,7 @@ pub const Conn = struct {
     fn openList(self: *Conn) void {
         const point = self.pointerGlobal() orelse return;
         const bar = self.barAt(point) orelse return;
-        if (self.slotAt(point) == null) return;
+        const hit = self.slotAt(point) orelse return;
         const output = self.adapter.output orelse return;
         if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
         const pane = bar.pane;
@@ -638,6 +641,8 @@ pub const Conn = struct {
         list.pane = pane;
         list.edge_len = edge_len;
         @memcpy(list.edge[0..edge_len], edge[0..edge_len]);
+        list.name_len = hit.name_len;
+        @memcpy(list.name[0..hit.name_len], hit.name[0..hit.name_len]);
         list.row_x = anchor.x;
         list.row_y = anchor.y;
         list.width = output.width;
@@ -660,37 +665,12 @@ pub const Conn = struct {
             self.markDirty();
             return;
         }
-        const pane = list.pane;
-        var from: [8]u8 = @splat(0);
-        const from_len: usize = list.edge_len;
-        @memcpy(from[0..from_len], list.edge[0..from_len]);
-        const output = self.adapter.output orelse {
-            self.closeList();
-            return;
-        };
-        var ids: [16]layout.WindowId = undefined;
-        var count: usize = 0;
-        if (self.adapter.session.arrange(output, self.gpa)) |arranged_value| {
-            var arranged = arranged_value;
-            defer arranged.deinit();
-            for (arranged.frames) |frame| {
-                if (frame.pane != pane) continue;
-                if (!std.mem.eql(u8, @tagName(frame.edge), from[0..from_len])) continue;
-                for (frame.tabs) |tab| {
-                    if (count < ids.len) {
-                        ids[count] = tab;
-                        count += 1;
-                    }
-                }
-            }
-        } else |_| {}
-        const focused = self.adapter.session.focusedId();
+        var name: [64]u8 = @splat(0);
+        const name_len = list.name_len;
+        @memcpy(name[0..name_len], list.name[0..name_len]);
         self.closeList();
-        var index: usize = 0;
-        while (index < count) : (index += 1) {
-            self.adapter.apply(.{ .place_tab = .{ .target = .{ .id = ids[index] }, .edge = edge } }) catch {};
-        }
-        if (focused) |id| self.adapter.apply(.{ .focus = .{ .id = id } }) catch {};
+        if (name_len == 0) return;
+        self.adapter.apply(.{ .place_tab = .{ .target = .{ .title = name[0..name_len] }, .edge = edge } }) catch {};
         self.markDirty();
     }
 
@@ -2904,43 +2884,52 @@ test "a right-click lists the four edges and a choice places that bar" {
     const output = conn.adapter.output orelse return error.TestExpectedEqual;
     var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer arranged.deinit();
-    try std.testing.expectEqual(@as(usize, 1), arranged.frames.len);
-    const frame = arranged.frames[0];
-    try std.testing.expectEqual(layout.TabEdge.left, frame.edge);
-    try std.testing.expectEqual(@as(usize, 2), frame.tabs.len);
-    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(frame.tabs[0]).?);
-    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(frame.tabs[1]).?);
-    const content = layout.Rect{ .x = 28, .y = 0, .width = 772, .height = 600 };
-    try std.testing.expectEqual(content, frame.content);
-    const shown = arranged.placement(frame.tabs[1]).?;
-    const hidden = arranged.placement(frame.tabs[0]).?;
-    try std.testing.expect(shown.visible);
-    try std.testing.expect(!hidden.visible);
-    try std.testing.expectEqual(content, shown.rect);
-    try std.testing.expectEqual(content, hidden.rect);
+    // The pressed slot is Firefox. Terminal stays on the top bar.
+    var top: ?layout.PaneFrame = null;
+    var side: ?layout.PaneFrame = null;
+    for (arranged.frames) |frame| {
+        if (frame.edge == .top) top = frame;
+        if (frame.edge == .left) side = frame;
+    }
+    const content = layout.Rect{ .x = 28, .y = 28, .width = 772, .height = 572 };
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 28 }, top.?.bar);
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 28, .height = 572 }, side.?.bar);
+    try std.testing.expectEqual(content, top.?.content);
+    try std.testing.expectEqual(content, side.?.content);
+    try std.testing.expectEqual(@as(usize, 1), top.?.tabs.len);
+    try std.testing.expectEqual(@as(usize, 1), side.?.tabs.len);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(top.?.tabs[0]).?);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(side.?.tabs[0]).?);
+    try std.testing.expectEqual(content, arranged.placement(side.?.tabs[0]).?.rect);
     const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused).?);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
 
     bytes.clearRetainingCapacity();
     const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, again);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(usize, 1), conn.bars.items.len);
-    const left = &conn.bars.items[0];
-    try std.testing.expectEqualStrings("left", left.edge[0..left.edge_len]);
+    var top_bar: ?*const Bar = null;
+    for (conn.bars.items) |*bar| {
+        if (std.mem.eql(u8, bar.edge[0..bar.edge_len], "top")) top_bar = bar;
+    }
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, left.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, top_bar.?.surface, 8, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
     const next = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(next).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(next).?);
     var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer stayed.deinit();
-    try std.testing.expectEqual(@as(usize, 1), stayed.frames.len);
-    try std.testing.expectEqual(layout.TabEdge.left, stayed.frames[0].edge);
-    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(stayed.frames[0].tabs[0]).?);
-    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(stayed.frames[0].tabs[1]).?);
+    var stayed_top: ?layout.PaneFrame = null;
+    var stayed_side: ?layout.PaneFrame = null;
+    for (stayed.frames) |frame| {
+        if (frame.edge == .top) stayed_top = frame;
+        if (frame.edge == .left) stayed_side = frame;
+    }
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(stayed_top.?.tabs[0]).?);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(stayed_side.?.tabs[0]).?);
+    try std.testing.expectEqual(content, stayed_top.?.content);
 }
 
 test "a click outside the edge list closes it" {
