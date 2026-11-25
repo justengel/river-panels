@@ -145,10 +145,22 @@ const Drag = struct {
     ratio_bps: u16 = 5000,
     ratio_axis: layout.SplitAxis = .horizontal,
     ratio_bounds: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+    /// An outer edge of a parentless float. Motion resizes; the bar still moves.
+    resize_window: ?layout.WindowId = null,
+    resize_side: layout.TabEdge = .right,
+    resize_home: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+};
+
+const GripKind = union(enum) {
+    split: layout.NodeId,
+    edge: struct {
+        window: layout.WindowId,
+        side: layout.TabEdge,
+    },
 };
 
 const Grip = struct {
-    split: layout.NodeId,
+    kind: GripKind,
     surface: u32,
     shell: u32,
     node: u32,
@@ -511,7 +523,7 @@ pub const Conn = struct {
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
                 if (self.drag) |drag| {
-                    if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) self.shiftFloat(drag);
+                    if (drag.resize_window != null) self.shiftResize(drag) else if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) self.shiftFloat(drag);
                 }
                 if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
@@ -585,7 +597,10 @@ pub const Conn = struct {
         }
         if (button != btn_left) return;
         if (self.gripBySurface(self.pointer_surface)) |grip| {
-            self.beginRatio(grip);
+            switch (grip.kind) {
+                .split => self.beginRatio(grip),
+                .edge => self.beginResize(grip),
+            }
             return;
         }
         if (self.list != null) {
@@ -1112,12 +1127,16 @@ pub const Conn = struct {
     }
 
     fn beginRatio(self: *Conn, grip: *const Grip) void {
+        const split = switch (grip.kind) {
+            .split => |node| node,
+            .edge => return,
+        };
         const output = self.adapter.output orelse return;
         const found = self.adapter.session.seams(output, self.gpa) catch return;
         defer self.gpa.free(found);
         var hit: ?layout.Seam = null;
         for (found) |seam| {
-            if (seam.node == grip.split) hit = seam;
+            if (seam.node == split) hit = seam;
         }
         const seam = hit orelse return;
         var bounds = seam.bounds;
@@ -1128,7 +1147,7 @@ pub const Conn = struct {
             .origin_y = grip.y,
             .press_x = self.pointer_x,
             .press_y = self.pointer_y,
-            .ratio_node = grip.split,
+            .ratio_node = split,
             .ratio_bps = seam.ratio_bps,
             .ratio_axis = seam.axis,
             .ratio_bounds = bounds,
@@ -1152,9 +1171,52 @@ pub const Conn = struct {
         self.markDirty();
     }
 
+    fn beginResize(self: *Conn, grip: *const Grip) void {
+        const edge = switch (grip.kind) {
+            .edge => |item| item,
+            .split => return,
+        };
+        const output = self.adapter.output orelse return;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return;
+        defer arranged.deinit();
+        const frame = arranged.frame(layout.floatBarPane(edge.window)) orelse return;
+        self.drag = .{
+            .origin_x = grip.x,
+            .origin_y = grip.y,
+            .press_x = self.pointer_x,
+            .press_y = self.pointer_y,
+            .resize_window = edge.window,
+            .resize_side = edge.side,
+            .resize_home = frame.outer,
+        };
+    }
+
+    fn shiftResize(self: *Conn, drag: Drag) void {
+        const id = drag.resize_window orelse return;
+        const dx = self.pointer_x - drag.press_x;
+        const dy = self.pointer_y - drag.press_y;
+        self.adapter.session.movePlace(id, resizedRect(drag.resize_home, drag.resize_side, dx, dy));
+        self.markDirty();
+    }
+
+    fn releaseResize(self: *Conn, drag: Drag) void {
+        const id = drag.resize_window orelse return;
+        if (self.pointer_x == drag.press_x and self.pointer_y == drag.press_y) return;
+        const dx = self.pointer_x - drag.press_x;
+        const dy = self.pointer_y - drag.press_y;
+        const next = resizedRect(drag.resize_home, drag.resize_side, dx, dy);
+        self.adapter.session.movePlace(id, drag.resize_home);
+        self.adapter.apply(.{ .place = .{ .target = .{ .id = id }, .rect = next } }) catch {};
+        self.markDirty();
+    }
+
     fn releaseTab(self: *Conn) void {
         const drag = self.drag orelse return;
         self.drag = null;
+        if (drag.resize_window != null) {
+            self.releaseResize(drag);
+            return;
+        }
         if (drag.ratio_node != null) {
             self.releaseRatio(drag);
             return;
@@ -1604,31 +1666,64 @@ pub const Conn = struct {
         for (self.grips.items) |*grip| grip.seen = false;
         for (found) |seam| {
             const area = gripArea(seam, self.adapter.origin_x, self.adapter.origin_y) orelse continue;
-            const grip = try self.gripFor(seam.node);
-            grip.seen = true;
-            const held = if (self.drag) |drag| drag.ratio_node == seam.node else false;
-            if (held) continue;
-            const moved = grip.x != area.x or grip.y != area.y or !grip.placed;
-            grip.x = area.x;
-            grip.y = area.y;
-            if (moved) {
-                const at = try begin(&self.out, self.gpa, grip.node, op_set_position);
-                try putI32(&self.out, self.gpa, area.x);
-                try putI32(&self.out, self.gpa, area.y);
-                end(&self.out, at);
-                grip.placed = true;
+            try self.showGrip(.{ .split = seam.node }, area);
+        }
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch {
+            try self.dropUnseenGrips();
+            return;
+        };
+        defer arranged.deinit();
+        for (arranged.frames) |frame| {
+            const id = layout.floatBarWindow(frame.pane) orelse continue;
+            const sides = [_]layout.TabEdge{ .left, .right, .top, .bottom };
+            for (sides) |side| {
+                const local = edgeArea(frame.outer, side, frame.edge) orelse continue;
+                try self.showGrip(.{ .edge = .{ .window = id, .side = side } }, .{
+                    .x = local.x + self.adapter.origin_x,
+                    .y = local.y + self.adapter.origin_y,
+                    .width = local.width,
+                    .height = local.height,
+                });
             }
-            if (grip.width == area.width and grip.height == area.height and grip.pixels.len != 0) {
-                const raised = try begin(&self.out, self.gpa, grip.node, op_place_top);
-                end(&self.out, raised);
-                continue;
-            }
-            const painted = try self.gpa.alloc(u32, area.width * area.height);
-            @memset(painted, color_idle);
-            try self.commitGrip(grip, area.width, area.height, painted);
+        }
+        try self.dropUnseenGrips();
+    }
+
+    fn showGrip(self: *Conn, kind: GripKind, area: layout.Rect) !void {
+        const grip = try self.gripFor(kind);
+        grip.seen = true;
+        if (self.gripHeld(kind)) return;
+        const moved = grip.x != area.x or grip.y != area.y or !grip.placed;
+        grip.x = area.x;
+        grip.y = area.y;
+        if (moved) {
+            const at = try begin(&self.out, self.gpa, grip.node, op_set_position);
+            try putI32(&self.out, self.gpa, area.x);
+            try putI32(&self.out, self.gpa, area.y);
+            end(&self.out, at);
+            grip.placed = true;
+        }
+        if (grip.width == area.width and grip.height == area.height and grip.pixels.len != 0) {
             const raised = try begin(&self.out, self.gpa, grip.node, op_place_top);
             end(&self.out, raised);
+            return;
         }
+        const painted = try self.gpa.alloc(u32, area.width * area.height);
+        @memset(painted, color_idle);
+        try self.commitGrip(grip, area.width, area.height, painted);
+        const raised = try begin(&self.out, self.gpa, grip.node, op_place_top);
+        end(&self.out, raised);
+    }
+
+    fn gripHeld(self: *const Conn, kind: GripKind) bool {
+        const drag = self.drag orelse return false;
+        return switch (kind) {
+            .split => |node| drag.ratio_node == node,
+            .edge => |edge| drag.resize_window == edge.window and drag.resize_side == edge.side,
+        };
+    }
+
+    fn dropUnseenGrips(self: *Conn) !void {
         var index: usize = 0;
         while (index < self.grips.items.len) {
             if (self.grips.items[index].seen) {
@@ -1644,8 +1739,8 @@ pub const Conn = struct {
         }
     }
 
-    fn gripFor(self: *Conn, split: layout.NodeId) !*Grip {
-        for (self.grips.items) |*grip| if (grip.split == split) return grip;
+    fn gripFor(self: *Conn, kind: GripKind) !*Grip {
+        for (self.grips.items) |*grip| if (std.meta.eql(grip.kind, kind)) return grip;
         const surface = self.allocId();
         const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
         try putU32(&self.out, self.gpa, surface);
@@ -1660,7 +1755,7 @@ pub const Conn = struct {
         try putU32(&self.out, self.gpa, node);
         end(&self.out, got);
         try self.grips.append(self.gpa, .{
-            .split = split,
+            .kind = kind,
             .surface = surface,
             .shell = shell,
             .node = node,
@@ -3802,6 +3897,90 @@ test "dragging a float bar moves that window and leaves the tiled bar" {
     try std.testing.expectEqual(firefox, tabbed.frame(1).?.tabs[1]);
 }
 
+test "dragging a float edge resizes it and a short click does not" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const terminal = titledId(&conn, "Terminal");
+    const firefox = titledId(&conn, "Firefox");
+    const home = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    const tiled_bar = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 28 };
+    var right: ?Grip = null;
+    for (conn.grips.items) |grip| {
+        switch (grip.kind) {
+            .edge => |edge| if (edge.side == .right and edge.window == terminal) {
+                right = grip;
+            },
+            .split => {},
+        }
+    }
+    const grip = right orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i32, 554), grip.x);
+    try std.testing.expectEqual(@as(i32, 88), grip.y);
+    try std.testing.expectEqual(@as(u32, 6), grip.width);
+
+    const before = conn.adapter.session.undoDepth();
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, grip.surface, 3, 40);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer stayed.deinit();
+    try std.testing.expectEqual(home, stayed.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
+    try std.testing.expectEqual(tiled_bar, stayed.frame(1).?.bar);
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 83, 40);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var grown = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer grown.deinit();
+    const outer = layout.Rect{ .x = 80, .y = 60, .width = 560, .height = 320 };
+    const frame = grown.frame(layout.floatBarPane(terminal)).?;
+    try std.testing.expectEqual(outer, frame.outer);
+    try std.testing.expectEqual(layout.Rect{ .x = 80, .y = 60, .width = 560, .height = 28 }, frame.bar);
+    try std.testing.expect(grown.placement(terminal).?.floating);
+    try std.testing.expect(grown.placement(firefox).?.visible);
+    try std.testing.expect(!grown.placement(firefox).?.floating);
+    try std.testing.expectEqual(tiled_bar, grown.frame(1).?.bar);
+    try std.testing.expectEqual(before + 1, conn.adapter.session.undoDepth());
+
+    try conn.adapter.apply(.undo);
+    var restored = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer restored.deinit();
+    try std.testing.expectEqual(home, restored.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
+}
+
 fn pixelOf(bar: *const Bar, x: u32, y: u32) u32 {
     return bar.pixels[y * bar.width + x];
 }
@@ -4168,6 +4347,73 @@ fn gripArea(seam: layout.Seam, origin_x: i32, origin_y: i32) ?layout.Rect {
         .width = seam.bounds.width,
         .height = grip_thickness,
     };
+}
+
+fn edgeArea(outer: layout.Rect, side: layout.TabEdge, bar: layout.TabEdge) ?layout.Rect {
+    if (side == bar) return null;
+    const thick: i32 = @intCast(grip_thickness);
+    const bar_px: i32 = @intCast(layout.bar_thickness);
+    const x = outer.x;
+    const y = outer.y;
+    const w: i32 = @intCast(outer.width);
+    const h: i32 = @intCast(outer.height);
+    if (w <= thick or h <= thick) return null;
+    switch (side) {
+        .left, .right => {
+            var top = y;
+            var height = h;
+            if (bar == .top) {
+                top += bar_px;
+                height -= bar_px;
+            }
+            if (bar == .bottom) height -= bar_px;
+            if (height <= thick) return null;
+            const left: i32 = if (side == .left) x else x + w - thick;
+            return .{ .x = left, .y = top, .width = grip_thickness, .height = @intCast(height) };
+        },
+        .top, .bottom => {
+            var left = x;
+            var width = w;
+            if (bar == .left) {
+                left += bar_px;
+                width -= bar_px;
+            }
+            if (bar == .right) width -= bar_px;
+            if (width <= thick) return null;
+            const top: i32 = if (side == .top) y else y + h - thick;
+            return .{ .x = left, .y = top, .width = @intCast(width), .height = grip_thickness };
+        },
+    }
+}
+
+fn resizedRect(home: layout.Rect, side: layout.TabEdge, dx: i32, dy: i32) layout.Rect {
+    const min_w: i32 = 120;
+    const min_h: i32 = 80;
+    var x = home.x;
+    var y = home.y;
+    var w: i32 = @intCast(home.width);
+    var h: i32 = @intCast(home.height);
+    switch (side) {
+        .left => {
+            x = home.x + dx;
+            w = @as(i32, @intCast(home.width)) - dx;
+        },
+        .right => w = @as(i32, @intCast(home.width)) + dx,
+        .top => {
+            y = home.y + dy;
+            h = @as(i32, @intCast(home.height)) - dy;
+        },
+        .bottom => h = @as(i32, @intCast(home.height)) + dy,
+    }
+    if (w < min_w) {
+        if (side == .left) x = home.x + @as(i32, @intCast(home.width)) - min_w;
+        w = min_w;
+    }
+    if (h < min_h) {
+        if (side == .top) y = home.y + @as(i32, @intCast(home.height)) - min_h;
+        h = min_h;
+    }
+    return .{ .x = x, .y = y, .width = @intCast(w), .height = @intCast(h) };
 }
 
 test "dragging a split boundary sets the ratio and a short click does not" {
