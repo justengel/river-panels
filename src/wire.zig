@@ -1343,7 +1343,10 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec) ![]u32 {
 }
 
 fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32) void {
-    const stacked = std.mem.eql(u8, spec.label[0..spec.label_len], "vertical-text") or
+    const edge = spec.edge[0..spec.edge_len];
+    const side = std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right");
+    const stacked = side or
+        std.mem.eql(u8, spec.label[0..spec.label_len], "vertical-text") or
         std.mem.eql(u8, spec.orient[0..spec.orient_len], "vertical");
     const local_x = slot.x - spec.x;
     const local_y = slot.y - spec.y;
@@ -2349,6 +2352,60 @@ test "a name label paints the title into the tab slot" {
     try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
     try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(406, 11).?);
     try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 11).?);
+}
+
+test "a left or right bar draws each title down its slot" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try conn.adapter.session.apply(.{ .change_edge = .left });
+
+    bytes.clearRetainingCapacity();
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    try std.testing.expectEqual(@as(usize, 1), arranged.frames.len);
+    try std.testing.expectEqual(layout.TabEdge.left, arranged.frames[0].edge);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(arranged.frames[0].tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(arranged.frames[0].tabs[1]).?);
+
+    // F is the first glyph, centered in the 28px strip and at the top of the slot.
+    // The last letter of Firefox is below it, still inside the strip.
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(11, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(17, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(11, 52).?);
+    // Terminal is the selected lower slot. T starts at the top of that slot.
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(11, 304).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(17, 304).?);
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(11, 360).?);
+
+    try conn.adapter.session.apply(.{ .change_edge = .right });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(11, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(17, 4).?);
+
+    try conn.adapter.session.apply(.{ .change_edge = .top });
+    bytes.clearRetainingCapacity();
+    const top = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, top);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(11, 4).?);
 }
 
 test "vertical text stacks the title down the tab" {
