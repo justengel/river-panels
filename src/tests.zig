@@ -24,7 +24,7 @@ test "two outputs share one workspace list and a window tiles on the output it i
         try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, spot.rect);
         const listed = try cli.writeOutputs(&alone, false, std.testing.allocator);
         defer std.testing.allocator.free(listed);
-        try std.testing.expectEqualStrings("id width height panels\n1 800 600 1\n", listed);
+        try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 1\n", listed);
     }
 
     var session = try layout.Session.init(std.testing.allocator);
@@ -45,11 +45,11 @@ test "two outputs share one workspace list and a window tiles on the output it i
 
     const columns = try cli.writeOutputs(&session, false, std.testing.allocator);
     defer std.testing.allocator.free(columns);
-    try std.testing.expectEqualStrings("id width height panels\n1 800 600 1\n2 1280 720 0\n", columns);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 1\n2 1280 720 1 0\n", columns);
     const json = try cli.writeOutputs(&session, true, std.testing.allocator);
     defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "{\"id\":1,\"width\":800,\"height\":600,\"panels\":1}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "{\"id\":2,\"width\":1280,\"height\":720,\"panels\":0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "{\"id\":1,\"width\":800,\"height\":600,\"factor\":1,\"panels\":1}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "{\"id\":2,\"width\":1280,\"height\":720,\"factor\":1,\"panels\":0}") != null);
 
     const parsed = try cli.parseLine("panel move --output 2", &buf);
     try std.testing.expectEqual(@as(u32, 2), parsed.layout.move_to_output.output);
@@ -67,7 +67,7 @@ test "two outputs share one workspace list and a window tiles on the output it i
 
     const moved = try cli.writeOutputs(&session, false, std.testing.allocator);
     defer std.testing.allocator.free(moved);
-    try std.testing.expectEqualStrings("id width height panels\n1 800 600 0\n2 1280 720 1\n", moved);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 0\n2 1280 720 1 1\n", moved);
 
     try std.testing.expectError(error.UnknownOutput, apply(&session, "panel move --output 9"));
     const refused = try cli.writeOutputs(&session, false, std.testing.allocator);
@@ -82,7 +82,7 @@ test "two outputs share one workspace list and a window tiles on the output it i
     try apply(&session, "undo");
     const undone = try cli.writeOutputs(&session, false, std.testing.allocator);
     defer std.testing.allocator.free(undone);
-    try std.testing.expectEqualStrings("id width height panels\n1 800 600 1\n2 1280 720 0\n", undone);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 1\n2 1280 720 1 0\n", undone);
     var back = try session.arrangeOutput(1, std.testing.allocator);
     defer back.deinit();
     const restored = back.placement(firefox).?;
@@ -99,7 +99,7 @@ test "two outputs share one workspace list and a window tiles on the output it i
     if (hidden.placement(firefox)) |spot| try std.testing.expect(!spot.visible);
     const still = try cli.writeOutputs(&session, false, std.testing.allocator);
     defer std.testing.allocator.free(still);
-    try std.testing.expectEqualStrings("id width height panels\n1 800 600 1\n2 1280 720 0\n", still);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 1\n2 1280 720 1 0\n", still);
     const desks_after = try cli.writeWorkspaces(&session, false, std.testing.allocator);
     defer std.testing.allocator.free(desks_after);
     try std.testing.expect(std.mem.startsWith(u8, desks_after, "id current panels\n"));
@@ -110,8 +110,97 @@ test "two outputs share one workspace list and a window tiles on the output it i
     try session.noteOutput(3, 640, 480);
     const empty = try cli.writeOutputs(&session, false, std.testing.allocator);
     defer std.testing.allocator.free(empty);
-    try std.testing.expect(std.mem.indexOf(u8, empty, "3 640 480 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, empty, "1 800 600 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "3 640 480 1 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "1 800 600 1 1\n") != null);
+}
+
+test "output scale lays a monitor out in logical pixels and one undo restores the factor" {
+    const layout = @import("layout.zig");
+    const cli = @import("cli.zig");
+    const chrome = @import("chrome.zig");
+
+    // river-window-management-v1 does not report a scale, so the factor starts at 1.
+    // One output at that factor keeps today's content rectangle.
+    var alone = try layout.Session.init(std.testing.allocator);
+    defer alone.deinit();
+    try alone.noteOutput(1, 800, 600);
+    try apply(&alone, "panel add --name Solo");
+    var today = try alone.arrangeOutput(1, std.testing.allocator);
+    defer today.deinit();
+    const solo = alone.findTitle("Solo").?;
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, today.placement(solo).?.rect);
+    const one = try cli.writeOutputs(&alone, false, std.testing.allocator);
+    defer std.testing.allocator.free(one);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 1\n", one);
+    const one_shell = try chrome.writeOutputShell(&alone, 1, std.testing.allocator);
+    defer std.testing.allocator.free(one_shell);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 800 28 name horizontal
+        \\tab 1 top 0 0 0 800 28 1 Solo
+        \\content 1 0 28 800 572
+        \\
+    , one_shell);
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try session.noteOutput(1, 800, 600);
+    try session.noteOutput(2, 1280, 720);
+    try apply(&session, "panel add --name Firefox");
+    try apply(&session, "panel move --output 2");
+    const firefox = session.findTitle("Firefox").?;
+
+    var physical = try session.arrangeOutput(2, std.testing.allocator);
+    defer physical.deinit();
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 1280, .height = 692 }, physical.placement(firefox).?.rect);
+
+    var buf: [64]u8 = undefined;
+    const parsed = try cli.parseLine("output scale --id 2 --factor 2", &buf);
+    try std.testing.expectEqual(@as(u32, 2), parsed.layout.set_output_factor.output);
+    try std.testing.expectEqual(@as(u32, 2), parsed.layout.set_output_factor.factor);
+    try apply(&session, "output scale --id 2 --factor 2");
+
+    var logical = try session.arrangeOutput(2, std.testing.allocator);
+    defer logical.deinit();
+    const tiled = logical.placement(firefox).?;
+    try std.testing.expect(tiled.visible);
+    try std.testing.expect(!tiled.floating);
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 640, .height = 332 }, tiled.rect);
+    var other = try session.arrangeOutput(1, std.testing.allocator);
+    defer other.deinit();
+    try std.testing.expect(other.placement(firefox) == null or !other.placement(firefox).?.visible);
+
+    const shell = try chrome.writeOutputShell(&session, 2, std.testing.allocator);
+    defer std.testing.allocator.free(shell);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 640 28 name horizontal
+        \\tab 1 top 0 0 0 640 28 1 Firefox
+        \\content 1 0 28 640 332
+        \\
+    , shell);
+
+    const listed = try cli.writeOutputs(&session, false, std.testing.allocator);
+    defer std.testing.allocator.free(listed);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 0\n2 1280 720 2 1\n", listed);
+    const json = try cli.writeOutputs(&session, true, std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "{\"id\":2,\"width\":1280,\"height\":720,\"factor\":2,\"panels\":1}") != null);
+
+    try std.testing.expectError(error.BadFlag, apply(&session, "output scale --id 2 --factor 0"));
+    try std.testing.expectError(error.UnknownOutput, apply(&session, "output scale --id 9 --factor 3"));
+    const kept = try cli.writeOutputs(&session, false, std.testing.allocator);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(listed, kept);
+
+    try apply(&session, "undo");
+    const restored = try cli.writeOutputs(&session, false, std.testing.allocator);
+    defer std.testing.allocator.free(restored);
+    try std.testing.expectEqualStrings("id width height factor panels\n1 800 600 1 0\n2 1280 720 1 1\n", restored);
+    var back = try session.arrangeOutput(2, std.testing.allocator);
+    defer back.deinit();
+    try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 1280, .height = 692 }, back.placement(firefox).?.rect);
+    const bar = try chrome.writeOutputShell(&session, 2, std.testing.allocator);
+    defer std.testing.allocator.free(bar);
+    try std.testing.expect(std.mem.indexOf(u8, bar, "shell 1 top 0 0 1280 28 name horizontal\n") != null);
 }
 
 fn apply(session: *@import("layout.zig").Session, line: []const u8) !void {

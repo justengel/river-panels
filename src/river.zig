@@ -206,7 +206,12 @@ pub const Adapter = struct {
         }
         const views = try self.gpa.alloc(OutputView, 1);
         errdefer self.gpa.free(views);
-        const output = self.output orelse layout.default_output;
+        var output = self.output orelse layout.default_output;
+        if (self.session.outputLen() == 1) {
+            const info = self.session.outputInfo(0);
+            output.width = info.logicalWidth();
+            output.height = info.logicalHeight();
+        }
         views[0] = .{
             .arranged = try self.session.arrange(output, self.gpa),
             .x = self.origin_x,

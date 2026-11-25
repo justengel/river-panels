@@ -257,6 +257,15 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             try only(toks[2..], &.{ "json" });
             return .{ .list = .{ .outputs = true, .json = boolean(toks[2..], "json") } };
         }
+        if (eql(toks[1], "scale")) {
+            try only(toks[2..], &.{ "id", "factor" });
+            const factor = try number(try required(toks[2..], "factor"));
+            if (factor == 0) return error.BadFlag;
+            return .{ .layout = .{ .set_output_factor = .{
+                .output = try number(try required(toks[2..], "id")),
+                .factor = factor,
+            } } };
+        }
         return error.BadCommand;
     }
     if (eql(toks[0], "workspace")) {

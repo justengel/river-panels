@@ -23,6 +23,16 @@ pub const OutputInfo = struct {
     y: i32 = 0,
     width: u32,
     height: u32,
+    /// Layout divides the physical size by this. The protocol reports no scale, so it starts at 1.
+    factor: u32 = 1,
+
+    pub fn logicalWidth(self: OutputInfo) u32 {
+        return self.width / @max(self.factor, 1);
+    }
+
+    pub fn logicalHeight(self: OutputInfo) u32 {
+        return self.height / @max(self.factor, 1);
+    }
 };
 
 pub const bar_thickness: u32 = 28;
@@ -191,6 +201,11 @@ pub const Command = union(enum) {
     move_to_output: struct {
         target: Target,
         output: OutputId,
+    },
+    /// Override one output's factor. Layout then uses physical size divided by it.
+    set_output_factor: struct {
+        output: OutputId,
+        factor: u32,
     },
     /// Move one window into the focused pane. Split still opens an empty sibling.
     /// `at` is the slot the window takes. Null appends.
@@ -382,6 +397,11 @@ const Workspace = struct {
     maximized: ?WindowId = null,
 };
 
+const OutputFactor = struct {
+    id: OutputId,
+    factor: u32,
+};
+
 const Snapshot = struct {
     windows: std.ArrayList(Window),
     nodes: std.ArrayList(?Node),
@@ -393,6 +413,7 @@ const Snapshot = struct {
     theme: Theme,
     background: DeskBackground,
     background_path: ?[]u8 = null,
+    factors: []OutputFactor,
 };
 
 const ParentSlot = enum { first, second };
@@ -621,7 +642,7 @@ pub const Session = struct {
     pub fn apply(self: *Session, cmd: Command) !void {
         if (cmd == .undo) return self.undo();
         try self.preflight(cmd);
-        if (self.sameOutput(cmd)) return;
+        if (self.sameOutput(cmd) or self.sameFactor(cmd)) return;
         try self.undo_stack.ensureUnusedCapacity(self.gpa, 1);
         const snap = try self.snapshot();
         self.applyLive(cmd) catch |err| {
@@ -706,6 +727,12 @@ pub const Session = struct {
         const id = self.resolve(cmd.move_to_output.target) catch return false;
         const window = self.at(id) orelse return false;
         return self.outputOf(window) == cmd.move_to_output.output;
+    }
+
+    fn sameFactor(self: *const Session, cmd: Command) bool {
+        if (cmd != .set_output_factor) return false;
+        const index = self.outputIndex(cmd.set_output_factor.output) orelse return false;
+        return self.outputs.items[index].factor == cmd.set_output_factor.factor;
     }
 
     pub fn isVisiting(self: *const Session, id: WindowId) bool {
@@ -864,7 +891,7 @@ pub const Session = struct {
     /// Tile the focused workspace on one monitor. With two or more monitors, only that monitor's windows are included.
     pub fn arrangeOutput(self: *const Session, id: OutputId, gpa: std.mem.Allocator) !Arrangement {
         const found = self.outputs.items[self.outputIndex(id) orelse return error.UnknownOutput];
-        const rect = Rect{ .x = 0, .y = 0, .width = found.width, .height = found.height };
+        const rect = Rect{ .x = 0, .y = 0, .width = found.logicalWidth(), .height = found.logicalHeight() };
         const limit: ?OutputId = if (self.outputs.items.len >= 2) id else null;
         return self.arrangeLimited(self.focused_workspace, rect, limit, gpa);
     }
@@ -1106,7 +1133,7 @@ pub const Session = struct {
         for (self.workspaces.items, 0..) |_, index| {
             if (self.outputs.items.len >= 2) {
                 for (self.outputs.items) |desk| {
-                    const rect = Rect{ .x = 0, .y = 0, .width = desk.width, .height = desk.height };
+                    const rect = Rect{ .x = 0, .y = 0, .width = desk.logicalWidth(), .height = desk.logicalHeight() };
                     var arranged = try self.arrangeLimited(index, rect, desk.id, gpa);
                     defer arranged.deinit();
                     for (arranged.placements) |item| {
@@ -1269,21 +1296,22 @@ pub const Session = struct {
         if (json) {
             try writer.writeByte('[');
         } else {
-            try writer.writeAll("id width height panels\n");
+            try writer.writeAll("id width height factor panels\n");
         }
         for (order, 0..) |index, row| {
             const output = self.outputs.items[index];
             const panels = self.panelsOn(output.id);
             if (json) {
                 if (row != 0) try writer.writeByte(',');
-                try writer.print("{{\"id\":{},\"width\":{},\"height\":{},\"panels\":{}}}", .{
+                try writer.print("{{\"id\":{},\"width\":{},\"height\":{},\"factor\":{},\"panels\":{}}}", .{
                     output.id,
                     output.width,
                     output.height,
+                    output.factor,
                     panels,
                 });
             } else {
-                try writer.print("{} {} {} {}\n", .{ output.id, output.width, output.height, panels });
+                try writer.print("{} {} {} {} {}\n", .{ output.id, output.width, output.height, output.factor, panels });
             }
         }
         if (json) try writer.writeAll("]\n");
@@ -1377,6 +1405,10 @@ pub const Session = struct {
                 _ = try self.resolve(spec.target);
                 if (self.outputIndex(spec.output) == null) return error.UnknownOutput;
             },
+            .set_output_factor => |spec| {
+                if (spec.factor == 0) return error.BadFactor;
+                if (self.outputIndex(spec.output) == null) return error.UnknownOutput;
+            },
             .visit => |target| {
                 const id = try self.resolve(target);
                 if (self.at(id).?.home != null) return error.Visiting;
@@ -1457,6 +1489,10 @@ pub const Session = struct {
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
             .move_to_output => |spec| self.cmdMoveOutput(try self.resolve(spec.target), spec.output),
+            .set_output_factor => |spec| {
+                const index = self.outputIndex(spec.output) orelse return error.UnknownOutput;
+                self.outputs.items[index].factor = spec.factor;
+            },
             .visit => |target| try self.cmdVisit(try self.resolve(target)),
             .visit_end => |target| try self.cmdVisitEnd(try self.resolve(target)),
             .flyout => |target| self.cmdFlyout(try self.resolve(target)),
@@ -2654,6 +2690,11 @@ pub const Session = struct {
         }
         const background_path = if (self.background_path) |path| try self.gpa.dupe(u8, path) else null;
         errdefer if (background_path) |path| self.gpa.free(path);
+        const factors = try self.gpa.alloc(OutputFactor, self.outputs.items.len);
+        errdefer self.gpa.free(factors);
+        for (self.outputs.items, 0..) |output, index| {
+            factors[index] = .{ .id = output.id, .factor = output.factor };
+        }
         return .{
             .windows = windows,
             .nodes = nodes,
@@ -2665,6 +2706,7 @@ pub const Session = struct {
             .theme = self.theme,
             .background = background,
             .background_path = background_path,
+            .factors = factors,
         };
     }
 
@@ -2727,6 +2769,10 @@ pub const Session = struct {
         self.background = snap.background;
         self.freeBackgroundPath();
         self.background_path = snap.background_path;
+        for (snap.factors) |saved| {
+            if (self.outputIndex(saved.id)) |index| self.outputs.items[index].factor = saved.factor;
+        }
+        self.gpa.free(snap.factors);
     }
 
     fn destroySnapshot(self: *const Session, snap: *Snapshot) void {
@@ -2735,6 +2781,7 @@ pub const Session = struct {
         snap.workspaces.deinit(self.gpa);
         self.freeBackground(&snap.background);
         if (snap.background_path) |path| self.gpa.free(path);
+        self.gpa.free(snap.factors);
     }
 
     fn freeWindowList(self: *const Session, list: *std.ArrayList(Window)) void {

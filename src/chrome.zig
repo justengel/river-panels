@@ -97,7 +97,7 @@ pub fn writeShell(session: *const layout.Session, output: layout.Rect, origin_x:
 /// An output with no windows on the focused workspace is an empty string.
 pub fn writeOutputShell(session: *const layout.Session, id: layout.OutputId, gpa: std.mem.Allocator) ![]u8 {
     const info = outputNamed(session, id) orelse return error.UnknownOutput;
-    const rect = layout.Rect{ .x = 0, .y = 0, .width = info.width, .height = info.height };
+    const rect = layout.Rect{ .x = 0, .y = 0, .width = info.logicalWidth(), .height = info.logicalHeight() };
     if (session.outputLen() < 2) return writeShell(session, rect, info.x, info.y, gpa);
     var arranged = try session.arrangeOutput(id, gpa);
     defer arranged.deinit();
