@@ -80,6 +80,7 @@ const row_flyout = list_rows.len + 1;
 const row_pin = list_rows.len + 2;
 const row_close = list_rows.len + 3;
 const row_maximize = list_rows.len + 4;
+const row_undo = list_rows.len + 5;
 
 const NodeSlot = struct { window: u32, node: u32 };
 const OutFd = struct { at: usize, len: usize, fd: i32 };
@@ -150,6 +151,7 @@ const ListPick = union(enum) {
     pin: void,
     close: void,
     maximize: void,
+    undo: void,
     visit_end: void,
 };
 const EdgeList = struct {
@@ -563,6 +565,7 @@ pub const Conn = struct {
                 .pin => self.choosePin(),
                 .close => self.chooseClose(),
                 .maximize => self.chooseMaximize(),
+                .undo => self.chooseUndo(),
                 .visit_end => self.chooseVisitEnd(),
             } else self.closeList();
             return;
@@ -619,7 +622,8 @@ pub const Conn = struct {
             row_pin => .pin,
             row_close => .close,
             row_maximize => .maximize,
-            row_maximize + 1 => .visit_end,
+            row_undo => .undo,
+            row_undo + 1 => .visit_end,
             else => null,
         };
     }
@@ -726,6 +730,12 @@ pub const Conn = struct {
                 self.adapter.apply(.{ .expand = .{ .id = id } }) catch {};
             }
         }
+        self.markDirty();
+    }
+
+    fn chooseUndo(self: *Conn) void {
+        self.closeList();
+        self.adapter.apply(.undo) catch return;
         self.markDirty();
     }
 
@@ -2152,7 +2162,7 @@ fn glyph(raw: u8) ?[7]u8 {
 }
 
 fn listRowCount(visiting: bool) usize {
-    return row_maximize + 1 + @intFromBool(visiting);
+    return row_undo + 1 + @intFromBool(visiting);
 }
 
 fn listWord(index: usize, collapsed: bool, flown: bool, pinned: bool, maximized: bool) []const u8 {
@@ -2162,6 +2172,7 @@ fn listWord(index: usize, collapsed: bool, flown: bool, pinned: bool, maximized:
     if (index == row_pin) return if (pinned) "unpin" else "pin";
     if (index == row_close) return "close";
     if (index == row_maximize) return if (maximized) "restore" else "maximize";
+    if (index == row_undo) return "undo";
     return "visit end";
 }
 
@@ -2872,7 +2883,7 @@ test "a right-click lists the four edges and a choice places that bar" {
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 76).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 32);
@@ -3014,7 +3025,7 @@ test "the edge list can label slots with a name, an icon, or an id" {
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 108).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 96);
@@ -3118,7 +3129,7 @@ test "choosing float detaches the focused window" {
     const list = conn.list orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 128);
@@ -3197,7 +3208,7 @@ test "the bar list collapses the pane and expands it again" {
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 136).?);
     try std.testing.expectEqual(color_idle, conn.menuPixel(12, 140).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 140).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 144);
@@ -3965,7 +3976,7 @@ test "the bar list pins the focused window and unpins it" {
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 168).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 172).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 172).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 176);
@@ -4050,7 +4061,7 @@ test "the bar list closes the focused window and a pin refuses it" {
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 184).?);
     try std.testing.expectEqual(color_idle, conn.menuPixel(12, 188).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 188).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     const list = conn.list orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
@@ -4186,7 +4197,7 @@ test "the bar list maximizes the focused window and restores the layout" {
     try std.testing.expectEqual(color_idle, conn.menuPixel(8, 200).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 204).?);
     try std.testing.expectEqual(color_idle, conn.menuPixel(13, 204).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     const list = conn.list orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
@@ -4230,6 +4241,112 @@ test "the bar list maximizes the focused window and restores the layout" {
     try std.testing.expect(!conn.adapter.session.isMaximized(terminal));
 }
 
+test "the bar list undoes one step and refuses an empty history" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    var clicked = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer clicked.deinit();
+    try std.testing.expectEqual(@as(usize, 1), clicked.frames.len);
+    try std.testing.expectEqual(layout.TabEdge.top, clicked.frames[0].edge);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(clicked.frames[0].tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(clicked.frames[0].tabs[1]).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const placing = conn.list orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, placing.surface, 32, 32);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    const depth = conn.adapter.session.undoDepth();
+
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    var top_bar: ?*const Bar = null;
+    for (conn.bars.items) |*bar| {
+        if (std.mem.eql(u8, bar.edge[0..bar.edge_len], "top")) top_bar = bar;
+    }
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, top_bar.?.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    // "undo" is the row under maximize. U's second column is empty.
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 220).?);
+    try std.testing.expectEqual(color_idle, conn.menuPixel(13, 220).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
+
+    const list = conn.list orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 32, 224);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(depth - 1, conn.adapter.session.undoDepth());
+    var back = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer back.deinit();
+    try std.testing.expectEqual(@as(usize, 1), back.frames.len);
+    try std.testing.expectEqual(layout.TabEdge.top, back.frames[0].edge);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(back.frames[0].tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(back.frames[0].tabs[1]).?);
+
+    bytes.clearRetainingCapacity();
+    const opened = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, opened);
+    try conn.push(bytes.items);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    while (conn.adapter.session.undoDepth() > 0) {
+        conn.adapter.session.apply(.undo) catch break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.undoDepth());
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.windowCount());
+    const empty = conn.list orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, empty.surface, 32, 224);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.undoDepth());
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.windowCount());
+}
+
 test "the bar list flies a tab out and docks it again" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
@@ -4261,7 +4378,7 @@ test "the bar list flies a tab out and docks it again" {
     // "flyout" is the row under collapse. Its last letter is past "dock".
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 156).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(42, 156).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 216).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 160);
@@ -4380,14 +4497,14 @@ test "the bar list ends a visit and leaves the workspace" {
     try pointerClick(&bytes, pointer, 0x111, 1);
     try pointerClick(&bytes, pointer, 0x111, 0);
     try conn.push(bytes.items);
-    // "visit end" is the row under maximize. V's first column is ink.
-    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 216).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 220).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
+    // "visit end" is the row under undo. V's first column is ink.
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 232).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 236).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 248).?);
 
     const list = conn.list orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, list.surface, 32, 224);
+    try pointerEnter(&bytes, pointer, list.surface, 32, 240);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
