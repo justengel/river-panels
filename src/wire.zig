@@ -1028,9 +1028,16 @@ pub const Conn = struct {
         try parseBars(self.gpa, text, &specs);
         self.stampIds(&specs);
         for (self.bars.items) |*bar| bar.seen = false;
+        // River's reorder hash is the sequence of node pointers. A shell created
+        // just after another is destroyed can reuse that allocation, and if it
+        // sits in the same list slot River never reparents it out of the hidden
+        // tree. New bars are raised first so they cannot occupy that slot.
+        var born: std.ArrayList(u32) = .empty;
+        defer born.deinit(self.gpa);
         for (specs.items) |*spec| {
             if (spec.width == 0 or spec.height == 0) continue;
             const slot = try self.barFor(spec);
+            const is_new = slot.width == 0;
             const moved = slot.x != spec.x or slot.y != spec.y or !slot.placed;
             slot.x = spec.x;
             slot.y = spec.y;
@@ -1044,8 +1051,7 @@ pub const Conn = struct {
             }
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
-            const raised = try begin(&self.out, self.gpa, slot.node, op_place_top);
-            end(&self.out, raised);
+            if (is_new) try born.append(self.gpa, slot.node);
             const painted = try paintSlots(self.gpa, spec);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
@@ -1053,6 +1059,20 @@ pub const Conn = struct {
                 continue;
             }
             try self.commitBar(slot, spec.width, spec.height, painted);
+        }
+        for (born.items) |node| {
+            const raised = try begin(&self.out, self.gpa, node, op_place_top);
+            end(&self.out, raised);
+        }
+        for (self.bars.items) |*bar| {
+            if (!bar.seen) continue;
+            var fresh = false;
+            for (born.items) |node| if (node == bar.node) {
+                fresh = true;
+            };
+            if (fresh) continue;
+            const raised = try begin(&self.out, self.gpa, bar.node, op_place_top);
+            end(&self.out, raised);
         }
         var index: usize = 0;
         while (index < self.bars.items.len) {
@@ -2427,11 +2447,18 @@ test "a parentless float paints its own bar and leaves the tiled bar" {
     bytes.clearRetainingCapacity();
     const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, painted);
+    const before_float = conn.out.items.len;
     try conn.push(bytes.items);
 
     try std.testing.expectEqual(@as(usize, 2), conn.bars.items.len);
     const tiled = barNamed(&conn, 1);
     const lifted = otherBar(&conn, tiled);
+    // River skips reparenting a new shell when its node pointer and list slot
+    // match a shell destroyed on the previous transaction (the edge list).
+    // Raising the new bar before the bar that already existed avoids that slot.
+    const lifted_top = placeTopIndex(&conn, lifted.node, before_float) orelse return error.TestExpectedEqual;
+    const tiled_top = placeTopIndex(&conn, tiled.node, before_float) orelse return error.TestExpectedEqual;
+    try std.testing.expect(lifted_top < tiled_top);
     try std.testing.expectEqual(@as(i32, 0), tiled.x);
     try std.testing.expectEqual(@as(i32, 0), tiled.y);
     try std.testing.expectEqual(@as(u32, 800), tiled.width);
@@ -3281,12 +3308,16 @@ fn rectsHit(rects: [4]HitRect, x: i32, y: i32) bool {
 }
 
 fn placedTop(conn: *const Conn, node: u32) bool {
-    var index: usize = 0;
+    return placeTopIndex(conn, node, 0) != null;
+}
+
+fn placeTopIndex(conn: *const Conn, node: u32, from: usize) ?usize {
+    var index = from;
     while (nextMessage(conn.out.items, index)) |item| {
-        if (item.view.object == node and item.view.opcode == op_place_top and item.view.body.len == 0) return true;
+        if (item.view.object == node and item.view.opcode == op_place_top and item.view.body.len == 0) return index;
         index = item.next;
     }
-    return false;
+    return null;
 }
 
 fn cursorShapes(conn: *const Conn, shape: u32) bool {
