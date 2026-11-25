@@ -444,7 +444,7 @@ pub const Session = struct {
         try writer.print("glyph-selected {s}\n", .{hex6(self.theme.glyph_selected)});
     }
 
-    /// Read a PPM picture. A missing file is `MissingImage` and is not an edit.
+    /// Read a PNG or PPM picture. A missing file is `MissingImage` and is not an edit.
     pub fn loadWallpaper(gpa: std.mem.Allocator, path: []const u8) !Wallpaper {
         const linux = std.os.linux;
         const zpath = try gpa.allocSentinel(u8, path.len, 0);
@@ -464,7 +464,7 @@ pub const Session = struct {
             if (bytes.items.len + n > (8 << 20)) return error.BadImage;
             try bytes.appendSlice(gpa, buf[0..n]);
         }
-        return parsePpm(gpa, bytes.items);
+        return parsePicture(gpa, bytes.items);
     }
 
     pub fn applyBackground(self: *Session, request: BackgroundRequest) !void {
@@ -2694,6 +2694,210 @@ pub fn ratioAlong(axis: SplitAxis, bounds: Rect, x: i32, y: i32) u16 {
     return @intCast(percent * 100);
 }
 
+const png_signature = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+
+fn parsePicture(gpa: std.mem.Allocator, bytes: []const u8) !Wallpaper {
+    if (bytes.len >= png_signature.len and std.mem.eql(u8, bytes[0..png_signature.len], &png_signature)) {
+        return parsePng(gpa, bytes);
+    }
+    if (bytes.len >= 2 and bytes[0] == 'P' and bytes[1] == '6') return parsePpm(gpa, bytes);
+    return error.BadImage;
+}
+
+fn parsePng(gpa: std.mem.Allocator, bytes: []const u8) !Wallpaper {
+    var index: usize = png_signature.len;
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var color_type: u8 = 0;
+    var saw_header = false;
+    var saw_end = false;
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(gpa);
+    var palette: []u8 = &.{};
+    var transparency: []u8 = &.{};
+    defer if (palette.len > 0) gpa.free(palette);
+    defer if (transparency.len > 0) gpa.free(transparency);
+
+    while (index + 12 <= bytes.len) {
+        const length = readU32(bytes[index..]);
+        const data_at = index + 8;
+        if (length > bytes.len - data_at - 4) return error.BadImage;
+        const tag = bytes[index + 4 ..][0..4];
+        const data = bytes[data_at .. data_at + length];
+        var crc = std.hash.Crc32.init();
+        crc.update(tag);
+        crc.update(data);
+        if (crc.final() != readU32(bytes[data_at + length ..])) return error.BadImage;
+        index = data_at + length + 4;
+        if (saw_end) return error.BadImage;
+        if (!saw_header) {
+            if (!std.mem.eql(u8, tag, "IHDR")) return error.BadImage;
+            if (data.len != 13) return error.BadImage;
+            width = readU32(data[0..4]);
+            height = readU32(data[4..8]);
+            const depth = data[8];
+            color_type = data[9];
+            if (data[10] != 0 or data[11] != 0 or data[12] != 0) return error.BadImage;
+            if (depth != 8 or width == 0 or height == 0 or width > 8192 or height > 8192) return error.BadImage;
+            if (sampleBytes(color_type) == 0) return error.BadImage;
+            saw_header = true;
+            continue;
+        }
+        if (std.mem.eql(u8, tag, "IHDR")) return error.BadImage;
+        if (std.mem.eql(u8, tag, "PLTE")) {
+            if (data.len < 3 or data.len > 256 * 3 or data.len % 3 != 0) return error.BadImage;
+            if (palette.len > 0) gpa.free(palette);
+            palette = try gpa.dupe(u8, data);
+            continue;
+        }
+        if (std.mem.eql(u8, tag, "tRNS")) {
+            if (transparency.len > 0) gpa.free(transparency);
+            transparency = try gpa.dupe(u8, data);
+            continue;
+        }
+        if (std.mem.eql(u8, tag, "IDAT")) {
+            try idat.appendSlice(gpa, data);
+            continue;
+        }
+        if (std.mem.eql(u8, tag, "IEND")) {
+            if (data.len != 0) return error.BadImage;
+            saw_end = true;
+            continue;
+        }
+        if (tag[0] & 0x20 == 0) return error.BadImage;
+    }
+    if (!saw_header or !saw_end or idat.items.len == 0) return error.BadImage;
+    if (color_type == 3 and palette.len < 3) return error.BadImage;
+    const channels = sampleBytes(color_type);
+    const row_bytes = std.math.mul(usize, width, channels) catch return error.BadImage;
+    const need = std.math.mul(usize, height, row_bytes + 1) catch return error.BadImage;
+
+    var input: std.Io.Reader = .fixed(idat.items);
+    var inflate: std.compress.flate.Decompress = .init(&input, .zlib, &.{});
+    const raw = inflate.reader.allocRemaining(gpa, .limited(need)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadImage,
+    };
+    defer gpa.free(raw);
+    if (raw.len != need) return error.BadImage;
+    const samples = try unfilterPng(gpa, raw, width, height, channels);
+    defer gpa.free(samples);
+    return pngPixels(gpa, samples, width, height, color_type, palette, transparency);
+}
+
+fn sampleBytes(color_type: u8) u32 {
+    return switch (color_type) {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        else => 0,
+    };
+}
+
+fn unfilterPng(gpa: std.mem.Allocator, raw: []const u8, width: u32, height: u32, channels: u32) ![]u8 {
+    const row_bytes = width * channels;
+    const samples = try gpa.alloc(u8, height * row_bytes);
+    errdefer gpa.free(samples);
+    var y: u32 = 0;
+    while (y < height) : (y += 1) {
+        const stride = row_bytes + 1;
+        const filter = raw[y * stride];
+        const src = raw[y * stride + 1 ..][0..row_bytes];
+        const dst = samples[y * row_bytes ..][0..row_bytes];
+        const above: ?[]const u8 = if (y == 0) null else samples[(y - 1) * row_bytes ..][0..row_bytes];
+        switch (filter) {
+            0 => @memcpy(dst, src),
+            1, 2, 3, 4 => {
+                var x: u32 = 0;
+                while (x < row_bytes) : (x += 1) {
+                    const left: u8 = if (x >= channels) dst[x - channels] else 0;
+                    const up: u8 = if (above) |row| row[x] else 0;
+                    const diag: u8 = if (above != null and x >= channels) above.?[x - channels] else 0;
+                    const predicted: u8 = switch (filter) {
+                        1 => left,
+                        2 => up,
+                        3 => @intCast((@as(u16, left) + up) / 2),
+                        4 => paeth(left, up, diag),
+                        else => unreachable,
+                    };
+                    dst[x] = src[x] +% predicted;
+                }
+            },
+            else => return error.BadImage,
+        }
+    }
+    return samples;
+}
+
+fn paeth(left: u8, up: u8, diag: u8) u8 {
+    const a: i16 = left;
+    const b: i16 = up;
+    const c: i16 = diag;
+    const estimate = a + b - c;
+    const da = @abs(estimate - a);
+    const db = @abs(estimate - b);
+    const dc = @abs(estimate - c);
+    if (da <= db and da <= dc) return left;
+    if (db <= dc) return up;
+    return diag;
+}
+
+fn pngPixels(
+    gpa: std.mem.Allocator,
+    samples: []const u8,
+    width: u32,
+    height: u32,
+    color_type: u8,
+    palette: []const u8,
+    transparency: []const u8,
+) !Wallpaper {
+    const count = std.math.mul(usize, width, height) catch return error.BadImage;
+    const pixels = try gpa.alloc(u32, count);
+    errdefer gpa.free(pixels);
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        pixels[index] = switch (color_type) {
+            0 => grayPixel(samples[index], transparency),
+            2 => rgbPixel(samples[index * 3 ..][0..3], transparency),
+            3 => palettePixel(samples[index], palette, transparency),
+            4 => blk: {
+                const gray = samples[index * 2];
+                break :blk (@as(u32, samples[index * 2 + 1]) << 24) | (@as(u32, gray) << 16) | (@as(u32, gray) << 8) | gray;
+            },
+            6 => blk: {
+                const px = samples[index * 4 ..][0..4];
+                break :blk (@as(u32, px[3]) << 24) | (@as(u32, px[0]) << 16) | (@as(u32, px[1]) << 8) | px[2];
+            },
+            else => return error.BadImage,
+        };
+    }
+    return .{ .width = width, .height = height, .pixels = pixels };
+}
+
+fn grayPixel(gray: u8, transparency: []const u8) u32 {
+    const alpha: u32 = if (transparency.len >= 2 and transparency[0] == 0 and transparency[1] == gray) 0 else 0xFF;
+    return (alpha << 24) | (@as(u32, gray) << 16) | (@as(u32, gray) << 8) | gray;
+}
+
+fn rgbPixel(px: *const [3]u8, transparency: []const u8) u32 {
+    const clear = transparency.len >= 6 and transparency[0] == 0 and transparency[2] == 0 and transparency[4] == 0 and transparency[1] == px[0] and transparency[3] == px[1] and transparency[5] == px[2];
+    const alpha: u32 = if (clear) 0 else 0xFF;
+    return (alpha << 24) | (@as(u32, px[0]) << 16) | (@as(u32, px[1]) << 8) | px[2];
+}
+
+fn palettePixel(index: u8, palette: []const u8, transparency: []const u8) u32 {
+    const at = @as(usize, index) * 3;
+    if (at + 2 >= palette.len) return 0xFF000000;
+    const alpha: u32 = if (index < transparency.len) transparency[index] else 0xFF;
+    return (alpha << 24) | (@as(u32, palette[at]) << 16) | (@as(u32, palette[at + 1]) << 8) | palette[at + 2];
+}
+
+fn readU32(bytes: []const u8) u32 {
+    return std.mem.readInt(u32, bytes[0..4], .big);
+}
+
 fn parsePpm(gpa: std.mem.Allocator, bytes: []const u8) !Wallpaper {
     if (bytes.len < 3 or bytes[0] != 'P' or bytes[1] != '6') return error.BadImage;
     var index: usize = 2;
@@ -3429,6 +3633,63 @@ test "a background color and image undo, and a missing image is refused" {
     try std.testing.expectEqual(@as(u32, 0xFFFF00FF), session.background.color);
     try session.apply(.undo);
     try std.testing.expect(session.background == .none);
+    try std.testing.expectEqual(before, session.undoDepth());
+}
+
+test "a png background loads and a file that is neither png nor ppm is refused" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.applyBackground(.{ .color = 0xFF112233 });
+    const before = session.undoDepth();
+
+    // A real deflate PNG, 2x1 RGB: orange then blue. Not a renamed PPM.
+    const png =
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00\x7b\x40\xe8\xdd\x00\x00\x00\x0f\x49\x44\x41\x54\x78\x9c\x63\xf8\xdf\xc0\xc0\xd0\xf0\x1f\x00\x0a\x80\x02\xff\x94\x37\xd4\xae\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    try writeBytes("/tmp/river-panels-wallpaper-test.png", png);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-test.png" });
+    try std.testing.expectEqual(@as(u32, 2), session.background.image.width);
+    try std.testing.expectEqual(@as(u32, 1), session.background.image.height);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8000), session.background.image.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF0080FF), session.background.image.pixels[1]);
+
+    // Sub filter, same two pixels.
+    const sub =
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00\x7b\x40\xe8\xdd\x00\x00\x00\x0f\x49\x44\x41\x54\x78\xda\x63\xfc\xdf\xc0\xc0\xc8\xf0\x1f\x00\x09\x8a\x02\x81\x29\x8b\x0f\x0b\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    try writeBytes("/tmp/river-panels-wallpaper-sub.png", sub);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-sub.png" });
+    try std.testing.expectEqual(@as(u32, 0xFFFF8000), session.background.image.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF0080FF), session.background.image.pixels[1]);
+
+    // Up filter on the second row: red, then green.
+    const up =
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x02\x08\x02\x00\x00\x00\x16\xe3\x21\x70\x00\x00\x00\x10\x49\x44\x41\x54\x78\xda\x63\xf8\xcf\xc0\xc0\xc4\xf8\x9f\x01\x00\x09\x0a\x02\x02\xfd\x8c\x6b\x2e\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    try writeBytes("/tmp/river-panels-wallpaper-up.png", up);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-up.png" });
+    try std.testing.expectEqual(@as(u32, 2), session.background.image.height);
+    try std.testing.expectEqual(@as(u32, 0xFFFF0000), session.background.image.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), session.background.image.pixels[1]);
+
+    // 1x1 RGBA keeps the alpha byte.
+    const rgba =
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\x60\x38\xa1\xd1\x00\x00\x03\x2d\x01\x71\x31\x87\x5d\x58\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    try writeBytes("/tmp/river-panels-wallpaper-rgba.png", rgba);
+    try session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-rgba.png" });
+    try std.testing.expectEqual(@as(u32, 0x8000C828), session.background.image.pixels[0]);
+
+    try writeBytes("/tmp/river-panels-wallpaper-jpeg.bin", "\xff\xd8\xff\xe0");
+    try std.testing.expectError(error.BadImage, session.applyBackground(.{ .image = "/tmp/river-panels-wallpaper-jpeg.bin" }));
+    try std.testing.expectEqual(@as(u32, 0x8000C828), session.background.image.pixels[0]);
+    try std.testing.expectEqual(before + 4, session.undoDepth());
+
+    try std.testing.expectError(error.MissingImage, session.applyBackground(.{ .image = "/tmp/river-panels-no-such-wallpaper.png" }));
+    try std.testing.expectEqual(before + 4, session.undoDepth());
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), session.background.image.pixels[1]);
+    try session.apply(.undo);
+    try session.apply(.undo);
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.background.color);
     try std.testing.expectEqual(before, session.undoDepth());
 }
 
