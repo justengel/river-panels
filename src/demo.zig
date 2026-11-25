@@ -41,6 +41,10 @@ export fn demo_cmd(len: u32) i32 {
         .list, .theme_show => {},
         .theme_background => |request| session.applyBackground(request) catch |err| return code(err),
         .grant => return 10,
+        .share => |cmd| {
+            const text = cli.runShare(&session, cmd, std.heap.wasm_allocator) catch |err| return code(err);
+            std.heap.wasm_allocator.free(text);
+        },
         .layout => |cmd| session.apply(cmd) catch |err| return code(err),
     }
     return 0;

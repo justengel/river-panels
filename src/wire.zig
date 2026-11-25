@@ -256,6 +256,16 @@ const OutputSlot = struct {
     have_position: bool = false,
     have_dimensions: bool = false,
     sent: bool = false,
+    /// Registry name of the corresponding wl_output, from river_output_v1.wl_output.
+    wl_global: ?u32 = null,
+    display: [64]u8 = @splat(0),
+    display_len: u8 = 0,
+};
+const WlOutput = struct {
+    global: u32,
+    id: u32,
+    display: [64]u8 = @splat(0),
+    display_len: u8 = 0,
 };
 
 const GrantSheet = struct {
@@ -296,6 +306,7 @@ pub const Conn = struct {
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     outputs: std.ArrayList(OutputSlot) = .empty,
+    wl_outputs: std.ArrayList(WlOutput) = .empty,
     bindings_sent: bool = false,
     finished: bool = false,
     /// Set when a grant watch keeps the control socket open.
@@ -340,6 +351,7 @@ pub const Conn = struct {
         self.nodes.deinit(self.gpa);
         self.keys.deinit(self.gpa);
         self.outputs.deinit(self.gpa);
+        self.wl_outputs.deinit(self.gpa);
         self.adapter.deinit();
     }
 
@@ -395,6 +407,10 @@ pub const Conn = struct {
             try self.onOutput(index, opcode, &rest);
             return;
         }
+        if (self.wlOutputIndex(object)) |index| {
+            try self.onWlOutput(index, opcode, &rest);
+            return;
+        }
         if (self.nodeOf(object) != null) {
             switch (opcode) {
                 4 => try self.onTitle(object, &rest),
@@ -434,6 +450,9 @@ pub const Conn = struct {
         } else if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1") and self.cursor_manager == 0) {
             self.cursor_manager = try self.bind(name, interface, @min(version, 1));
             try self.ensureCursor();
+        } else if (std.mem.eql(u8, interface, "wl_output")) {
+            const id = try self.bind(name, interface, @min(version, 4));
+            try self.wl_outputs.append(self.gpa, .{ .global = name, .id = id });
         }
     }
 
@@ -475,10 +494,53 @@ pub const Conn = struct {
         return null;
     }
 
+    fn wlOutputIndex(self: *const Conn, object: u32) ?usize {
+        for (self.wl_outputs.items, 0..) |slot, index| if (slot.id == object) return index;
+        return null;
+    }
+
+    fn rememberDisplay(slot: *OutputSlot, text: []const u8) void {
+        const len: u8 = @intCast(@min(text.len, slot.display.len));
+        @memcpy(slot.display[0..len], text[0..len]);
+        slot.display_len = len;
+    }
+
+    fn noteDisplay(self: *Conn, slot: *const OutputSlot) !void {
+        if (!slot.sent or slot.display_len == 0) return;
+        try self.adapter.session.noteOutputName(slot.id, slot.display[0..slot.display_len]);
+    }
+
+    fn onWlOutput(self: *Conn, index: usize, opcode: u16, rest: *[]const u8) !void {
+        // wl_output.name is event 4. The other events are not the chooser's line.
+        if (opcode != 4) return;
+        const text = takeString(rest) catch return;
+        const len: u8 = @intCast(@min(text.len, self.wl_outputs.items[index].display.len));
+        @memcpy(self.wl_outputs.items[index].display[0..len], text[0..len]);
+        self.wl_outputs.items[index].display_len = len;
+        const global = self.wl_outputs.items[index].global;
+        for (self.outputs.items) |*slot| {
+            if (slot.wl_global != global) continue;
+            rememberDisplay(slot, text);
+            try self.noteDisplay(slot);
+        }
+    }
+
     fn onOutput(self: *Conn, index: usize, opcode: u16, rest: *[]const u8) !void {
         var slot = self.outputs.items[index];
         var changed = false;
         switch (opcode) {
+            1 => {
+                const global = try takeU32(rest);
+                slot.wl_global = global;
+                for (self.wl_outputs.items) |known| {
+                    if (known.global != global or known.display_len == 0) continue;
+                    rememberDisplay(&slot, known.display[0..known.display_len]);
+                    break;
+                }
+                self.outputs.items[index] = slot;
+                try self.noteDisplay(&slot);
+                return;
+            },
             2 => {
                 const x = try takeI32(rest);
                 const y = try takeI32(rest);
@@ -515,6 +577,7 @@ pub const Conn = struct {
             .width = slot.width,
             .height = slot.height,
         } });
+        try self.noteDisplay(&self.outputs.items[index]);
     }
 
     fn onAppId(self: *Conn, window: u32, rest: *[]const u8) !void {
@@ -1451,6 +1514,16 @@ pub const Conn = struct {
                     end(&self.out, at);
                 }
                 try writeAll(fd, "ok\n");
+            },
+            .share => |cmd| {
+                const reply = cli.runShare(&self.adapter.session, cmd, self.gpa) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const message = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, message);
+                    return;
+                };
+                defer self.gpa.free(reply);
+                try writeAll(fd, reply);
             },
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(self.gpa);
@@ -2661,6 +2734,23 @@ fn openControl(runtime: []const u8) !linux.fd_t {
     if (linux.errno(linux.chmod(@ptrCast(&addr.path), 0o600)) != .SUCCESS) return error.Socket;
     if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.Socket;
     return fd;
+}
+
+/// The line `share-pick` prints: the offered output's wl_output name, and nothing else.
+pub fn pickOffer(gpa: std.mem.Allocator, reply: []const u8) ![]u8 {
+    const line = std.mem.trim(u8, reply, " \t\r\n");
+    if (line.len == 0 or std.mem.eql(u8, line, "none") or std.mem.eql(u8, line, "Locked")) return error.NoOffer;
+    const space = std.mem.findScalar(u8, line, ' ') orelse return error.NoOffer;
+    const name = line[space + 1 ..];
+    if (name.len == 0) return error.NoOffer;
+    return std.fmt.allocPrint(gpa, "{s}\n", .{name});
+}
+
+/// Read the offer from the session socket. A down socket, a lock, or no offer is an error.
+pub fn sharePick(gpa: std.mem.Allocator, runtime: []const u8) ![]u8 {
+    const reply = try exchange(gpa, runtime, "session share show\n");
+    defer gpa.free(reply);
+    return pickOffer(gpa, reply);
 }
 
 pub fn exchange(gpa: std.mem.Allocator, runtime: []const u8, line: []const u8) ![]u8 {
@@ -6616,4 +6706,98 @@ test "a grant watch is bound to the focused app" {
     const polled = linux.poll(@ptrCast(&quiet), 1, 0);
     try std.testing.expect(linux.errno(polled) == .SUCCESS);
     try std.testing.expectEqual(@as(i16, 0), quiet.revents & linux.POLL.IN);
+}
+
+test "share-pick prints the offered output name" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    try conn.adapter.session.loadLock("/tmp/river-panels-share-wire/lock");
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 8);
+    try putString(&bytes, std.testing.allocator, "wl_output");
+    try putU32(&bytes, std.testing.allocator, 4);
+    end(&bytes, global);
+    const named = try server(&bytes, std.testing.allocator, 6, 4);
+    try putString(&bytes, std.testing.allocator, "DP-1");
+    end(&bytes, named);
+    const output = try server(&bytes, std.testing.allocator, 4, op_output_event);
+    try putU32(&bytes, std.testing.allocator, 20);
+    end(&bytes, output);
+    const link = try server(&bytes, std.testing.allocator, 20, 1);
+    try putU32(&bytes, std.testing.allocator, 8);
+    end(&bytes, link);
+    const position = try server(&bytes, std.testing.allocator, 20, 2);
+    try putI32(&bytes, std.testing.allocator, 800);
+    try putI32(&bytes, std.testing.allocator, 0);
+    end(&bytes, position);
+    const dimensions = try server(&bytes, std.testing.allocator, 20, 3);
+    try putI32(&bytes, std.testing.allocator, 1280);
+    try putI32(&bytes, std.testing.allocator, 720);
+    end(&bytes, dimensions);
+    try oneWindow(&bytes, 10, "Firefox");
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try std.testing.expect(std.mem.indexOf(u8, conn.out.items, "screencopy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, conn.out.items, "wl_output") != null);
+
+    const runtime = "/tmp/river-panels-share-sock";
+    const made = linux.mkdir(runtime, 0o700);
+    if (linux.errno(made) != .SUCCESS and linux.errno(made) != .EXIST) return error.Socket;
+    defer {
+        unlinkControl(runtime);
+        _ = linux.rmdir(runtime);
+        _ = linux.unlink("/tmp/river-panels-share-wire/lock");
+    }
+    const listener = try openControl(runtime);
+    defer _ = linux.close(listener);
+
+    const missing = try controlRound(&conn, listener, runtime, "session share show\n");
+    defer conn.gpa.free(missing);
+    try std.testing.expectEqualStrings("none\n", missing);
+    try std.testing.expectError(error.NoOffer, pickOffer(std.testing.allocator, missing));
+
+    const offered = try controlRound(&conn, listener, runtime, "session share --window Firefox\n");
+    defer conn.gpa.free(offered);
+    try std.testing.expectEqualStrings("ok\n", offered);
+    const shown = try controlRound(&conn, listener, runtime, "session share show\n");
+    defer conn.gpa.free(shown);
+    try std.testing.expectEqualStrings("20 DP-1\n", shown);
+    const line = try pickOffer(std.testing.allocator, shown);
+    defer std.testing.allocator.free(line);
+    try std.testing.expectEqualStrings("DP-1\n", line);
+    try std.testing.expect(std.mem.indexOf(u8, line, " ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "1280") == null);
+
+    const depth = conn.adapter.session.undoDepth();
+    const undone = try controlRound(&conn, listener, runtime, "undo\n");
+    defer conn.gpa.free(undone);
+    try std.testing.expectEqualStrings("ok\n", undone);
+    try std.testing.expect(conn.adapter.session.undoDepth() < depth);
+    const held = try controlRound(&conn, listener, runtime, "session share show\n");
+    defer conn.gpa.free(held);
+    try std.testing.expectEqualStrings("20 DP-1\n", held);
+
+    const locked_pw = try controlRound(&conn, listener, runtime, "session password --password river-panels-secret\n");
+    defer conn.gpa.free(locked_pw);
+    try std.testing.expectEqualStrings("ok\n", locked_pw);
+    const locked = try controlRound(&conn, listener, runtime, "session lock\n");
+    defer conn.gpa.free(locked);
+    try std.testing.expectEqualStrings("ok\n", locked);
+    const refused = try controlRound(&conn, listener, runtime, "session share show\n");
+    defer conn.gpa.free(refused);
+    try std.testing.expectEqualStrings("Locked\n", refused);
+    try std.testing.expectError(error.NoOffer, pickOffer(std.testing.allocator, refused));
+    const opened = try controlRound(&conn, listener, runtime, "session unlock --password river-panels-secret\n");
+    defer conn.gpa.free(opened);
+    try std.testing.expectEqualStrings("ok\n", opened);
+    const back = try controlRound(&conn, listener, runtime, "session share show\n");
+    defer conn.gpa.free(back);
+    try std.testing.expectEqualStrings("20 DP-1\n", back);
+
+    try std.testing.expectError(error.Socket, sharePick(std.testing.allocator, "/tmp/river-panels-share-absent"));
 }

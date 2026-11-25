@@ -133,6 +133,14 @@ fn handle(
                     try writer.print("{s}\n", .{@errorName(err)});
                 };
             },
+            .share => |cmd| {
+                const text = cli.runShare(&adapter.session, cmd, gpa) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                    return;
+                };
+                defer gpa.free(text);
+                try writer.writeAll(text);
+            },
         }
     } else return error.BadFixture;
 }

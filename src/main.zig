@@ -16,6 +16,17 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     while (args.next()) |arg| try argv.append(init.gpa, arg);
 
+    if (argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "share-pick")) {
+        if (argv.items.len != 1) {
+            std.process.exit(1);
+        }
+        const runtime = init.environ_map.get("XDG_RUNTIME_DIR") orelse std.process.exit(1);
+        const line = wire.sharePick(init.gpa, runtime) catch std.process.exit(1);
+        defer init.gpa.free(line);
+        try std.Io.File.stdout().writeStreamingAll(init.io, line);
+        return;
+    }
+
     if (argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "session")) {
         try runSession(init, argv.items[1..]);
         return;
@@ -97,6 +108,15 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(init.io, text);
             return;
         },
+        .share => |cmd| {
+            const text = cli.runShare(&session, cmd, init.gpa) catch |err| {
+                try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            defer init.gpa.free(text);
+            try std.Io.File.stdout().writeStreamingAll(init.io, text);
+            return;
+        },
         .list => |spec| {
             listing.workspaces = spec.workspaces;
             listing.outputs = spec.outputs;
@@ -143,6 +163,13 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
         };
         switch (action) {
             .list, .theme_show => {},
+            .share => |cmd| {
+                const reply = cli.runShare(session, cmd, gpa) catch |err| {
+                    try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                    return err;
+                };
+                gpa.free(reply);
+            },
             .theme_background => |request| session.applyBackground(request) catch |err| {
                 try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
                 return err;
@@ -276,6 +303,7 @@ fn writeUsage(io: std.Io) !void {
         \\       river-panels [--json] [--session <file>] <command>
         \\       river-panels --live <command>
         \\       river-panels session [--fixture <file>]
+        \\       river-panels share-pick
         \\
         \\panel add|open --name NAME [--edge top|bottom|left|right] [--float]
         \\panel close|pin|unpin|collapse|expand|maximize|flyout|dock [--name NAME]
@@ -333,6 +361,10 @@ test "sample script keeps the pinned window and builds both workspaces" {
         const action = try cli.parseLine(line, &buf);
         switch (action) {
             .list, .theme_show => {},
+            .share => |cmd| {
+                const reply = cli.runShare(&session, cmd, std.testing.allocator) catch |err| return err;
+                std.testing.allocator.free(reply);
+            },
             .theme_background => |request| try session.applyBackground(request),
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);

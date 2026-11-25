@@ -13,6 +13,13 @@ pub const ListRequest = struct {
     json: bool = false,
 };
 
+pub const Share = union(enum) {
+    output: layout.OutputId,
+    window: []const u8,
+    show,
+    stop,
+};
+
 pub const Action = union(enum) {
     layout: layout.Command,
     list: ListRequest,
@@ -20,6 +27,8 @@ pub const Action = union(enum) {
     /// Print the colors. This is not a layout edit.
     theme_show,
     theme_background: layout.BackgroundRequest,
+    /// Offer one whole output. Not saved and not an undo step.
+    share: Share,
 };
 
 pub const Invocation = struct {
@@ -86,6 +95,17 @@ pub fn writeWorkspaces(session: *const layout.Session, json: bool, gpa: std.mem.
 
 pub fn writeOutputs(session: *const layout.Session, json: bool, gpa: std.mem.Allocator) ![]u8 {
     return session.writeOutputs(json, gpa);
+}
+
+/// Apply a share command. `show` returns the offer. The others return `ok`.
+pub fn runShare(session: *layout.Session, cmd: Share, gpa: std.mem.Allocator) ![]u8 {
+    switch (cmd) {
+        .show => return session.shareText(gpa),
+        .output => |id| try session.shareOutput(id),
+        .window => |name| try session.shareWindow(name),
+        .stop => try session.shareStop(),
+    }
+    return gpa.dupe(u8, "ok\n");
 }
 
 fn tokenize(text: []const u8, buf: []u8, out: *[24][]const u8) error{BadCommand}!usize {
@@ -266,6 +286,27 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         if (eql(toks[1], "unlock")) {
             try only(toks[2..], &.{ "password" });
             return .{ .layout = .{ .unlock = try required(toks[2..], "password") } };
+        }
+        if (eql(toks[1], "share")) {
+            if (toks.len < 3) return error.BadCommand;
+            if (eql(toks[2], "show")) {
+                try only(toks[3..], &.{});
+                return .{ .share = .show };
+            }
+            if (eql(toks[2], "stop")) {
+                try only(toks[3..], &.{});
+                return .{ .share = .stop };
+            }
+            try only(toks[2..], &.{ "output", "window" });
+            const output = try flag(toks[2..], "output");
+            const window = try flag(toks[2..], "window");
+            if (output != null and window != null) return error.BadFlag;
+            if (output) |text| return .{ .share = .{ .output = try number(text) } };
+            if (window) |name| {
+                if (name.len == 0) return error.BadFlag;
+                return .{ .share = .{ .window = name } };
+            }
+            return error.MissingFlag;
         }
         return error.BadCommand;
     }
@@ -517,6 +558,10 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
         .list, .theme_show => {},
         .theme_background => |request| try session.applyBackground(request),
         .layout => |cmd| try session.apply(cmd),
+        .share => |cmd| {
+            const text = try runShare(session, cmd, std.testing.allocator);
+            std.testing.allocator.free(text);
+        },
         .grant => |cmd| {
             var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer allocating.deinit();

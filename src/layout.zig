@@ -25,6 +25,8 @@ pub const OutputInfo = struct {
     height: u32,
     /// Layout divides the physical size by this. The protocol reports no scale, so it starts at 1.
     factor: u32 = 1,
+    /// wl_output name, the line a portal chooser matches. Empty until that event arrives.
+    name: []u8 = &.{},
 
     pub fn logicalWidth(self: OutputInfo) u32 {
         return self.width / @max(self.factor, 1);
@@ -469,6 +471,8 @@ pub const Session = struct {
     /// Salted hash of the passphrase. The passphrase itself is not stored.
     pass_hash: ?[]u8 = null,
     locked: bool = false,
+    /// The output offered to a portal. Not saved and not an undo step.
+    share_output: ?OutputId = null,
     undo_stack: std.ArrayList(Snapshot) = .empty,
     grants: GrantBook = .{},
 
@@ -490,6 +494,7 @@ pub const Session = struct {
         self.freeWindowList(&self.windows);
         self.freeNodeList(&self.nodes);
         self.workspaces.deinit(self.gpa);
+        for (self.outputs.items) |output| if (output.name.len > 0) self.gpa.free(output.name);
         self.outputs.deinit(self.gpa);
         for (self.undo_stack.items) |*snap| self.destroySnapshot(snap);
         self.undo_stack.deinit(self.gpa);
@@ -703,6 +708,45 @@ pub const Session = struct {
 
     pub fn outputInfo(self: *const Session, index: usize) OutputInfo {
         return self.outputs.items[index];
+    }
+
+    /// Remember the wl_output name for an output the compositor already reported.
+    pub fn noteOutputName(self: *Session, id: OutputId, name: []const u8) !void {
+        const index = self.outputIndex(id) orelse return error.UnknownOutput;
+        const copy = try self.gpa.dupe(u8, name);
+        if (self.outputs.items[index].name.len > 0) self.gpa.free(self.outputs.items[index].name);
+        self.outputs.items[index].name = copy;
+    }
+
+    /// Offer this whole output. A later offer replaces it. This is not an undo step.
+    pub fn shareOutput(self: *Session, id: OutputId) !void {
+        if (self.locked) return error.Locked;
+        if (self.outputIndex(id) == null) return error.UnknownOutput;
+        self.share_output = id;
+    }
+
+    /// Offer the whole output the window is on, not a crop of the client.
+    pub fn shareWindow(self: *Session, title: []const u8) !void {
+        if (self.locked) return error.Locked;
+        const id = self.findTitle(title) orelse return error.UnknownWindow;
+        const output = self.outputOf(self.at(id).?);
+        if (self.outputIndex(output) == null) return error.UnknownOutput;
+        self.share_output = output;
+    }
+
+    pub fn shareStop(self: *Session) !void {
+        if (self.locked) return error.Locked;
+        self.share_output = null;
+    }
+
+    /// `none` when nothing is offered. Otherwise the output id and its wl_output name.
+    pub fn shareText(self: *const Session, gpa: std.mem.Allocator) ![]u8 {
+        if (self.locked) return error.Locked;
+        const id = self.share_output orelse return gpa.dupe(u8, "none\n");
+        const index = self.outputIndex(id) orelse return gpa.dupe(u8, "none\n");
+        const name = self.outputs.items[index].name;
+        if (name.len == 0) return std.fmt.allocPrint(gpa, "{d}\n", .{id});
+        return std.fmt.allocPrint(gpa, "{d} {s}\n", .{ id, name });
     }
 
     fn rememberOutput(self: *Session, id: OutputId, x: i32, y: i32, width: u32, height: u32, place: bool) !void {

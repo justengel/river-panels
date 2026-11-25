@@ -291,6 +291,137 @@ test "a passphrase locks every output and undo does not unlock" {
     try std.testing.expect(session.isLocked());
 }
 
+test "session share offers one output and undo does not start or stop it" {
+    const layout = @import("layout.zig");
+    const store = "/tmp/river-panels-share-e37a/lock";
+    const stray = "/tmp/river-panels-share-e37a/share";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink(stray);
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try session.loadLock(store);
+    try session.noteOutputAt(1, 0, 0, 800, 600);
+    try session.noteOutputAt(2, 800, 0, 1280, 720);
+    try session.noteOutputName(1, "eDP-1");
+    try session.noteOutputName(2, "DP-1");
+
+    const depth = session.undoDepth();
+    const none = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(none);
+    try std.testing.expectEqualStrings("none\n", none);
+    try std.testing.expectEqual(depth, session.undoDepth());
+
+    try apply(&session, "session password --password river-panels-secret");
+    try std.testing.expectEqual(depth, session.undoDepth());
+    try apply(&session, "session lock");
+    try std.testing.expectError(error.Locked, shareLine(&session, "session share --output 2"));
+    try std.testing.expectError(error.Locked, shareLine(&session, "session share --window Firefox"));
+    try std.testing.expectError(error.Locked, shareLine(&session, "session share show"));
+    try std.testing.expectError(error.Locked, shareLine(&session, "session share stop"));
+    try apply(&session, "session unlock --password river-panels-secret");
+    const still_none = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(still_none);
+    try std.testing.expectEqualStrings("none\n", still_none);
+    try std.testing.expectEqual(depth, session.undoDepth());
+
+    try std.testing.expectError(error.BadFlag, shareLine(&session, "session share --output 2 --window Firefox"));
+    try std.testing.expectError(error.UnknownOutput, shareLine(&session, "session share --output 9"));
+    const refused = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(refused);
+    try std.testing.expectEqualStrings("none\n", refused);
+
+    const offered = try shareLine(&session, "session share --output 2");
+    defer std.testing.allocator.free(offered);
+    try std.testing.expectEqualStrings("ok\n", offered);
+    const shown = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(shown);
+    try std.testing.expectEqualStrings("2 DP-1\n", shown);
+    try std.testing.expectEqual(depth, session.undoDepth());
+
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .move_to_output = .{ .target = .{ .title = "Firefox" }, .output = 2 } });
+    try session.apply(.{ .new_window = .{ .title = "Save", .parent = .{ .title = "Firefox" } } });
+    const dialog = try shareLine(&session, "session share --window Save");
+    defer std.testing.allocator.free(dialog);
+    try std.testing.expectEqualStrings("ok\n", dialog);
+    const whole = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(whole);
+    try std.testing.expectEqualStrings("2 DP-1\n", whole);
+    try std.testing.expect(std.mem.indexOf(u8, whole, "400") == null);
+
+    try std.testing.expectError(error.UnknownWindow, shareLine(&session, "session share --window Missing"));
+    const kept = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("2 DP-1\n", kept);
+
+    const placed = session.undoDepth();
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const moved = try shareLine(&session, "session share --window Terminal");
+    defer std.testing.allocator.free(moved);
+    try std.testing.expectEqualStrings("ok\n", moved);
+    const home = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(home);
+    try std.testing.expectEqualStrings("1 eDP-1\n", home);
+    try std.testing.expectEqual(placed + 1, session.undoDepth());
+
+    try session.apply(.undo);
+    try std.testing.expect(session.findTitle("Terminal") == null);
+    try std.testing.expectEqual(placed, session.undoDepth());
+    const stayed = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(stayed);
+    try std.testing.expectEqualStrings("1 eDP-1\n", stayed);
+
+    const stopped = try shareLine(&session, "session share stop");
+    defer std.testing.allocator.free(stopped);
+    try std.testing.expectEqualStrings("ok\n", stopped);
+    const cleared = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(cleared);
+    try std.testing.expectEqualStrings("none\n", cleared);
+    try std.testing.expectEqual(placed, session.undoDepth());
+    try session.apply(.undo);
+    const not_restored = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(not_restored);
+    try std.testing.expectEqualStrings("none\n", not_restored);
+
+    const again = try shareLine(&session, "session share --output 2");
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings("ok\n", again);
+    const replaced = try shareLine(&session, "session share --output 1");
+    defer std.testing.allocator.free(replaced);
+    try std.testing.expectEqualStrings("ok\n", replaced);
+    const latest = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(latest);
+    try std.testing.expectEqualStrings("1 eDP-1\n", latest);
+    try session.apply(.undo);
+    const after_undo = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(after_undo);
+    try std.testing.expectEqualStrings("1 eDP-1\n", after_undo);
+
+    try apply(&session, "session lock");
+    try std.testing.expectError(error.Locked, shareLine(&session, "session share stop"));
+    try apply(&session, "session unlock --password river-panels-secret");
+    const held = try shareLine(&session, "session share show");
+    defer std.testing.allocator.free(held);
+    try std.testing.expectEqualStrings("1 eDP-1\n", held);
+
+    const hashed = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, store, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(hashed);
+    try std.testing.expect(std.mem.indexOf(u8, hashed, "DP-1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hashed, "eDP-1") == null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(std.testing.io, stray, std.testing.allocator, .limited(64)));
+}
+
+fn shareLine(session: *@import("layout.zig").Session, line: []const u8) ![]u8 {
+    const cli = @import("cli.zig");
+    var buf: [128]u8 = undefined;
+    const action = try cli.parseLine(line, &buf);
+    switch (action) {
+        .share => |cmd| return cli.runShare(session, cmd, std.testing.allocator),
+        else => return error.BadCommand,
+    }
+}
+
 fn apply(session: *@import("layout.zig").Session, line: []const u8) !void {
     const cli = @import("cli.zig");
     var buf: [128]u8 = undefined;
