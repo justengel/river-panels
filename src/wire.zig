@@ -738,7 +738,7 @@ pub const Conn = struct {
     fn pickGrant(self: *Conn) void {
         const sheet = self.sheet orelse return;
         if (self.pointer_surface != sheet.surface or self.pointer_y < 0) return;
-        const index = @divFloor(self.pointer_y, @as(i32, @intCast(list_row_h)));
+        const index = rowAt(self.adapter.session.theme, self.pointer_y) orelse return;
         if (index < 0) return;
         var reply: std.Io.Writer.Allocating = .init(self.gpa);
         defer reply.deinit();
@@ -757,8 +757,7 @@ pub const Conn = struct {
         const right = list.row_x + @as(i32, @intCast(list_row_w));
         if (self.pointer_x < list.row_x or self.pointer_x >= right) return null;
         const down = self.pointer_y - list.row_y;
-        if (down < 0) return null;
-        const index = @divFloor(down, @as(i32, @intCast(list_row_h)));
+        const index = rowAt(self.adapter.session.theme, down) orelse return null;
         const rows = listRowCount(list.visiting);
         if (index < 0 or index >= @as(i32, @intCast(rows))) return null;
         return switch (index) {
@@ -792,7 +791,7 @@ pub const Conn = struct {
         const edge_len = bar.edge_len;
         @memcpy(edge[0..edge_len], bar.edge[0..edge_len]);
         const visiting = self.paneVisiting(pane);
-        const anchor = listAnchor(point, output, self.adapter.origin_x, self.adapter.origin_y, listRowCount(visiting));
+        const anchor = listAnchor(point, output, self.adapter.origin_x, self.adapter.origin_y, listRowCount(visiting), self.adapter.session.theme);
         if (self.list == null) self.createList() catch return;
         const list = &self.list.?;
         list.pane = pane;
@@ -1111,13 +1110,16 @@ pub const Conn = struct {
         const count = try std.math.mul(u32, list.width, list.height);
         const pixels = try self.gpa.alloc(u32, count);
         @memset(pixels, 0);
+        const theme = self.adapter.session.theme;
+        const thick = listThick(theme);
+        const step = listStep(theme);
+        const box = glyphBox(theme.label_size);
         for (0..listRowCount(list.visiting)) |index| {
             const word = listWord(index, list.collapsed, list.flown, list.pinned, list.maximized);
-            const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
-            const theme = self.adapter.session.theme;
-            fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, list_row_h, theme.unselected);
-            const text_y = row_y + glyphInset(list_row_h, 7);
-            paintWord(pixels, list.width, list.height, word, list.row_x + 4, text_y, theme.glyph);
+            const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(step));
+            fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.unselected);
+            const text_y = row_y + glyphInset(thick, box.h);
+            paintWord(pixels, list.width, list.height, word, list.row_x + @as(i32, @intCast(theme.padding)), text_y, theme.glyph, box);
         }
         try self.commitList(pixels);
     }
@@ -1361,10 +1363,10 @@ pub const Conn = struct {
         }
     }
 
-    /// Outer 28px of the output. The bar under the pointer does not count as its own edge.
+    /// Outer bar-size of the output. The bar under the pointer does not count as its own edge.
     fn edgeBand(self: *const Conn, point: Point, skip: ?BarAxis) ?layout.SplitToward {
         const output = self.adapter.output orelse return null;
-        const band: i32 = layout.bar_thickness;
+        const band: i32 = @intCast(self.adapter.session.theme.bar_size);
         const left_edge = output.x + self.adapter.origin_x;
         const top_edge = output.y + self.adapter.origin_y;
         const right_edge = left_edge + @as(i32, @intCast(output.width));
@@ -2148,7 +2150,7 @@ pub const Conn = struct {
         defer self.gpa.free(found);
         for (self.grips.items) |*grip| grip.seen = false;
         for (found) |seam| {
-            const area = gripArea(seam, self.adapter.origin_x, self.adapter.origin_y) orelse continue;
+            const area = gripArea(seam, self.adapter.origin_x, self.adapter.origin_y, self.adapter.session.theme.bar_size) orelse continue;
             try self.showGrip(.{ .split = seam.node }, area);
         }
         var arranged = self.adapter.session.arrange(output, self.gpa) catch {
@@ -2160,7 +2162,7 @@ pub const Conn = struct {
             const id = layout.floatBarWindow(frame.pane) orelse continue;
             const sides = [_]layout.TabEdge{ .left, .right, .top, .bottom };
             for (sides) |side| {
-                const local = edgeArea(frame.outer, side, frame.edge) orelse continue;
+                const local = edgeArea(frame.outer, side, frame.edge, self.adapter.session.theme.bar_size) orelse continue;
                 try self.showGrip(.{ .edge = .{ .window = id, .side = side } }, .{
                     .x = local.x + self.adapter.origin_x,
                     .y = local.y + self.adapter.origin_y,
@@ -2517,10 +2519,12 @@ pub const Conn = struct {
         while (index < rows) : (index += 1) {
             const line = grants.rowText(&self.adapter.session, index, self.gpa) catch continue;
             defer self.gpa.free(line);
-            const top = @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
-            const y = top + glyphInset(list_row_h, 7);
+            const theme = self.adapter.session.theme;
+            const box = glyphBox(theme.label_size);
+            const top = @as(i32, @intCast(index)) * @as(i32, @intCast(listStep(theme)));
+            const y = top + glyphInset(listThick(theme), box.h);
             if (y >= @as(i32, @intCast(height))) break;
-            paintWord(pixels, width, height, line, 4, y, color_selected);
+            paintWord(pixels, width, height, line, @intCast(theme.padding), y, color_selected, box);
         }
         return pixels;
     }
@@ -2899,40 +2903,37 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, theme: layout.Theme)
             fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
         } else {
             const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
-            paintTitle(pixels, spec, slot, ink);
+            paintTitle(pixels, spec, slot, ink, theme);
         }
     }
     return pixels;
 }
 
-fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32) void {
+fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme) void {
     const edge = spec.edge[0..spec.edge_len];
     const side = std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right");
     const stacked = side or
         std.mem.eql(u8, spec.label[0..spec.label_len], "vertical-text") or
         std.mem.eql(u8, spec.orient[0..spec.orient_len], "vertical");
+    const box = glyphBox(theme.label_size);
+    const pad: i32 = @intCast(theme.padding);
     const local_x = slot.x - spec.x;
     const local_y = slot.y - spec.y;
-    const origin_x: i32 = if (stacked)
-        local_x + glyphInset(slot.width, 5)
-    else
-        local_x + 4;
-    const origin_y: i32 = if (stacked)
-        local_y + 4
-    else
-        local_y + glyphInset(slot.height, 7);
+    const origin_x: i32 = if (stacked) local_x + glyphInset(slot.width, box.w) else local_x + pad;
+    const origin_y: i32 = if (stacked) local_y + pad else local_y + glyphInset(slot.height, box.h);
     const title = if (slot.paint_len > 0) slot.paint[0..slot.paint_len] else slot.name[0..slot.name_len];
+    const step_x: i32 = @intCast(box.w + 1);
+    const step_y: i32 = @intCast(box.h + 1);
     for (title, 0..) |raw, index| {
-        const rows = glyph(raw) orelse continue;
         const step: i32 = @intCast(index);
-        const gx = if (stacked) origin_x else origin_x + step * 6;
-        const gy = if (stacked) origin_y + step * 8 else origin_y;
-        var row: u8 = 0;
-        while (row < 7) : (row += 1) {
-            var col: u8 = 0;
-            while (col < 5) : (col += 1) {
-                if ((rows[row] & (@as(u8, 0x10) >> @intCast(col))) == 0) continue;
-                stamp(pixels, spec, gx + col, gy + row, ink);
+        const gx = if (stacked) origin_x else origin_x + step * step_x;
+        const gy = if (stacked) origin_y + step * step_y else origin_y;
+        var row: u32 = 0;
+        while (row < box.h) : (row += 1) {
+            var col: u32 = 0;
+            while (col < box.w) : (col += 1) {
+                if (!glyphInk(raw, col, row, box)) continue;
+                stamp(pixels, spec, gx + @as(i32, @intCast(col)), gy + @as(i32, @intCast(row)), ink);
             }
         }
     }
@@ -3008,13 +3009,13 @@ fn listWord(index: usize, collapsed: bool, flown: bool, pinned: bool, maximized:
     return "visit end";
 }
 
-fn listAnchor(point: Point, output: layout.Rect, origin_x: i32, origin_y: i32, rows: usize) Point {
+fn listAnchor(point: Point, output: layout.Rect, origin_x: i32, origin_y: i32, rows: usize, theme: layout.Theme) Point {
     var x = point.x - origin_x;
     var y = point.y - origin_y;
     const limit_x: i32 = @intCast(output.width);
     const limit_y: i32 = @intCast(output.height);
     const rows_w: i32 = @intCast(list_row_w);
-    const rows_h: i32 = @as(i32, @intCast(list_row_h)) * @as(i32, @intCast(rows));
+    const rows_h: i32 = listSpan(theme, rows);
     if (x + rows_w > limit_x) x = limit_x - rows_w;
     if (y + rows_h > limit_y) y = limit_y - rows_h;
     if (x < 0) x = 0;
@@ -3036,19 +3037,64 @@ fn fillRaw(pixels: []u32, stride: u32, limit: u32, x: i32, y: i32, width: u32, h
     }
 }
 
-fn paintWord(pixels: []u32, width: u32, height: u32, word: []const u8, x: i32, y: i32, ink: u32) void {
+fn paintWord(pixels: []u32, width: u32, height: u32, word: []const u8, x: i32, y: i32, ink: u32, box: GlyphBox) void {
+    const step: i32 = @intCast(box.w + 1);
     for (word, 0..) |raw, index| {
-        const rows = glyph(raw) orelse continue;
-        const gx = x + @as(i32, @intCast(index)) * 6;
-        var row: u8 = 0;
-        while (row < 7) : (row += 1) {
-            var col: u8 = 0;
-            while (col < 5) : (col += 1) {
-                if ((rows[row] & (@as(u8, 0x10) >> @intCast(col))) == 0) continue;
-                stampRaw(pixels, width, height, gx + col, y + @as(i32, @intCast(row)), ink);
+        const gx = x + @as(i32, @intCast(index)) * step;
+        var row: u32 = 0;
+        while (row < box.h) : (row += 1) {
+            var col: u32 = 0;
+            while (col < box.w) : (col += 1) {
+                if (!glyphInk(raw, col, row, box)) continue;
+                stampRaw(pixels, width, height, gx + @as(i32, @intCast(col)), y + @as(i32, @intCast(row)), ink);
             }
         }
     }
+}
+
+const GlyphBox = struct { w: u32, h: u32 };
+
+fn glyphBox(label: u32) GlyphBox {
+    const h: u32 = if (label == 0) 1 else label;
+    const w: u32 = @intCast(@max((@as(u64, h) * 5) / 7, 1));
+    return .{ .w = w, .h = h };
+}
+
+fn glyphInk(raw: u8, col: u32, row: u32, box: GlyphBox) bool {
+    const rows = glyph(raw) orelse return false;
+    if (box.w == 0 or box.h == 0) return false;
+    const sx = (col * 5) / box.w;
+    const sy = (row * 7) / box.h;
+    if (sx >= 5 or sy >= 7) return false;
+    return (rows[@intCast(sy)] & (@as(u8, 0x10) >> @intCast(sx))) != 0;
+}
+
+/// Today's menu rows are 16px under a 28px bar. Scale with bar-size so an old theme stays put.
+fn listThick(theme: layout.Theme) u32 {
+    const scaled: u32 = @intCast((@as(u64, list_row_h) * theme.bar_size) / layout.bar_thickness);
+    return @max(scaled, 1);
+}
+
+fn listStep(theme: layout.Theme) u32 {
+    return std.math.add(u32, listThick(theme), theme.gap) catch std.math.maxInt(u32);
+}
+
+fn listSpan(theme: layout.Theme, rows: usize) i32 {
+    if (rows == 0) return 0;
+    const thick: i32 = @intCast(listThick(theme));
+    const step: i32 = @intCast(listStep(theme));
+    return step * @as(i32, @intCast(rows - 1)) + thick;
+}
+
+fn rowAt(theme: layout.Theme, down: i32) ?i32 {
+    if (down < 0) return null;
+    const thick: i32 = @intCast(listThick(theme));
+    const step: i32 = @intCast(listStep(theme));
+    if (step <= 0) return null;
+    const index = @divFloor(down, step);
+    const into = down - index * step;
+    if (into >= thick) return null;
+    return index;
 }
 
 fn stampRaw(pixels: []u32, width: u32, height: u32, x: i32, y: i32, color: u32) void {
@@ -4987,13 +5033,13 @@ fn expectSplit(conn: *Conn, output: layout.Rect, dragged_x: ?i32, dragged_y: ?i3
 
 const grip_thickness: u32 = 6;
 
-fn gripArea(seam: layout.Seam, origin_x: i32, origin_y: i32) ?layout.Rect {
+fn gripArea(seam: layout.Seam, origin_x: i32, origin_y: i32, bar: u32) ?layout.Rect {
     const total: u32 = if (seam.axis == .horizontal) seam.bounds.width else seam.bounds.height;
     if (total <= grip_thickness) return null;
     const span: u32 = @intCast((@as(u64, total) * seam.ratio_bps) / 10000);
     if (seam.axis == .horizontal) {
         const boundary = seam.bounds.x + @as(i32, @intCast(span));
-        const y = seam.bounds.y + @as(i32, layout.bar_thickness);
+        const y = seam.bounds.y + @as(i32, @intCast(bar));
         const bottom = seam.bounds.y + @as(i32, @intCast(seam.bounds.height));
         if (bottom <= y) return null;
         var x = boundary - @divTrunc(@as(i32, grip_thickness), 2);
@@ -5019,10 +5065,10 @@ fn gripArea(seam: layout.Seam, origin_x: i32, origin_y: i32) ?layout.Rect {
     };
 }
 
-fn edgeArea(outer: layout.Rect, side: layout.TabEdge, bar: layout.TabEdge) ?layout.Rect {
+fn edgeArea(outer: layout.Rect, side: layout.TabEdge, bar: layout.TabEdge, bar_size: u32) ?layout.Rect {
     if (side == bar) return null;
     const thick: i32 = @intCast(grip_thickness);
-    const bar_px: i32 = @intCast(layout.bar_thickness);
+    const bar_px: i32 = @intCast(bar_size);
     const x = outer.x;
     const y = outer.y;
     const w: i32 = @intCast(outer.width);
@@ -5902,6 +5948,65 @@ test "a name label paints the title into the tab slot" {
     try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
     try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(406, 11).?);
     try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 11).?);
+}
+
+test "bar metrics move the title glyphs and thicken the right-click list" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // 42px bar, 10px padding, 8px gap, 14px glyphs. The list row stays 16px at a
+    // 28px bar, so 42px is 24px rows with the gap after each one.
+    var buf: [128]u8 = undefined;
+    const action = try cli.parseLine("theme set --bar-size 42 --padding 10 --gap 8 --label-size 14", &buf);
+    switch (action) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    // Firefox is the unselected left tab. The old (4, 10) origin is padding now.
+    // F at label-size 14 starts at (10, 14) and still has ink on its last row.
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(10, 14).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(10, 27).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 41).?);
+    // The 8px gap sits at x=396. The selected tab used to start at x=400.
+    try std.testing.expectEqual(color_idle, conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(404, 0).?);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const list = conn.list orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i32, 8), list.row_x);
+    try std.testing.expectEqual(@as(i32, 8), list.row_y);
+    // Padding 10 moves "top" off x=12. The gap under the 24px row is empty.
+    try std.testing.expectEqual(color_idle, conn.menuPixel(12, 12).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(19, 13).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 32).?);
 }
 
 test "a left or right bar draws each title down its slot" {

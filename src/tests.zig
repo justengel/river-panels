@@ -412,6 +412,217 @@ test "session share offers one output and undo does not start or stop it" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(std.testing.io, stray, std.testing.allocator, .limited(64)));
 }
 
+test "theme metrics are saved with the colors and size the bars and a parentless float" {
+    const layout = @import("layout.zig");
+    const chrome = @import("chrome.zig");
+    const screen = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const store = "/tmp/river-panels-bar-metrics/theme";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink("/tmp/river-panels-bar-metrics-old");
+    try session.loadTheme(store);
+
+    const defaults = try session.themeText(session.gpa);
+    defer session.gpa.free(defaults);
+    try std.testing.expectEqualStrings(
+        \\bar 2C2C2C
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\bar-size 28
+        \\padding 4
+        \\gap 0
+        \\label-size 7
+        \\
+    , defaults);
+
+    try metricApply(&session, "panel add --name Firefox");
+    try metricApply(&session, "panel add --name Terminal");
+    const opened = try chrome.writeShell(&session, screen, 0, 0, std.testing.allocator);
+    defer std.testing.allocator.free(opened);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 800 28 name horizontal
+        \\tab 1 top 0 0 0 400 28 0 Firefox
+        \\tab 1 top 1 400 0 400 28 1 Terminal
+        \\content 1 0 28 800 572
+        \\
+    , opened);
+
+    // Colors stay when metrics are set, together or one flag at a time.
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00");
+    const depth = session.undoDepth();
+    try metricApply(&session, "theme set --bar-size 40 --padding 6 --gap 10 --label-size 14");
+    try std.testing.expectEqual(depth + 1, session.undoDepth());
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), session.theme.selected);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), session.theme.unselected);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), session.theme.glyph);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF00), session.theme.glyph_selected);
+    try std.testing.expectEqual(@as(u32, 40), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 10), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 14), session.theme.label_size);
+
+    const shown = try session.themeText(session.gpa);
+    defer session.gpa.free(shown);
+    try std.testing.expectEqualStrings(
+        \\bar 112233
+        \\selected 00AA00
+        \\unselected CC0000
+        \\glyph 0000FF
+        \\glyph-selected FFFF00
+        \\bar-size 40
+        \\padding 6
+        \\gap 10
+        \\label-size 14
+        \\
+    , shown);
+
+    const gapped = try chrome.writeShell(&session, screen, 0, 0, std.testing.allocator);
+    defer std.testing.allocator.free(gapped);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 800 40 name horizontal
+        \\tab 1 top 0 0 0 395 40 0 Firefox
+        \\tab 1 top 1 405 0 395 40 1 Terminal
+        \\content 1 0 40 800 560
+        \\
+    , gapped);
+
+    try metricApply(&session, "theme set --padding 9");
+    try std.testing.expectEqual(@as(u32, 40), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 9), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 10), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 14), session.theme.label_size);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+
+    // The same numbers are not another undo step.
+    const held = session.undoDepth();
+    try metricApply(&session, "theme set --bar-size 40 --padding 9 --gap 10 --label-size 14");
+    try std.testing.expectEqual(held, session.undoDepth());
+
+    var loaded = try layout.Session.init(std.testing.allocator);
+    defer loaded.deinit();
+    try loaded.loadTheme(store);
+    try std.testing.expectEqual(session.theme, loaded.theme);
+
+    // 0 or a missing number is refused, and the theme stays.
+    const stayed = try session.themeText(session.gpa);
+    defer session.gpa.free(stayed);
+    const refused = session.undoDepth();
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --bar-size 0"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --padding"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --gap 0"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --label-size"));
+    try std.testing.expectError(error.MissingFlag, metricLine("theme set"));
+    try std.testing.expectError(error.MissingFlag, metricLine("theme set --bar 112233"));
+    try std.testing.expectError(error.MissingFlag, metricLine("theme set --bar-size 32 --bar 112233"));
+    try std.testing.expectEqual(refused, session.undoDepth());
+    const after_refuse = try session.themeText(session.gpa);
+    defer session.gpa.free(after_refuse);
+    try std.testing.expectEqualStrings(stayed, after_refuse);
+
+    // One undo restores the previous metrics and writes them back.
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 40), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 10), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 14), session.theme.label_size);
+    var written = try layout.Session.init(std.testing.allocator);
+    defer written.deinit();
+    try written.loadTheme(store);
+    try std.testing.expectEqual(session.theme, written.theme);
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 28), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 4), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 0), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 7), session.theme.label_size);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    var restored = try layout.Session.init(std.testing.allocator);
+    defer restored.deinit();
+    try restored.loadTheme(store);
+    try std.testing.expectEqual(session.theme, restored.theme);
+    const back = try chrome.writeShell(&session, screen, 0, 0, std.testing.allocator);
+    defer std.testing.allocator.free(back);
+    try std.testing.expectEqualStrings(opened, back);
+
+    // An old theme file has no metric lines. The bars stay at today's size.
+    const old =
+        \\bar AA0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\background none
+        \\
+    ;
+    try writeWhole("/tmp/river-panels-bar-metrics-old", old);
+    var aged = try layout.Session.init(std.testing.allocator);
+    defer aged.deinit();
+    try aged.loadTheme("/tmp/river-panels-bar-metrics-old");
+    try std.testing.expectEqual(@as(u32, 0xFFAA0000), aged.theme.bar);
+    try std.testing.expectEqual(@as(u32, 28), aged.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 4), aged.theme.padding);
+    try std.testing.expectEqual(@as(u32, 0), aged.theme.gap);
+    try std.testing.expectEqual(@as(u32, 7), aged.theme.label_size);
+    try metricApply(&aged, "panel add --name Firefox");
+    const aged_shell = try chrome.writeShell(&aged, screen, 0, 0, std.testing.allocator);
+    defer std.testing.allocator.free(aged_shell);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 800 28 name horizontal
+        \\tab 1 top 0 0 0 800 28 1 Firefox
+        \\content 1 0 28 800 572
+        \\
+    , aged_shell);
+
+    // A parentless float's bar uses the same thickness.
+    var floated = try layout.Session.init(std.testing.allocator);
+    defer floated.deinit();
+    try metricApply(&floated, "panel add --name Note --float");
+    try metricApply(&floated, "theme set --bar-size 40");
+    const pane = layout.floatBarPane(floated.findTitle("Note").?);
+    var expect: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer expect.deinit();
+    try expect.writer.print(
+        \\shell {d} top 80 60 480 40 name horizontal
+        \\tab {d} top 0 80 60 480 40 1 Note
+        \\content {d} 80 100 480 280
+        \\
+    , .{ pane, pane, pane });
+    const float_shell = try chrome.writeShell(&floated, screen, 0, 0, std.testing.allocator);
+    defer std.testing.allocator.free(float_shell);
+    try std.testing.expectEqualStrings(expect.written(), float_shell);
+}
+
+fn writeWhole(path: [*:0]const u8, bytes: []const u8) !void {
+    const linux = std.os.linux;
+    const opened = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (linux.errno(opened) != .SUCCESS) return error.BadImage;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const n = linux.write(fd, bytes.ptr, bytes.len);
+    if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.BadImage;
+}
+
+fn metricLine(line: []const u8) !void {
+    const cli = @import("cli.zig");
+    var buf: [256]u8 = undefined;
+    _ = try cli.parseLine(line, &buf);
+}
+
+fn metricApply(session: *@import("layout.zig").Session, line: []const u8) !void {
+    const cli = @import("cli.zig");
+    var buf: [256]u8 = undefined;
+    const action = try cli.parseLine(line, &buf);
+    switch (action) {
+        .layout => |cmd| try session.apply(cmd),
+        else => return error.BadCommand,
+    }
+}
+
 fn shareLine(session: *@import("layout.zig").Session, line: []const u8) ![]u8 {
     const cli = @import("cli.zig");
     var buf: [128]u8 = undefined;

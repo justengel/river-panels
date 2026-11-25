@@ -165,7 +165,7 @@ fn writeFrames(session: *const layout.Session, arranged: *const layout.Arrangeme
                 @tagName(frame.name_orientation),
             });
             for (frame.tabs, 0..) |tab, slot| {
-                const span = tabSpan(frame, slot);
+                const span = tabSpan(frame, slot, session.theme.gap);
                 const title = session.windowTitle(tab) orelse "";
                 const selected: u8 = if (frame.selected == tab) 1 else 0;
                 try writer.print("tab {d} {s} {d} {d} {d} {d} {d} {d} {s}\n", .{
@@ -194,14 +194,14 @@ fn writeFrames(session: *const layout.Session, arranged: *const layout.Arrangeme
 
 const Slot = struct { x: i32, y: i32, width: u32, height: u32 };
 
-fn tabSpan(frame: layout.PaneFrame, slot: usize) Slot {
+fn tabSpan(frame: layout.PaneFrame, slot: usize, gap: u32) Slot {
     const count = frame.tabs.len;
     const along = switch (frame.edge) {
         .top, .bottom => frame.bar.width,
         .left, .right => frame.bar.height,
     };
-    const start = slotStart(along, count, slot);
-    const len = slotLen(along, count, slot);
+    const start = layout.slotStart(along, count, slot, gap);
+    const len = layout.slotLen(along, count, slot, gap);
     return switch (frame.edge) {
         .top, .bottom => .{
             .x = frame.bar.x + @as(i32, @intCast(start)),
@@ -216,20 +216,6 @@ fn tabSpan(frame: layout.PaneFrame, slot: usize) Slot {
             .height = len,
         },
     };
-}
-
-fn slotStart(total: u32, count: usize, slot: usize) u32 {
-    var start: u32 = 0;
-    for (0..slot) |index| start += slotLen(total, count, index);
-    return start;
-}
-
-fn slotLen(total: u32, count: usize, slot: usize) u32 {
-    if (count == 0 or total == 0) return 0;
-    const n: u32 = @intCast(count);
-    const base = total / n;
-    const extra = total % n;
-    return base + @intFromBool(slot < extra);
 }
 
 fn labelName(mode: layout.LabelMode) []const u8 {

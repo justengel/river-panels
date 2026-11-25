@@ -171,14 +171,32 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return error.MissingFlag;
         }
         if (eql(toks[1], "set")) {
-            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected" });
-            return .{ .layout = .{ .set_theme = .{
-                .bar = try rgb(try required(toks[2..], "bar")),
-                .selected = try rgb(try required(toks[2..], "selected")),
-                .unselected = try rgb(try required(toks[2..], "unselected")),
-                .glyph = try rgb(try required(toks[2..], "glyph")),
-                .glyph_selected = try rgb(try required(toks[2..], "glyph-selected")),
-            } } };
+            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size" });
+            const bar = try flag(toks[2..], "bar");
+            const selected = try flag(toks[2..], "selected");
+            const unselected = try flag(toks[2..], "unselected");
+            const glyph_color = try flag(toks[2..], "glyph");
+            const glyph_selected = try flag(toks[2..], "glyph-selected");
+            const any_color = bar != null or selected != null or unselected != null or glyph_color != null or glyph_selected != null;
+            const all_color = bar != null and selected != null and unselected != null and glyph_color != null and glyph_selected != null;
+            if (any_color and !all_color) return error.MissingFlag;
+            const bar_size = try metric(toks[2..], "bar-size");
+            const padding = try metric(toks[2..], "padding");
+            const gap = try metric(toks[2..], "gap");
+            const label_size = try metric(toks[2..], "label-size");
+            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null) return error.MissingFlag;
+            var edit: layout.ThemeEdit = .{
+                .bar_size = bar_size,
+                .padding = padding,
+                .gap = gap,
+                .label_size = label_size,
+            };
+            if (bar) |text| edit.bar = try rgb(text);
+            if (selected) |text| edit.selected = try rgb(text);
+            if (unselected) |text| edit.unselected = try rgb(text);
+            if (glyph_color) |text| edit.glyph = try rgb(text);
+            if (glyph_selected) |text| edit.glyph_selected = try rgb(text);
+            return .{ .layout = .{ .set_theme = edit } };
         }
         return error.BadCommand;
     }
@@ -540,6 +558,13 @@ fn rgb(text: []const u8) error{BadFlag}!u32 {
     return 0xFF000000 | value;
 }
 
+fn metric(toks: []const []const u8, name: []const u8) error{BadFlag}!?u32 {
+    const text = try flag(toks, name) orelse return null;
+    const n = try number(text);
+    if (n == 0) return error.BadFlag;
+    return n;
+}
+
 fn number(text: []const u8) error{BadFlag}!u32 {
     return intOf(u32, text);
 }
@@ -604,11 +629,12 @@ test "flags add, open, split, and place a tab" {
     try std.testing.expectError(error.MissingFlag, parseLine("split ratio", &buf));
 
     const theme = try parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), theme.layout.set_theme.bar);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), theme.layout.set_theme.selected);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), theme.layout.set_theme.unselected);
-    try std.testing.expectEqual(@as(u32, 0xFF0000FF), theme.layout.set_theme.glyph);
-    try std.testing.expectEqual(@as(u32, 0xFFFFFF00), theme.layout.set_theme.glyph_selected);
+    try std.testing.expectEqual(@as(?u32, 0xFF112233), theme.layout.set_theme.bar);
+    try std.testing.expectEqual(@as(?u32, 0xFF00AA00), theme.layout.set_theme.selected);
+    try std.testing.expectEqual(@as(?u32, 0xFFCC0000), theme.layout.set_theme.unselected);
+    try std.testing.expectEqual(@as(?u32, 0xFF0000FF), theme.layout.set_theme.glyph);
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFF00), theme.layout.set_theme.glyph_selected);
+    try std.testing.expect(theme.layout.set_theme.bar_size == null);
     try std.testing.expect(try parseLine("theme show", &buf) == .theme_show);
     try std.testing.expectError(error.BadFlag, parseLine("theme set --bar gg0000 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf));
     try std.testing.expectError(error.MissingFlag, parseLine("theme set --bar 112233", &buf));

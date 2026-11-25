@@ -75,7 +75,7 @@ pub const NewWindowRule = enum { tab, split, float };
 pub const SplitToward = enum { left, right, above, below };
 pub const SplitAxis = enum { horizontal, vertical };
 
-/// Colors the session paints. The default is the gray bar we already draw.
+/// Colors and sizes the session paints. The defaults are the bar we already draw.
 pub const Theme = struct {
     /// The bar around the slots.
     bar: u32 = 0xFF2C2C2C,
@@ -87,6 +87,39 @@ pub const Theme = struct {
     glyph: u32 = 0xFFE6E6E6,
     /// Glyph on the focused slot.
     glyph_selected: u32 = 0xFF1A1A1A,
+    /// Thickness of a tab bar and of a parentless float's bar. 28 is today's bar.
+    bar_size: u32 = bar_thickness,
+    /// Inset of a title inside a slot, and of a list row's text.
+    padding: u32 = 4,
+    /// Space between slots. Zero is the flush split the bars use today.
+    gap: u32 = 0,
+    /// Glyph height. Width is 5/7 of this, so 7 is the 5 by 7 bitmap.
+    label_size: u32 = 7,
+};
+
+/// A theme change that leaves out whatever the command did not set.
+pub const ThemeEdit = struct {
+    bar: ?u32 = null,
+    selected: ?u32 = null,
+    unselected: ?u32 = null,
+    glyph: ?u32 = null,
+    glyph_selected: ?u32 = null,
+    bar_size: ?u32 = null,
+    padding: ?u32 = null,
+    gap: ?u32 = null,
+    label_size: ?u32 = null,
+
+    pub fn applyTo(self: ThemeEdit, theme: *Theme) void {
+        if (self.bar) |value| theme.bar = value;
+        if (self.selected) |value| theme.selected = value;
+        if (self.unselected) |value| theme.unselected = value;
+        if (self.glyph) |value| theme.glyph = value;
+        if (self.glyph_selected) |value| theme.glyph_selected = value;
+        if (self.bar_size) |value| theme.bar_size = value;
+        if (self.padding) |value| theme.padding = value;
+        if (self.gap) |value| theme.gap = value;
+        if (self.label_size) |value| theme.label_size = value;
+    }
 };
 
 /// A picture the session has already read. Pixels are `0xAARRGGBB`.
@@ -158,8 +191,8 @@ pub const Command = union(enum) {
         node: ?NodeId = null,
         ratio_bps: u16,
     },
-    /// Replace the colors the bars and the right-click list paint.
-    set_theme: Theme,
+    /// Change the colors or the bar metrics. Omitted fields stay as they are.
+    set_theme: ThemeEdit,
     /// Fill the output behind the windows. The image pixels are borrowed until applied.
     set_background: union(enum) {
         color: u32,
@@ -517,6 +550,10 @@ pub const Session = struct {
         try writer.print("unselected {s}\n", .{hex6(self.theme.unselected)});
         try writer.print("glyph {s}\n", .{hex6(self.theme.glyph)});
         try writer.print("glyph-selected {s}\n", .{hex6(self.theme.glyph_selected)});
+        try writer.print("bar-size {d}\n", .{self.theme.bar_size});
+        try writer.print("padding {d}\n", .{self.theme.padding});
+        try writer.print("gap {d}\n", .{self.theme.gap});
+        try writer.print("label-size {d}\n", .{self.theme.label_size});
     }
 
     /// Load a saved theme from the owner config file. A missing file keeps the
@@ -563,6 +600,14 @@ pub const Session = struct {
             } else if (std.mem.eql(u8, key, "glyph-selected")) {
                 theme.glyph_selected = try parseRgb(value);
                 saw[4] = true;
+            } else if (std.mem.eql(u8, key, "bar-size")) {
+                theme.bar_size = try parseCount(value, false);
+            } else if (std.mem.eql(u8, key, "padding")) {
+                theme.padding = try parseCount(value, false);
+            } else if (std.mem.eql(u8, key, "gap")) {
+                theme.gap = try parseCount(value, true);
+            } else if (std.mem.eql(u8, key, "label-size")) {
+                theme.label_size = try parseCount(value, false);
             } else if (std.mem.eql(u8, key, "background")) {
                 if (std.mem.eql(u8, value, "none")) {
                     kind = .none;
@@ -669,7 +714,7 @@ pub const Session = struct {
         if (cmd == .lock_screen) return self.cmdLock();
         if (cmd == .undo) return self.undo();
         try self.preflight(cmd);
-        if (self.sameOutput(cmd) or self.sameFactor(cmd) or self.sameDialog(cmd)) return;
+        if (self.sameOutput(cmd) or self.sameFactor(cmd) or self.sameDialog(cmd) or self.sameMetrics(cmd)) return;
         try self.undo_stack.ensureUnusedCapacity(self.gpa, 1);
         const snap = try self.snapshot();
         self.applyLive(cmd) catch |err| {
@@ -799,6 +844,13 @@ pub const Session = struct {
         if (cmd != .set_output_factor) return false;
         const index = self.outputIndex(cmd.set_output_factor.output) orelse return false;
         return self.outputs.items[index].factor == cmd.set_output_factor.factor;
+    }
+
+    fn sameMetrics(self: *const Session, cmd: Command) bool {
+        if (cmd != .set_theme) return false;
+        var next = self.theme;
+        cmd.set_theme.applyTo(&next);
+        return std.meta.eql(next, self.theme);
     }
 
     fn sameDialog(self: *const Session, cmd: Command) bool {
@@ -1028,7 +1080,7 @@ pub const Session = struct {
 
         const ws = self.workspaces.items[ws_index];
         if (ws.root) |root| {
-            const area = rootArea(self.nodes.items[root].?, output);
+            const area = rootArea(self.nodes.items[root].?, output, self.theme.bar_size);
             try self.layoutNode(root, area, &placements, &built, &tabs, gpa, limit);
         }
         if (ws.maximized) |maximized| {
@@ -1169,7 +1221,7 @@ pub const Session = struct {
             max_i,
             collapsed,
             @intFromBool(ws.focused_pane != null),
-            bar_thickness,
+            self.theme.bar_size,
             ws.id,
         });
 
@@ -1508,7 +1560,11 @@ pub const Session = struct {
                 if (spec.ratio_bps < 100 or spec.ratio_bps > 9900 or spec.ratio_bps % 100 != 0) return error.BadCommand;
                 _ = try self.ratioNode(spec.node);
             },
-            .set_theme => {},
+            .set_theme => |edit| {
+                if (countZero(edit.bar_size) or countZero(edit.padding) or countZero(edit.gap) or countZero(edit.label_size)) {
+                    return error.BadFlag;
+                }
+            },
             .set_background => {},
             .change_edge, .change_label_mode, .change_name_orientation => {
                 if (self.workspaces.items[self.focused_workspace].focused_pane == null) {
@@ -1581,8 +1637,8 @@ pub const Session = struct {
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
             .split => |spec| try self.cmdSplit(spec),
             .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
-            .set_theme => |theme| {
-                self.theme = theme;
+            .set_theme => |edit| {
+                edit.applyTo(&self.theme);
                 try self.saveTheme();
             },
             .set_background => |spec| switch (spec) {
@@ -2558,7 +2614,7 @@ pub const Session = struct {
                 .tab_len = tabs.items.len - tab_start,
             });
         } else {
-            const bars = barRects(rect, present);
+            const bars = barRects(rect, present, self.theme.bar_size);
             for (shown.bars, 0..) |bar, index| {
                 if (!present[index]) continue;
                 const tab_start = tabs.items.len;
@@ -2579,7 +2635,7 @@ pub const Session = struct {
             }
         }
 
-        const laid = barRects(rect, present);
+        const laid = barRects(rect, present, self.theme.bar_size);
         const filler = self.paneFiller(shown);
         for (shown.bars, 0..) |bar, index| {
             for (bar.items, 0..) |wid, slot| {
@@ -2588,7 +2644,7 @@ pub const Session = struct {
                 // A flyout stays in its slot and hangs over the pane.
                 const window = self.at(wid) orelse continue;
                 const flown = !shown.collapsed and window.flyout;
-                const hang = hangRect(slotEdge(index), laid.rects[index], laid.content, slot, bar.items.len);
+                const hang = hangRect(slotEdge(index), laid.rects[index], laid.content, slot, bar.items.len, self.theme.gap);
                 try placements.append(gpa, .{
                     .window = wid,
                     .rect = if (shown.collapsed) rect else if (flown) hang else laid.content,
@@ -2632,7 +2688,7 @@ pub const Session = struct {
                 rect = output;
                 collapsed = false;
             } else if (collapsed and window.parent != null) {
-                rect.height = @min(bar_thickness, rect.height);
+                rect.height = @min(self.theme.bar_size, rect.height);
             }
             const visible = self.floatVisible(window, ws.maximized);
             const depth = self.dialogDepth(window.id);
@@ -2640,10 +2696,10 @@ pub const Session = struct {
             // A parentless float keeps a bar, and a collapsed one keeps only that bar.
             // A dialog stays a bare rectangle over its parent.
             if (window.parent == null and visible) {
-                const outer = if (collapsed) barStrip(rect, window.chrome_edge) else rect;
+                const outer = if (collapsed) barStrip(rect, window.chrome_edge, self.theme.bar_size) else rect;
                 var present: [4]bool = @splat(false);
                 present[edgeSlot(window.chrome_edge)] = true;
-                const bars = barRects(outer, present);
+                const bars = barRects(outer, present, self.theme.bar_size);
                 client = bars.content;
                 const tab_start = tabs.items.len;
                 try tabs.append(gpa, window.id);
@@ -2722,7 +2778,7 @@ pub const Session = struct {
         switch (node) {
             .pane => |pane| if (pane.collapsed) {
                 _ = axis;
-                return bar_thickness;
+                return self.theme.bar_size;
             } else return null,
             .split => return null,
         }
@@ -3040,24 +3096,24 @@ fn writeIndent(indent: usize, writer: *std.Io.Writer) !void {
     while (left > 0) : (left -= 1) try writer.writeAll("  ");
 }
 
-fn rootArea(node: Node, output: Rect) Rect {
+fn rootArea(node: Node, output: Rect, thick: u32) Rect {
     switch (node) {
         .split => return output,
         .pane => |pane| {
             if (!pane.collapsed) return output;
             return switch (primaryEdge(pane)) {
-                .top => .{ .x = output.x, .y = output.y, .width = output.width, .height = @min(bar_thickness, output.height) },
+                .top => .{ .x = output.x, .y = output.y, .width = output.width, .height = @min(thick, output.height) },
                 .bottom => .{
                     .x = output.x,
-                    .y = output.y + @as(i32, @intCast(output.height - @min(bar_thickness, output.height))),
+                    .y = output.y + @as(i32, @intCast(output.height - @min(thick, output.height))),
                     .width = output.width,
-                    .height = @min(bar_thickness, output.height),
+                    .height = @min(thick, output.height),
                 },
-                .left => .{ .x = output.x, .y = output.y, .width = @min(bar_thickness, output.width), .height = output.height },
+                .left => .{ .x = output.x, .y = output.y, .width = @min(thick, output.width), .height = output.height },
                 .right => .{
-                    .x = output.x + @as(i32, @intCast(output.width - @min(bar_thickness, output.width))),
+                    .x = output.x + @as(i32, @intCast(output.width - @min(thick, output.width))),
                     .y = output.y,
-                    .width = @min(bar_thickness, output.width),
+                    .width = @min(thick, output.width),
                     .height = output.height,
                 },
             };
@@ -3101,9 +3157,9 @@ const BarLayout = struct {
     content: Rect,
 };
 
-fn barStrip(rect: Rect, edge: TabEdge) Rect {
-    const across = @min(bar_thickness, rect.height);
-    const down = @min(bar_thickness, rect.width);
+fn barStrip(rect: Rect, edge: TabEdge, thick: u32) Rect {
+    const across = @min(thick, rect.height);
+    const down = @min(thick, rect.width);
     return switch (edge) {
         .top => .{ .x = rect.x, .y = rect.y, .width = rect.width, .height = across },
         .bottom => .{
@@ -3122,13 +3178,13 @@ fn barStrip(rect: Rect, edge: TabEdge) Rect {
     };
 }
 
-fn hangRect(edge: TabEdge, bar: Rect, content: Rect, slot: usize, count: usize) Rect {
+fn hangRect(edge: TabEdge, bar: Rect, content: Rect, slot: usize, count: usize, gap: u32) Rect {
     const along: u32 = switch (edge) {
         .top, .bottom => bar.width,
         .left, .right => bar.height,
     };
-    const start = slotStart(along, count, slot);
-    const len = slotLen(along, count, slot);
+    const start = slotStart(along, count, slot, gap);
+    const len = slotLen(along, count, slot, gap);
     const depth: u32 = switch (edge) {
         .top, .bottom => if (content.height > 1) content.height / 2 else content.height,
         .left, .right => if (content.width > 1) content.width / 2 else content.width,
@@ -3161,31 +3217,37 @@ fn hangRect(edge: TabEdge, bar: Rect, content: Rect, slot: usize, count: usize) 
     };
 }
 
-fn slotStart(total: u32, count: usize, slot: usize) u32 {
+pub fn slotStart(total: u32, count: usize, slot: usize, gap: u32) u32 {
     var start: u32 = 0;
-    for (0..slot) |index| start += slotLen(total, count, index);
+    for (0..slot) |index| {
+        start += slotLen(total, count, index, gap);
+        if (index + 1 < count) start +|= gap;
+    }
     return start;
 }
 
-fn slotLen(total: u32, count: usize, slot: usize) u32 {
+pub fn slotLen(total: u32, count: usize, slot: usize, gap: u32) u32 {
     if (count == 0 or total == 0) return 0;
     const n: u32 = @intCast(count);
-    const base = total / n;
-    const extra = total % n;
+    const gaps: u32 = if (n <= 1) 0 else std.math.mul(u32, n - 1, gap) catch return 0;
+    const usable = if (total > gaps) total - gaps else 0;
+    if (usable == 0) return 0;
+    const base = usable / n;
+    const extra = usable % n;
     return base + @intFromBool(slot < extra);
 }
 
-fn barRects(outer: Rect, present: [4]bool) BarLayout {
+fn barRects(outer: Rect, present: [4]bool, thick: u32) BarLayout {
     var rest = outer;
     var rects: [4]Rect = @splat(.{ .x = 0, .y = 0, .width = 0, .height = 0 });
     if (present[0] and rest.height > 0) {
-        const h = @min(bar_thickness, rest.height);
+        const h = @min(thick, rest.height);
         rects[0] = .{ .x = rest.x, .y = rest.y, .width = rest.width, .height = h };
         rest.y += @intCast(h);
         rest.height -= h;
     }
     if (present[1] and rest.height > 0) {
-        const h = @min(bar_thickness, rest.height);
+        const h = @min(thick, rest.height);
         rects[1] = .{
             .x = rest.x,
             .y = rest.y + @as(i32, @intCast(rest.height - h)),
@@ -3195,13 +3257,13 @@ fn barRects(outer: Rect, present: [4]bool) BarLayout {
         rest.height -= h;
     }
     if (present[2] and rest.width > 0) {
-        const w = @min(bar_thickness, rest.width);
+        const w = @min(thick, rest.width);
         rects[2] = .{ .x = rest.x, .y = rest.y, .width = w, .height = rest.height };
         rest.x += @intCast(w);
         rest.width -= w;
     }
     if (present[3] and rest.width > 0) {
-        const w = @min(bar_thickness, rest.width);
+        const w = @min(thick, rest.width);
         rects[3] = .{
             .x = rest.x + @as(i32, @intCast(rest.width - w)),
             .y = rest.y,
@@ -3672,6 +3734,17 @@ fn parseRgb(text: []const u8) !u32 {
         value = (value << 4) | digit;
     }
     return 0xFF000000 | value;
+}
+
+fn parseCount(text: []const u8, allow_zero: bool) !u32 {
+    const n = std.fmt.parseInt(u32, text, 10) catch return error.BadImage;
+    if (n == 0 and !allow_zero) return error.BadImage;
+    return n;
+}
+
+fn countZero(value: ?u32) bool {
+    const n = value orelse return false;
+    return n == 0;
 }
 
 fn hex6(color: u32) [6]u8 {
@@ -4292,6 +4365,10 @@ test "theme set replaces the colors and undo restores them" {
         \\unselected 2C2C2C
         \\glyph E6E6E6
         \\glyph-selected 1A1A1A
+        \\bar-size 28
+        \\padding 4
+        \\gap 0
+        \\label-size 7
         \\
     , shown);
 
@@ -4302,7 +4379,13 @@ test "theme set replaces the colors and undo restores them" {
         .glyph = 0xFF0000FF,
         .glyph_selected = 0xFFFFFF00,
     };
-    try session.apply(.{ .set_theme = next });
+    try session.apply(.{ .set_theme = .{
+        .bar = next.bar,
+        .selected = next.selected,
+        .unselected = next.unselected,
+        .glyph = next.glyph,
+        .glyph_selected = next.glyph_selected,
+    } });
     try std.testing.expectEqual(next, session.theme);
     try std.testing.expectEqual(before + 1, session.undoDepth());
     const painted = try session.themeText(session.gpa);
@@ -4313,6 +4396,10 @@ test "theme set replaces the colors and undo restores them" {
         \\unselected CC0000
         \\glyph 0000FF
         \\glyph-selected FFFF00
+        \\bar-size 28
+        \\padding 4
+        \\gap 0
+        \\label-size 7
         \\
     , painted);
 
@@ -4434,7 +4521,13 @@ test "a theme is saved in the config store and a new session loads it" {
         .glyph = 0xFFFFFFFF,
         .glyph_selected = 0xFFFFFF00,
     };
-    try session.apply(.{ .set_theme = painted });
+    try session.apply(.{ .set_theme = .{
+        .bar = painted.bar,
+        .selected = painted.selected,
+        .unselected = painted.unselected,
+        .glyph = painted.glyph,
+        .glyph_selected = painted.glyph_selected,
+    } });
     try session.applyBackground(.{ .color = 0xFF112233 });
     const ppm = "P6\n1 1\n255\n" ++ "\xff\x60\x00";
     try writeBytes("/tmp/river-panels-theme-orange.ppm", ppm);
