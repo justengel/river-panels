@@ -138,10 +138,20 @@ fn handle(
 }
 
 fn writeShell(adapter: *river.Adapter, writer: *std.Io.Writer, gpa: std.mem.Allocator) !void {
-    const output = adapter.output orelse layout.default_output;
-    const shell = try chrome.writeShell(&adapter.session, output, adapter.origin_x, adapter.origin_y, gpa);
-    defer gpa.free(shell);
-    try writer.writeAll(shell);
+    if (adapter.session.outputLen() == 0) {
+        const output = adapter.output orelse layout.default_output;
+        const shell = try chrome.writeShell(&adapter.session, output, adapter.origin_x, adapter.origin_y, gpa);
+        defer gpa.free(shell);
+        try writer.writeAll(shell);
+        return;
+    }
+    var index: usize = 0;
+    while (index < adapter.session.outputLen()) : (index += 1) {
+        const info = adapter.session.outputInfo(index);
+        const shell = try chrome.writeOutputShell(&adapter.session, info.id, gpa);
+        defer gpa.free(shell);
+        try writer.writeAll(shell);
+    }
 }
 
 fn next(rest: *[]const u8) []const u8 {

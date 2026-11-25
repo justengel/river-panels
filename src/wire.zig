@@ -111,9 +111,11 @@ const BarSpec = struct {
     width: u32 = 0,
     height: u32 = 0,
     slots: std.ArrayList(Slot) = .empty,
+    output: u32 = 0,
 };
 const Bar = struct {
     pane: u32,
+    output: u32 = 0,
     edge: [8]u8 = @splat(0),
     edge_len: u8 = 0,
     x: i32 = 0,
@@ -1630,15 +1632,27 @@ pub const Conn = struct {
 
     fn paintBars(self: *Conn) !void {
         if (self.compositor == 0 or self.shm == 0) return;
-        const output = self.adapter.output orelse return;
-        const text = try chrome.writeShell(&self.adapter.session, output, self.adapter.origin_x, self.adapter.origin_y, self.gpa);
-        defer self.gpa.free(text);
         var specs: std.ArrayList(BarSpec) = .empty;
         defer {
             for (specs.items) |*spec| spec.slots.deinit(self.gpa);
             specs.deinit(self.gpa);
         }
-        try parseBars(self.gpa, text, &specs);
+        if (self.adapter.session.outputLen() == 0) {
+            const output = self.adapter.output orelse return;
+            const text = try chrome.writeShell(&self.adapter.session, output, self.adapter.origin_x, self.adapter.origin_y, self.gpa);
+            defer self.gpa.free(text);
+            try parseBars(self.gpa, text, &specs);
+        } else {
+            var index: usize = 0;
+            while (index < self.adapter.session.outputLen()) : (index += 1) {
+                const info = self.adapter.session.outputInfo(index);
+                const text = try chrome.writeOutputShell(&self.adapter.session, info.id, self.gpa);
+                defer self.gpa.free(text);
+                const before = specs.items.len;
+                try parseBars(self.gpa, text, &specs);
+                for (specs.items[before..]) |*spec| spec.output = info.id;
+            }
+        }
         self.stampIds(&specs);
         for (self.bars.items) |*bar| bar.seen = false;
         // River's reorder hash is the sequence of node pointers. A shell created
@@ -2022,10 +2036,25 @@ pub const Conn = struct {
     }
 
     fn stampIds(self: *Conn, specs: *std.ArrayList(BarSpec)) void {
-        const output = self.adapter.output orelse return;
-        var arranged = self.adapter.session.arrange(output, self.gpa) catch return;
-        defer arranged.deinit();
+        if (self.adapter.session.outputLen() < 2) {
+            const output = self.adapter.output orelse return;
+            var arranged = self.adapter.session.arrange(output, self.gpa) catch return;
+            defer arranged.deinit();
+            stampFrom(specs, null, &arranged);
+            return;
+        }
+        var index: usize = 0;
+        while (index < self.adapter.session.outputLen()) : (index += 1) {
+            const info = self.adapter.session.outputInfo(index);
+            var arranged = self.adapter.session.arrangeOutput(info.id, self.gpa) catch continue;
+            defer arranged.deinit();
+            stampFrom(specs, info.id, &arranged);
+        }
+    }
+
+    fn stampFrom(specs: *std.ArrayList(BarSpec), output: ?u32, arranged: *const layout.Arrangement) void {
         for (specs.items) |*spec| {
+            if (output) |id| if (spec.output != id) continue;
             if (!std.mem.eql(u8, spec.label[0..spec.label_len], "id")) continue;
             for (arranged.frames) |frame| {
                 if (frame.pane != spec.pane) continue;
@@ -2042,7 +2071,7 @@ pub const Conn = struct {
 
     fn barFor(self: *Conn, spec: *const BarSpec) !*Bar {
         for (self.bars.items) |*bar| {
-            if (bar.pane == spec.pane and std.mem.eql(u8, bar.edge[0..bar.edge_len], spec.edge[0..spec.edge_len])) return bar;
+            if (bar.output == spec.output and bar.pane == spec.pane and std.mem.eql(u8, bar.edge[0..bar.edge_len], spec.edge[0..spec.edge_len])) return bar;
         }
         const surface = self.allocId();
         const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
@@ -2059,6 +2088,7 @@ pub const Conn = struct {
         end(&self.out, got);
         try self.bars.append(self.gpa, .{
             .pane = spec.pane,
+            .output = spec.output,
             .edge = spec.edge,
             .edge_len = spec.edge_len,
             .surface = surface,
@@ -3257,6 +3287,52 @@ test "a render commits one shell surface for the top bar" {
     try std.testing.expect(commitFollowsSync(&conn, shell.shell, shell.surface));
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(400, 0).?);
+}
+
+test "a second output draws its own bar and an empty output draws none" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const second = try server(&bytes, std.testing.allocator, 4, op_output_event);
+    try putU32(&bytes, std.testing.allocator, 21);
+    end(&bytes, second);
+    const position = try server(&bytes, std.testing.allocator, 21, 2);
+    try putI32(&bytes, std.testing.allocator, 800);
+    try putI32(&bytes, std.testing.allocator, 0);
+    end(&bytes, position);
+    const dimensions = try server(&bytes, std.testing.allocator, 21, 3);
+    try putI32(&bytes, std.testing.allocator, 1280);
+    try putI32(&bytes, std.testing.allocator, 720);
+    end(&bytes, dimensions);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const first = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), first.count);
+    try std.testing.expect(positioned(&conn, first.node, 0, 0));
+    try std.testing.expect(!hasPosition(&conn, 800, 0));
+    try std.testing.expectEqual(@as(usize, 0), bufferCount(&conn, 1280, 28, 1280 * 4));
+
+    try conn.adapter.apply(.{ .move_to_output = .{ .target = .{ .title = "Terminal" }, .output = 21 } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    const shells = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 2), shells.count);
+    try std.testing.expect(surfaceAt(&conn, 0, 0) != null);
+    try std.testing.expect(surfaceAt(&conn, 800, 0) != null);
+    try std.testing.expect(bufferCount(&conn, 800, 28, 800 * 4) >= 1);
+    try std.testing.expect(bufferCount(&conn, 1280, 28, 1280 * 4) >= 1);
 }
 
 test "a pointer press on a tab slot focuses that window" {

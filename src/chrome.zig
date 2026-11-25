@@ -90,7 +90,30 @@ fn find(keysym: u32, modifiers: u32) ?Binding {
 pub fn writeShell(session: *const layout.Session, output: layout.Rect, origin_x: i32, origin_y: i32, gpa: std.mem.Allocator) ![]u8 {
     var arranged = try session.arrange(output, gpa);
     defer arranged.deinit();
+    return writeFrames(session, &arranged, origin_x, origin_y, gpa);
+}
 
+/// Bars for the windows on one monitor. One monitor keeps today's geometry.
+/// An output with no windows on the focused workspace is an empty string.
+pub fn writeOutputShell(session: *const layout.Session, id: layout.OutputId, gpa: std.mem.Allocator) ![]u8 {
+    const info = outputNamed(session, id) orelse return error.UnknownOutput;
+    const rect = layout.Rect{ .x = 0, .y = 0, .width = info.width, .height = info.height };
+    if (session.outputLen() < 2) return writeShell(session, rect, info.x, info.y, gpa);
+    var arranged = try session.arrangeOutput(id, gpa);
+    defer arranged.deinit();
+    return writeFrames(session, &arranged, info.x, info.y, gpa);
+}
+
+fn outputNamed(session: *const layout.Session, id: layout.OutputId) ?layout.OutputInfo {
+    var index: usize = 0;
+    while (index < session.outputLen()) : (index += 1) {
+        const info = session.outputInfo(index);
+        if (info.id == id) return info;
+    }
+    return null;
+}
+
+fn writeFrames(session: *const layout.Session, arranged: *const layout.Arrangement, origin_x: i32, origin_y: i32, gpa: std.mem.Allocator) ![]u8 {
     var allocating: std.Io.Writer.Allocating = .init(gpa);
     defer allocating.deinit();
     const writer = &allocating.writer;
@@ -434,6 +457,43 @@ test "Alt+Down and Alt+Up cycle workspaces" {
     const home = try shellOf(&session, 0, 0);
     defer std.testing.allocator.free(home);
     try std.testing.expect(std.mem.indexOf(u8, home, "Firefox") != null);
+}
+
+test "each output draws its own bars and an empty output draws none" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.noteOutput(1, 800, 600);
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+
+    const alone = try writeOutputShell(&session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(alone);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 800 28 name horizontal
+        \\tab 1 top 0 0 0 800 28 1 Firefox
+        \\content 1 0 28 800 572
+        \\
+    , alone);
+
+    try session.noteOutput(2, 1280, 720);
+    const stayed = try writeOutputShell(&session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(stayed);
+    try std.testing.expectEqualStrings(alone, stayed);
+    const empty = try writeOutputShell(&session, 2, std.testing.allocator);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+
+    try session.apply(.{ .move_to_output = .{ .target = .{ .title = "Firefox" }, .output = 2 } });
+    const left = try writeOutputShell(&session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(left);
+    try std.testing.expectEqualStrings("", left);
+    const right = try writeOutputShell(&session, 2, std.testing.allocator);
+    defer std.testing.allocator.free(right);
+    try std.testing.expectEqualStrings(
+        \\shell 1 top 0 0 1280 28 name horizontal
+        \\tab 1 top 0 0 0 1280 28 1 Firefox
+        \\content 1 0 28 1280 692
+        \\
+    , right);
 }
 
 test "an unbound key is not a command" {
