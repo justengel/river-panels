@@ -222,6 +222,15 @@ pub const Adapter = struct {
                         p.rect.x + self.origin_x,
                         p.rect.y + self.origin_y,
                     });
+                    // The placement rect is the content box. A float that commits
+                    // a larger surface is clipped to that box. A tile is left alone.
+                    if (!manage and p.floating) {
+                        try self.write("set_content_clip_box {d} 0 0 {d} {d}\n", .{
+                            protocol,
+                            p.rect.width,
+                            p.rect.height,
+                        });
+                    }
                 }
             }
 
@@ -500,6 +509,35 @@ test "a floated window is placed above the tiled windows" {
         \\manage_finish
         \\
     , adapter.proposals());
+}
+
+test "a larger float is clipped to the content box and a matching tile is not" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "propose_dimensions 11 480 292\n");
+    try expectHas(adapter.proposals(), "set_position 11 80 88\n");
+
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 600, .height = 400 } });
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "propose_dimensions 11 480 292\n");
+    try expectMissing(adapter.proposals(), "set_content_clip_box");
+
+    try adapter.push(.{ .dimensions = .{ .window = 11, .width = 600, .height = 400 } });
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "propose_dimensions");
+
+    try adapter.push(.{ .dimensions = .{ .window = 10, .width = 800, .height = 572 } });
+    try adapter.push(.render_start);
+    try expectHas(adapter.proposals(), "set_content_clip_box 11 0 0 480 292\n");
+    try expectMissing(adapter.proposals(), "set_content_clip_box 10");
+    try expectMissing(adapter.proposals(), "propose_dimensions");
+    try expectHas(adapter.proposals(), "set_position 10 0 28\n");
 }
 
 test "a flyout is shown over the other tab and is not a second window" {

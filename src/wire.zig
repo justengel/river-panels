@@ -47,6 +47,7 @@ const op_place_above: u16 = 4;
 const op_focus: u16 = 1;
 const op_use_ssd: u16 = 7;
 const op_set_tiled: u16 = 9;
+const op_content_clip: u16 = 22;
 const op_get_pointer: u16 = 0;
 const op_create_region: u16 = 1;
 const op_region_add: u16 = 1;
@@ -1528,6 +1529,18 @@ pub const Conn = struct {
             const window = try idOf(nextToken(&rest));
             const at = try begin(&self.out, self.gpa, window, op_use_ssd);
             end(&self.out, at);
+        } else if (std.mem.eql(u8, word, "set_content_clip_box")) {
+            const window = try idOf(nextToken(&rest));
+            const x = try signed(nextToken(&rest));
+            const y = try signed(nextToken(&rest));
+            const width = try signed(nextToken(&rest));
+            const height = try signed(nextToken(&rest));
+            const at = try begin(&self.out, self.gpa, window, op_content_clip);
+            try putI32(&self.out, self.gpa, x);
+            try putI32(&self.out, self.gpa, y);
+            try putI32(&self.out, self.gpa, width);
+            try putI32(&self.out, self.gpa, height);
+            end(&self.out, at);
         } else if (std.mem.eql(u8, word, "set_tiled")) {
             const window = try idOf(nextToken(&rest));
             const edges = try idOf(nextToken(&rest));
@@ -2917,6 +2930,45 @@ test "two windows become propose, position, hide, and show" {
     try std.testing.expectEqual(@as(usize, 5), enabled);
     const focused_id = conn.adapter.session.focusedId().?;
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused_id).?);
+}
+
+test "a float render clips the client to the content box" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    bytes.clearRetainingCapacity();
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    var clipped = false;
+    var tiled_clipped = false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        const body = item.view.body;
+        if (item.view.opcode == op_content_clip and body.len >= 16) {
+            const x = std.mem.readInt(i32, body[0..4], .little);
+            const y = std.mem.readInt(i32, body[4..8], .little);
+            const width = std.mem.readInt(i32, body[8..12], .little);
+            const height = std.mem.readInt(i32, body[12..16], .little);
+            if (item.view.object == 11 and x == 0 and y == 0 and width == 480 and height == 292) clipped = true;
+            if (item.view.object == 10) tiled_clipped = true;
+        }
+        index = item.next;
+    }
+    try std.testing.expect(clipped);
+    try std.testing.expect(!tiled_clipped);
 }
 
 test "Alt+Tab on the wire focuses the other panel" {
