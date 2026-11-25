@@ -128,6 +128,10 @@ pub const Command = union(enum) {
     cycle_panel: Step,
     /// Next or previous workspace, by id.
     cycle_workspace: Step,
+    /// Move a window onto the current workspace and remember where it left.
+    visit: Target,
+    /// Send a visiting window back. The current workspace stays.
+    visit_end: Target,
     undo,
 };
 
@@ -189,6 +193,8 @@ const Window = struct {
     pane: ?NodeId,
     place: ?Rect,
     workspace: WorkspaceId,
+    /// Set while this window is visiting. It is the workspace the window left.
+    home: ?WorkspaceId = null,
     /// Bar of this window while it is a parentless float.
     chrome_edge: TabEdge = .top,
     chrome_label: LabelMode = .name,
@@ -322,6 +328,11 @@ pub const Session = struct {
 
     pub fn focusedWorkspace(self: *const Session) WorkspaceId {
         return self.workspaces.items[self.focused_workspace].id;
+    }
+
+    pub fn isVisiting(self: *const Session, id: WindowId) bool {
+        const window = self.at(id) orelse return false;
+        return window.home != null;
     }
 
     pub fn windowTitle(self: *const Session, id: WindowId) ?[]const u8 {
@@ -786,6 +797,14 @@ pub const Session = struct {
             .float_edge => |spec| _ = try self.resolve(spec.target),
             .float_label => |spec| _ = try self.resolve(spec.target),
             .move_to_workspace => |spec| _ = try self.resolve(spec.target),
+            .visit => |target| {
+                const id = try self.resolve(target);
+                if (self.at(id).?.home != null) return error.Visiting;
+            },
+            .visit_end => |target| {
+                const id = try self.resolve(target);
+                if (self.at(id).?.home == null) return error.NotVisiting;
+            },
             .move_to_pane => |spec| {
                 _ = try self.resolve(spec.target);
                 if (spec.at) |anchor| _ = try self.resolve(anchor);
@@ -825,6 +844,8 @@ pub const Session = struct {
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
+            .visit => |target| try self.cmdVisit(try self.resolve(target)),
+            .visit_end => |target| try self.cmdVisitEnd(try self.resolve(target)),
             .move_to_pane => |spec| {
                 const anchor_id = if (spec.at) |anchor| try self.resolve(anchor) else null;
                 try self.cmdMoveToPane(try self.resolve(spec.target), anchor_id);
@@ -1231,6 +1252,51 @@ pub const Session = struct {
             window.floating = true;
             window.pane = null;
         }
+    }
+
+    fn cmdVisit(self: *Session, id: WindowId) !void {
+        if (self.at(id).?.home != null) return error.Visiting;
+        const home = self.at(id).?.workspace;
+        const stayed = self.focused_workspace;
+        const dest = self.workspaces.items[stayed].id;
+        self.atMut(id).home = home;
+        if (home == dest) return;
+        try self.moveTo(id, dest);
+        self.focused_workspace = stayed;
+        self.clearGoneFocus(home, id);
+    }
+
+    fn cmdVisitEnd(self: *Session, id: WindowId) !void {
+        const home = self.at(id).?.home orelse return error.NotVisiting;
+        const stayed = self.focused_workspace;
+        const left = self.workspaces.items[stayed].id;
+        try self.moveTo(id, home);
+        self.atMut(id).home = null;
+        self.focused_workspace = stayed;
+        self.clearGoneFocus(left, id);
+    }
+
+    fn clearGoneFocus(self: *Session, ws_id: WorkspaceId, id: WindowId) void {
+        const index = self.workspaceIndex(ws_id) orelse return;
+        if (self.at(id).?.workspace == ws_id) return;
+        const ws = &self.workspaces.items[index];
+        if (ws.focused_window != id) return;
+        ws.focused_window = null;
+        if (ws.focused_pane) |pane| {
+            const alive = self.nodes.items[pane] != null and self.nodes.items[pane].? == .pane;
+            if (alive) {
+                ws.focused_window = self.selectedIn(pane);
+                return;
+            }
+        }
+        if (ws.root) |root| {
+            if (self.firstPane(root)) |pane| {
+                ws.focused_pane = pane;
+                ws.focused_window = self.selectedIn(pane);
+                return;
+            }
+        }
+        ws.focused_pane = null;
     }
 
     fn detachFromPane(self: *Session, id: WindowId) void {
@@ -1826,6 +1892,7 @@ pub const Session = struct {
                 .pane = window.pane,
                 .place = window.place,
                 .workspace = window.workspace,
+                .home = window.home,
                 .chrome_edge = window.chrome_edge,
                 .chrome_label = window.chrome_label,
             });
@@ -2466,6 +2533,44 @@ test "undo restores a closed window and a move between workspaces" {
     const home = try session.dump(screen);
     defer session.gpa.free(home);
     try std.testing.expectEqualStrings(tabbed, home);
+}
+
+test "a visit brings a window here and end sends it home" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .move_to_workspace = .{ .target = .{ .title = "Terminal" }, .workspace = 2 } });
+    try session.apply(.{ .focus_workspace = 1 });
+
+    try session.apply(.{ .visit = .{ .title = "Terminal" } });
+    const terminal = titled(&session, "Terminal");
+    const firefox = titled(&session, "Firefox");
+    try std.testing.expectEqual(@as(WorkspaceId, 1), session.focusedWorkspace());
+    try std.testing.expectEqual(@as(WorkspaceId, 1), session.at(terminal).?.workspace);
+    try std.testing.expectEqual(@as(?WorkspaceId, 2), session.at(terminal).?.home);
+    var here = try session.arrange(screen, session.gpa);
+    defer here.deinit();
+    try std.testing.expect(here.placement(terminal) != null);
+    try std.testing.expect(here.placement(firefox) != null);
+    try std.testing.expect(here.placement(terminal).?.visible or here.placement(firefox).?.visible);
+
+    try session.apply(.{ .focus_workspace = 2 });
+    var away = try session.arrange(screen, session.gpa);
+    defer away.deinit();
+    try std.testing.expect(away.placement(terminal) == null);
+    try session.apply(.{ .focus_workspace = 1 });
+
+    try std.testing.expectError(error.Visiting, session.apply(.{ .visit = .{ .title = "Terminal" } }));
+    try session.apply(.{ .visit_end = .{ .title = "Terminal" } });
+    try std.testing.expectEqual(@as(WorkspaceId, 1), session.focusedWorkspace());
+    try std.testing.expectEqual(@as(WorkspaceId, 2), session.at(terminal).?.workspace);
+    try std.testing.expect(session.at(terminal).?.home == null);
+    var stayed = try session.arrange(screen, session.gpa);
+    defer stayed.deinit();
+    try std.testing.expect(stayed.placement(terminal) == null);
+    try std.testing.expect(stayed.placement(firefox) != null);
+    try std.testing.expectError(error.NotVisiting, session.apply(.{ .visit_end = .{ .title = "Terminal" } }));
 }
 
 test "undo on an empty history is an error" {

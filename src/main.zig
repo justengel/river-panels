@@ -239,6 +239,8 @@ fn writeUsage(io: std.Io) !void {
         \\tabs names --orientation horizontal|vertical
         \\panel next
         \\panel previous
+        \\visit [--name NAME]
+        \\visit end [--name NAME]
         \\workspace use --id ID
         \\workspace list [--json]
         \\workspace next

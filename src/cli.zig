@@ -149,6 +149,15 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         }
         return error.BadCommand;
     }
+    if (eql(toks[0], "visit")) {
+        if (toks.len >= 2 and eql(toks[1], "end")) {
+            const rest = toks[2..];
+            try only(rest, &.{ "name" });
+            return .{ .layout = .{ .visit_end = try targetOf(rest) } };
+        }
+        try only(toks[1..], &.{ "name" });
+        return .{ .layout = .{ .visit = try targetOf(toks[1..]) } };
+    }
     if (eql(toks[0], "workspace")) {
         if (toks.len < 2) return error.BadCommand;
         if (eql(toks[1], "list")) {
@@ -411,6 +420,9 @@ test "pin, float, collapse, and workspace are flagged commands" {
     try std.testing.expectEqualStrings("Terminal", moved.layout.move_to_workspace.target.title);
     try std.testing.expectEqualStrings("Terminal", (try parseLine("panel move --pane focused --name Terminal", &buf)).layout.move_to_pane.target.title);
     try std.testing.expectError(error.BadFlag, parseLine("panel move --pane left --name Terminal", &buf));
+    try std.testing.expectEqualStrings("Terminal", (try parseLine("visit --name Terminal", &buf)).layout.visit.title);
+    try std.testing.expectEqualStrings("Terminal", (try parseLine("visit end --name Terminal", &buf)).layout.visit_end.title);
+    try std.testing.expect((try parseLine("visit end", &buf)).layout.visit_end == .focused);
 
     const made = try parseLine("panel add --name Save --float", &buf);
     try std.testing.expect(made.layout.new_window.floating);

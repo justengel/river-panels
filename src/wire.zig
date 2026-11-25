@@ -71,7 +71,7 @@ const color_ink: u32 = 0xFF1A1A1A;
 const color_icon: u32 = 0xFF3D7A5A;
 const btn_left: u32 = 0x110;
 const btn_right: u32 = 0x111;
-const list_row_w: u32 = 56;
+const list_row_w: u32 = 64;
 const list_row_h: u32 = 16;
 const list_rows = [_][]const u8{ "top", "left", "bottom", "right", "name", "icon", "id", "float" };
 const list_row_count = list_rows.len + 1;
@@ -141,6 +141,7 @@ const ListPick = union(enum) {
     label: layout.LabelMode,
     float: void,
     collapse: void,
+    visit_end: void,
 };
 const EdgeList = struct {
     surface: u32,
@@ -155,6 +156,8 @@ const EdgeList = struct {
     edge_len: u8 = 0,
     /// The pane was collapsed when the list opened, so the last row says expand.
     collapsed: bool = false,
+    /// The selected window is visiting, so the list has a visit end row.
+    visiting: bool = false,
     pixels: []u32,
 };
 const Hit = struct {
@@ -515,6 +518,7 @@ pub const Conn = struct {
                 .label => |mode| self.chooseLabel(mode),
                 .float => self.chooseFloat(),
                 .collapse => self.chooseCollapse(),
+                .visit_end => self.chooseVisitEnd(),
             } else self.closeList();
             return;
         }
@@ -534,7 +538,8 @@ pub const Conn = struct {
         const down = self.pointer_y - list.row_y;
         if (down < 0) return null;
         const index = @divFloor(down, @as(i32, @intCast(list_row_h)));
-        if (index < 0 or index >= @as(i32, @intCast(list_row_count))) return null;
+        const rows = listRowCount(list.visiting);
+        if (index < 0 or index >= @as(i32, @intCast(rows))) return null;
         return switch (index) {
             0 => .{ .edge = .top },
             1 => .{ .edge = .left },
@@ -545,6 +550,7 @@ pub const Conn = struct {
             6 => .{ .label = .id },
             7 => .float,
             8 => .collapse,
+            9 => .visit_end,
             else => null,
         };
     }
@@ -559,7 +565,8 @@ pub const Conn = struct {
         var edge: [8]u8 = @splat(0);
         const edge_len = bar.edge_len;
         @memcpy(edge[0..edge_len], bar.edge[0..edge_len]);
-        const anchor = listAnchor(point, output, self.adapter.origin_x, self.adapter.origin_y);
+        const visiting = self.paneVisiting(pane);
+        const anchor = listAnchor(point, output, self.adapter.origin_x, self.adapter.origin_y, listRowCount(visiting));
         if (self.list == null) self.createList() catch return;
         const list = &self.list.?;
         list.pane = pane;
@@ -570,6 +577,7 @@ pub const Conn = struct {
         list.width = output.width;
         list.height = output.height;
         list.collapsed = self.paneCollapsed(pane);
+        list.visiting = visiting;
         self.paintList() catch return;
         self.placeList() catch return;
         self.setCursorDefault() catch {};
@@ -682,6 +690,40 @@ pub const Conn = struct {
         return false;
     }
 
+    fn chooseVisitEnd(self: *Conn) void {
+        const list = self.list orelse return;
+        const pane = list.pane;
+        const output = self.adapter.output orelse {
+            self.closeList();
+            return;
+        };
+        var picked: ?layout.WindowId = null;
+        if (self.adapter.session.arrange(output, self.gpa)) |arranged_value| {
+            var arranged = arranged_value;
+            defer arranged.deinit();
+            for (arranged.frames) |frame| {
+                if (frame.pane != pane) continue;
+                if (frame.selected) |id| picked = id;
+            }
+        } else |_| {}
+        self.closeList();
+        if (picked) |id| {
+            self.adapter.apply(.{ .visit_end = .{ .id = id } }) catch {};
+        }
+        self.markDirty();
+    }
+
+    fn paneVisiting(self: *const Conn, pane: u32) bool {
+        const output = self.adapter.output orelse return false;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return false;
+        defer arranged.deinit();
+        for (arranged.frames) |frame| {
+            if (frame.pane != pane) continue;
+            if (frame.selected) |id| return self.adapter.session.isVisiting(id);
+        }
+        return false;
+    }
+
     fn chooseLabel(self: *Conn, mode: layout.LabelMode) void {
         const list = self.list orelse return;
         const pane = list.pane;
@@ -750,8 +792,8 @@ pub const Conn = struct {
         const count = try std.math.mul(u32, list.width, list.height);
         const pixels = try self.gpa.alloc(u32, count);
         @memset(pixels, 0);
-        for (0..list_row_count) |index| {
-            const word = if (index < list_rows.len) list_rows[index] else if (list.collapsed) "expand" else "collapse";
+        for (0..listRowCount(list.visiting)) |index| {
+            const word = listWord(index, list.collapsed);
             const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
             fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, list_row_h, color_idle);
             const text_y = row_y + glyphInset(list_row_h, 7);
@@ -1715,13 +1757,23 @@ fn glyph(raw: u8) ?[7]u8 {
     };
 }
 
-fn listAnchor(point: Point, output: layout.Rect, origin_x: i32, origin_y: i32) Point {
+fn listRowCount(visiting: bool) usize {
+    return list_row_count + @intFromBool(visiting);
+}
+
+fn listWord(index: usize, collapsed: bool) []const u8 {
+    if (index < list_rows.len) return list_rows[index];
+    if (index == list_rows.len) return if (collapsed) "expand" else "collapse";
+    return "visit end";
+}
+
+fn listAnchor(point: Point, output: layout.Rect, origin_x: i32, origin_y: i32, rows: usize) Point {
     var x = point.x - origin_x;
     var y = point.y - origin_y;
     const limit_x: i32 = @intCast(output.width);
     const limit_y: i32 = @intCast(output.height);
     const rows_w: i32 = @intCast(list_row_w);
-    const rows_h: i32 = @as(i32, @intCast(list_row_h)) * @as(i32, @intCast(list_row_count));
+    const rows_h: i32 = @as(i32, @intCast(list_row_h)) * @as(i32, @intCast(rows));
     if (x + rows_w > limit_x) x = limit_x - rows_w;
     if (y + rows_h > limit_y) y = limit_y - rows_h;
     if (x < 0) x = 0;
@@ -3354,6 +3406,66 @@ fn expectSplit(conn: *Conn, output: layout.Rect, dragged_x: ?i32, dragged_y: ?i3
             try std.testing.expect(terminal.rect.y < 300);
         }
     }
+}
+
+test "the bar list ends a visit and leaves the workspace" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .move_to_workspace = .{ .target = .{ .title = "Terminal" }, .workspace = 2 } });
+    try conn.adapter.apply(.{ .focus_workspace = 1 });
+    try conn.adapter.apply(.{ .visit = .{ .title = "Terminal" } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    // "visit end" is the row under collapse. V's first column is ink.
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 152).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 156).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 168).?);
+
+    const list = conn.list orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 32, 160);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.list == null);
+    try std.testing.expectEqual(@as(layout.WorkspaceId, 1), conn.adapter.session.focusedWorkspace());
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer stayed.deinit();
+    const terminal = titledId(&conn, "Terminal");
+    const firefox = titledId(&conn, "Firefox");
+    try std.testing.expect(stayed.placement(terminal) == null);
+    try std.testing.expect(stayed.placement(firefox) != null);
+    try conn.adapter.apply(.{ .focus_workspace = 2 });
+    var home = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer home.deinit();
+    try std.testing.expect(home.placement(terminal) != null);
 }
 
 test "a name label paints the title into the tab slot" {
