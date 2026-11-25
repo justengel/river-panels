@@ -19,6 +19,7 @@ const linux = std.os.linux;
 const river = @import("river.zig");
 const chrome = @import("chrome.zig");
 const cli = @import("cli.zig");
+const layout = @import("layout.zig");
 
 const display_id: u32 = 1;
 const op_sync: u16 = 0;
@@ -68,6 +69,11 @@ const color_idle: u32 = 0xFF2C2C2C;
 const color_selected: u32 = 0xFFE6E6E6;
 const color_ink: u32 = 0xFF1A1A1A;
 const color_icon: u32 = 0xFF3D7A5A;
+const btn_left: u32 = 0x110;
+const btn_right: u32 = 0x111;
+const list_row_w: u32 = 48;
+const list_row_h: u32 = 16;
+const list_rows = [_][]const u8{ "top", "left", "bottom", "right" };
 
 const NodeSlot = struct { window: u32, node: u32 };
 const OutFd = struct { at: usize, len: usize, fd: i32 };
@@ -119,6 +125,19 @@ const Drag = struct {
     origin_y: i32 = 0,
 };
 const Point = struct { x: i32, y: i32 };
+const EdgeList = struct {
+    surface: u32,
+    shell: u32,
+    node: u32,
+    row_x: i32,
+    row_y: i32,
+    width: u32,
+    height: u32,
+    pane: u32,
+    edge: [8]u8 = @splat(0),
+    edge_len: u8 = 0,
+    pixels: []u32,
+};
 const Hit = struct {
     pane: u32,
     name: [64]u8 = @splat(0),
@@ -157,6 +176,7 @@ pub const Conn = struct {
     cursor_manager: u32 = 0,
     cursor_device: u32 = 0,
     drag: ?Drag = null,
+    list: ?EdgeList = null,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     output: ?OutputSlot = null,
@@ -181,6 +201,7 @@ pub const Conn = struct {
             self.gpa.free(bar.pixels);
         }
         self.bars.deinit(self.gpa);
+        if (self.list) |list| self.gpa.free(list.pixels);
         for (self.maps.items) |map| {
             _ = linux.munmap(map.ptr, map.len);
             _ = linux.close(map.fd);
@@ -391,7 +412,7 @@ pub const Conn = struct {
                 self.pointer_surface = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
-                if (self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                if (self.overList() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             1 => {
                 _ = try takeU32(rest);
@@ -402,14 +423,14 @@ pub const Conn = struct {
                 _ = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
-                if (self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                if (self.overList() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             3 => {
                 _ = try takeU32(rest);
                 _ = try takeU32(rest);
-                _ = try takeU32(rest);
+                const button = try takeU32(rest);
                 const state = try takeU32(rest);
-                if (state == 1) self.pressTab() else self.releaseTab();
+                if (state == 1) self.pressPointer(button) else self.releaseTab();
             },
             else => {},
         }
@@ -447,6 +468,241 @@ pub const Conn = struct {
             }
         }
         return null;
+    }
+
+    fn barAt(self: *const Conn, point: Point) ?*const Bar {
+        for (self.bars.items) |*bar| {
+            for (bar.slots.items) |tab| {
+                const right = tab.x + @as(i32, @intCast(tab.width));
+                const bottom = tab.y + @as(i32, @intCast(tab.height));
+                if (point.x < tab.x or point.y < tab.y) continue;
+                if (point.x >= right or point.y >= bottom) continue;
+                return bar;
+            }
+        }
+        return null;
+    }
+
+    fn pressPointer(self: *Conn, button: u32) void {
+        if (button == btn_right) {
+            self.openList();
+            return;
+        }
+        if (button != btn_left) return;
+        if (self.list != null) {
+            if (self.listRow()) |edge| self.chooseEdge(edge) else self.closeList();
+            return;
+        }
+        self.pressTab();
+    }
+
+    fn overList(self: *const Conn) bool {
+        const list = self.list orelse return false;
+        return self.pointer_surface == list.surface;
+    }
+
+    fn listRow(self: *const Conn) ?layout.TabEdge {
+        const list = self.list orelse return null;
+        if (self.pointer_surface != list.surface) return null;
+        const right = list.row_x + @as(i32, @intCast(list_row_w));
+        if (self.pointer_x < list.row_x or self.pointer_x >= right) return null;
+        const down = self.pointer_y - list.row_y;
+        if (down < 0) return null;
+        const index = @divFloor(down, @as(i32, @intCast(list_row_h)));
+        if (index < 0 or index >= @as(i32, @intCast(list_rows.len))) return null;
+        return switch (index) {
+            0 => .top,
+            1 => .left,
+            2 => .bottom,
+            3 => .right,
+            else => null,
+        };
+    }
+
+    fn openList(self: *Conn) void {
+        const point = self.pointerGlobal() orelse return;
+        const bar = self.barAt(point) orelse return;
+        if (self.slotAt(point) == null) return;
+        const output = self.adapter.output orelse return;
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        const pane = bar.pane;
+        var edge: [8]u8 = @splat(0);
+        const edge_len = bar.edge_len;
+        @memcpy(edge[0..edge_len], bar.edge[0..edge_len]);
+        const anchor = listAnchor(point, output, self.adapter.origin_x, self.adapter.origin_y);
+        if (self.list == null) self.createList() catch return;
+        const list = &self.list.?;
+        list.pane = pane;
+        list.edge_len = edge_len;
+        @memcpy(list.edge[0..edge_len], edge[0..edge_len]);
+        list.row_x = anchor.x;
+        list.row_y = anchor.y;
+        list.width = output.width;
+        list.height = output.height;
+        self.paintList() catch return;
+        self.placeList() catch return;
+        self.setCursorDefault() catch {};
+    }
+
+    fn chooseEdge(self: *Conn, edge: layout.TabEdge) void {
+        const list = self.list orelse return;
+        const pane = list.pane;
+        var from: [8]u8 = @splat(0);
+        const from_len: usize = list.edge_len;
+        @memcpy(from[0..from_len], list.edge[0..from_len]);
+        const output = self.adapter.output orelse {
+            self.closeList();
+            return;
+        };
+        var ids: [16]layout.WindowId = undefined;
+        var count: usize = 0;
+        if (self.adapter.session.arrange(output, self.gpa)) |arranged_value| {
+            var arranged = arranged_value;
+            defer arranged.deinit();
+            for (arranged.frames) |frame| {
+                if (frame.pane != pane) continue;
+                if (!std.mem.eql(u8, @tagName(frame.edge), from[0..from_len])) continue;
+                for (frame.tabs) |tab| {
+                    if (count < ids.len) {
+                        ids[count] = tab;
+                        count += 1;
+                    }
+                }
+            }
+        } else |_| {}
+        const focused = self.adapter.session.focusedId();
+        self.closeList();
+        var index: usize = 0;
+        while (index < count) : (index += 1) {
+            self.adapter.apply(.{ .place_tab = .{ .target = .{ .id = ids[index] }, .edge = edge } }) catch {};
+        }
+        if (focused) |id| self.adapter.apply(.{ .focus = .{ .id = id } }) catch {};
+        self.markDirty();
+    }
+
+    fn closeList(self: *Conn) void {
+        const list = self.list orelse return;
+        self.destroyObject(list.node) catch {};
+        self.destroyObject(list.shell) catch {};
+        self.destroyObject(list.surface) catch {};
+        self.gpa.free(list.pixels);
+        self.list = null;
+    }
+
+    fn createList(self: *Conn) !void {
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        self.list = .{
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .row_x = 0,
+            .row_y = 0,
+            .width = 0,
+            .height = 0,
+            .pane = 0,
+            .pixels = try self.gpa.alloc(u32, 0),
+        };
+    }
+
+    fn placeList(self: *Conn) !void {
+        const list = self.list orelse return;
+        const mark = try begin(&self.out, self.gpa, list.node, op_set_position);
+        try putI32(&self.out, self.gpa, self.adapter.origin_x);
+        try putI32(&self.out, self.gpa, self.adapter.origin_y);
+        end(&self.out, mark);
+        try self.raiseList();
+    }
+
+    fn raiseList(self: *Conn) !void {
+        const list = self.list orelse return;
+        const raised = try begin(&self.out, self.gpa, list.node, op_place_top);
+        end(&self.out, raised);
+    }
+
+    fn paintList(self: *Conn) !void {
+        const list = &self.list.?;
+        const count = try std.math.mul(u32, list.width, list.height);
+        const pixels = try self.gpa.alloc(u32, count);
+        @memset(pixels, 0);
+        for (list_rows, 0..) |word, index| {
+            const row_y = list.row_y + @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
+            fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, list_row_h, color_idle);
+            const text_y = row_y + glyphInset(list_row_h, 7);
+            paintWord(pixels, list.width, list.height, word, list.row_x + 4, text_y, color_selected);
+        }
+        try self.commitList(pixels);
+    }
+
+    fn commitList(self: *Conn, painted: []u32) !void {
+        const list = &self.list.?;
+        errdefer self.gpa.free(painted);
+        const width = list.width;
+        const height = list.height;
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-list", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, list.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, list.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, list.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, list.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(list.pixels);
+        list.pixels = painted;
+    }
+
+    fn markDirty(self: *Conn) void {
+        if (self.manager == 0) return;
+        const mark = begin(&self.out, self.gpa, self.manager, op_manage_dirty) catch return;
+        end(&self.out, mark);
     }
 
     fn pressTab(self: *Conn) void {
@@ -674,6 +930,12 @@ pub const Conn = struct {
         return bar.pixels[y * bar.width + x];
     }
 
+    pub fn menuPixel(self: *const Conn, x: u32, y: u32) ?u32 {
+        const list = self.list orelse return null;
+        if (x >= list.width or y >= list.height) return null;
+        return list.pixels[y * list.width + x];
+    }
+
     pub fn flush(self: *Conn, socket: linux.fd_t, sent: *usize) !void {
         var fd_index: usize = 0;
         while (fd_index < self.out_fds.items.len and self.out_fds.items[fd_index].at < sent.*) {
@@ -745,6 +1007,7 @@ pub const Conn = struct {
             self.gpa.free(gone.pixels);
             _ = self.bars.orderedRemove(index);
         }
+        try self.raiseList();
     }
 
     fn barFor(self: *Conn, spec: *const BarSpec) !*Bar {
@@ -1162,6 +1425,54 @@ fn glyph(raw: u8) ?[7]u8 {
         'Z' => .{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F },
         else => null,
     };
+}
+
+fn listAnchor(point: Point, output: layout.Rect, origin_x: i32, origin_y: i32) Point {
+    var x = point.x - origin_x;
+    var y = point.y - origin_y;
+    const limit_x: i32 = @intCast(output.width);
+    const limit_y: i32 = @intCast(output.height);
+    const rows_w: i32 = @intCast(list_row_w);
+    const rows_h: i32 = @as(i32, @intCast(list_row_h)) * @as(i32, @intCast(list_rows.len));
+    if (x + rows_w > limit_x) x = limit_x - rows_w;
+    if (y + rows_h > limit_y) y = limit_y - rows_h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    return .{ .x = x, .y = y };
+}
+
+fn fillRaw(pixels: []u32, stride: u32, limit: u32, x: i32, y: i32, width: u32, height: u32, color: u32) void {
+    var row: u32 = 0;
+    while (row < height) : (row += 1) {
+        const py = y + @as(i32, @intCast(row));
+        if (py < 0 or py >= limit) continue;
+        var col: u32 = 0;
+        while (col < width) : (col += 1) {
+            const px = x + @as(i32, @intCast(col));
+            if (px < 0 or px >= stride) continue;
+            pixels[@as(u32, @intCast(py)) * stride + @as(u32, @intCast(px))] = color;
+        }
+    }
+}
+
+fn paintWord(pixels: []u32, width: u32, height: u32, word: []const u8, x: i32, y: i32, ink: u32) void {
+    for (word, 0..) |raw, index| {
+        const rows = glyph(raw) orelse continue;
+        const gx = x + @as(i32, @intCast(index)) * 6;
+        var row: u8 = 0;
+        while (row < 7) : (row += 1) {
+            var col: u8 = 0;
+            while (col < 5) : (col += 1) {
+                if ((rows[row] & (@as(u8, 0x10) >> @intCast(col))) == 0) continue;
+                stampRaw(pixels, width, height, gx + col, y + @as(i32, @intCast(row)), ink);
+            }
+        }
+    }
+}
+
+fn stampRaw(pixels: []u32, width: u32, height: u32, x: i32, y: i32, color: u32) void {
+    if (x < 0 or y < 0 or x >= width or y >= height) return;
+    pixels[@as(u32, @intCast(y)) * width + @as(u32, @intCast(x))] = color;
 }
 
 fn fillRect(pixels: []u32, spec: *const BarSpec, x: i32, y: i32, width: u32, height: u32, color: u32) void {
@@ -1679,6 +1990,144 @@ test "a pointer press on a tab slot focuses that window" {
     try conn.push(bytes.items);
     const after = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(after).?);
+}
+
+test "a right-click lists the four edges and a choice places that bar" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const before = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(before).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+
+    const held = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(held).?);
+    const list = conn.list orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i32, 8), list.row_x);
+    try std.testing.expectEqual(@as(i32, 8), list.row_y);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(0, 0).?);
+    try std.testing.expectEqual(color_idle, conn.menuPixel(8, 8).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 12).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 28).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 44).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 60).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 72).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 32, 32);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+
+    try std.testing.expect(conn.list == null);
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    try std.testing.expectEqual(@as(usize, 1), arranged.frames.len);
+    const frame = arranged.frames[0];
+    try std.testing.expectEqual(layout.TabEdge.left, frame.edge);
+    try std.testing.expectEqual(@as(usize, 2), frame.tabs.len);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(frame.tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(frame.tabs[1]).?);
+    const content = layout.Rect{ .x = 28, .y = 0, .width = 772, .height = 600 };
+    try std.testing.expectEqual(content, frame.content);
+    const shown = arranged.placement(frame.tabs[1]).?;
+    const hidden = arranged.placement(frame.tabs[0]).?;
+    try std.testing.expect(shown.visible);
+    try std.testing.expect(!hidden.visible);
+    try std.testing.expectEqual(content, shown.rect);
+    try std.testing.expectEqual(content, hidden.rect);
+    const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused).?);
+
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), conn.bars.items.len);
+    const left = &conn.bars.items[0];
+    try std.testing.expectEqualStrings("left", left.edge[0..left.edge_len]);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, left.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    const next = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(next).?);
+    var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer stayed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), stayed.frames.len);
+    try std.testing.expectEqual(layout.TabEdge.left, stayed.frames[0].edge);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(stayed.frames[0].tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(stayed.frames[0].tabs[1]).?);
+}
+
+test "a click outside the edge list closes it" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try conn.push(bytes.items);
+    const list = conn.list orelse return error.TestExpectedEqual;
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 400, 200);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+
+    try std.testing.expect(conn.list == null);
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    try std.testing.expectEqual(layout.TabEdge.top, arranged.frames[0].edge);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(arranged.frames[0].tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(arranged.frames[0].tabs[1]).?);
+    const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused).?);
 }
 
 test "the pointer hit region is the tab slots" {
@@ -2464,11 +2913,15 @@ fn pointerMotion(out: *std.ArrayList(u8), pointer: u32, x: i32, y: i32) !void {
 }
 
 fn pointerButton(out: *std.ArrayList(u8), pointer: u32, state: u32) !void {
+    try pointerClick(out, pointer, 0x110, state);
+}
+
+fn pointerClick(out: *std.ArrayList(u8), pointer: u32, button: u32, state: u32) !void {
     const gpa = std.testing.allocator;
     const at = try server(out, gpa, pointer, 3);
     try putU32(out, gpa, 1);
     try putU32(out, gpa, 1);
-    try putU32(out, gpa, 0x110);
+    try putU32(out, gpa, button);
     try putU32(out, gpa, state);
     end(out, at);
 }
