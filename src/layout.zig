@@ -101,6 +101,8 @@ pub const Theme = struct {
     border: u32 = 0,
     /// Border color. Null follows the current glyph color.
     border_color: ?u32 = null,
+    /// Unselected slot under the pointer. Null uses the unselected color.
+    hover: ?u32 = null,
 };
 
 /// A theme change that leaves out whatever the command did not set.
@@ -117,6 +119,7 @@ pub const ThemeEdit = struct {
     radius: ?u32 = null,
     border: ?u32 = null,
     border_color: ?u32 = null,
+    hover: ?u32 = null,
 
     pub fn applyTo(self: ThemeEdit, theme: *Theme) void {
         if (self.bar) |value| theme.bar = value;
@@ -131,6 +134,7 @@ pub const ThemeEdit = struct {
         if (self.radius) |value| theme.radius = value;
         if (self.border) |value| theme.border = value;
         if (self.border_color) |value| theme.border_color = value;
+        if (self.hover) |value| theme.hover = value;
     }
 };
 
@@ -573,6 +577,11 @@ pub const Session = struct {
         } else {
             try writer.print("border-color glyph\n", .{});
         }
+        if (self.theme.hover) |color| {
+            try writer.print("hover {s}\n", .{hex6(color)});
+        } else {
+            try writer.print("hover unselected\n", .{});
+        }
     }
 
     /// Load a saved theme from the owner config file. A missing file keeps the
@@ -633,6 +642,8 @@ pub const Session = struct {
                 theme.border = try parseCount(value, true);
             } else if (std.mem.eql(u8, key, "border-color")) {
                 theme.border_color = if (std.mem.eql(u8, value, "glyph")) null else try parseRgb(value);
+            } else if (std.mem.eql(u8, key, "hover")) {
+                theme.hover = if (std.mem.eql(u8, value, "unselected")) null else try parseRgb(value);
             } else if (std.mem.eql(u8, key, "background")) {
                 if (std.mem.eql(u8, value, "none")) {
                     kind = .none;
@@ -4397,6 +4408,7 @@ test "theme set replaces the colors and undo restores them" {
         \\radius 0
         \\border 0
         \\border-color glyph
+        \\hover unselected
         \\
     , shown);
 
@@ -4431,6 +4443,7 @@ test "theme set replaces the colors and undo restores them" {
         \\radius 0
         \\border 0
         \\border-color glyph
+        \\hover unselected
         \\
     , painted);
 

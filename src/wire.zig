@@ -246,6 +246,7 @@ const Hit = struct {
     name: [64]u8 = @splat(0),
     name_len: u8 = 0,
 };
+const HoverAt = struct { surface: u32, x: i32, y: i32 };
 const KeySlot = struct { id: u32, keysym: u32, modifiers: u32 };
 const OutputSlot = struct {
     id: u32,
@@ -298,6 +299,7 @@ pub const Conn = struct {
     pointer_serial: u32 = 0,
     pointer_x: i32 = 0,
     pointer_y: i32 = 0,
+    hover_at: ?HoverAt = null,
     cursor_manager: u32 = 0,
     cursor_device: u32 = 0,
     drag: ?Drag = null,
@@ -616,11 +618,13 @@ pub const Conn = struct {
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
                 if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                try self.syncHover();
             },
             1 => {
                 _ = try takeU32(rest);
                 const surface = try takeU32(rest);
                 if (surface == self.pointer_surface) self.pointer_surface = 0;
+                try self.syncHover();
             },
             2 => {
                 _ = try takeU32(rest);
@@ -630,6 +634,7 @@ pub const Conn = struct {
                     if (drag.resize_window != null) self.shiftResize(drag) else if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) self.shiftFloat(drag);
                 }
                 if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                try self.syncHover();
             },
             3 => {
                 _ = try takeU32(rest);
@@ -1730,18 +1735,12 @@ pub const Conn = struct {
         }
     }
 
-    fn paintBars(self: *Conn) !void {
-        if (self.compositor == 0 or self.shm == 0) return;
-        var specs: std.ArrayList(BarSpec) = .empty;
-        defer {
-            for (specs.items) |*spec| spec.slots.deinit(self.gpa);
-            specs.deinit(self.gpa);
-        }
+    fn loadSpecs(self: *Conn, specs: *std.ArrayList(BarSpec)) !void {
         if (self.adapter.session.outputLen() == 0) {
             const output = self.adapter.output orelse return;
             const text = try chrome.writeShell(&self.adapter.session, output, self.adapter.origin_x, self.adapter.origin_y, self.gpa);
             defer self.gpa.free(text);
-            try parseBars(self.gpa, text, &specs);
+            try parseBars(self.gpa, text, specs);
         } else {
             var index: usize = 0;
             while (index < self.adapter.session.outputLen()) : (index += 1) {
@@ -1749,11 +1748,73 @@ pub const Conn = struct {
                 const text = try chrome.writeOutputShell(&self.adapter.session, info.id, self.gpa);
                 defer self.gpa.free(text);
                 const before = specs.items.len;
-                try parseBars(self.gpa, text, &specs);
+                try parseBars(self.gpa, text, specs);
                 for (specs.items[before..]) |*spec| spec.output = info.id;
             }
         }
-        self.stampIds(&specs);
+        self.stampIds(specs);
+    }
+
+    fn existingBar(self: *Conn, spec: *const BarSpec) ?*Bar {
+        for (self.bars.items) |*bar| {
+            if (bar.output == spec.output and bar.pane == spec.pane and std.mem.eql(u8, bar.edge[0..bar.edge_len], spec.edge[0..spec.edge_len])) return bar;
+        }
+        return null;
+    }
+
+    fn syncHover(self: *Conn) !void {
+        const next = self.hoverAt();
+        if (sameHover(self.hover_at, next)) return;
+        const previous = self.hover_at;
+        self.hover_at = next;
+        if (previous) |slot| try self.repaintSurface(slot.surface);
+        if (next) |slot| {
+            if (previous == null or previous.?.surface != slot.surface) try self.repaintSurface(slot.surface);
+        }
+    }
+
+    fn hoverAt(self: *const Conn) ?HoverAt {
+        const point = self.pointerGlobal() orelse return null;
+        for (self.bars.items) |*bar| {
+            for (bar.slots.items) |tab| {
+                if (!insideSlot(tab, point)) continue;
+                return .{ .surface = bar.surface, .x = tab.x, .y = tab.y };
+            }
+        }
+        return null;
+    }
+
+    fn repaintSurface(self: *Conn, surface: u32) !void {
+        if (self.compositor == 0 or self.shm == 0) return;
+        var specs: std.ArrayList(BarSpec) = .empty;
+        defer {
+            for (specs.items) |*spec| spec.slots.deinit(self.gpa);
+            specs.deinit(self.gpa);
+        }
+        try self.loadSpecs(&specs);
+        for (specs.items) |*spec| {
+            if (spec.width == 0 or spec.height == 0) continue;
+            const slot = self.existingBar(spec) orelse continue;
+            if (slot.surface != surface) continue;
+            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme);
+            const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
+            if (same) {
+                self.gpa.free(painted);
+                continue;
+            }
+            try self.commitBar(slot, spec.width, spec.height, painted);
+        }
+    }
+
+    fn paintBars(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0) return;
+        if (self.adapter.session.outputLen() == 0 and self.adapter.output == null) return;
+        var specs: std.ArrayList(BarSpec) = .empty;
+        defer {
+            for (specs.items) |*spec| spec.slots.deinit(self.gpa);
+            specs.deinit(self.gpa);
+        }
+        try self.loadSpecs(&specs);
         for (self.bars.items) |*bar| bar.seen = false;
         // River's reorder hash is the sequence of node pointers. A shell created
         // just after another is destroyed can reuse that allocation, and if it
@@ -1779,7 +1840,7 @@ pub const Conn = struct {
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
             if (is_new) try born.append(self.gpa, slot.node);
-            const painted = try paintSlots(self.gpa, spec, self.adapter.session.theme);
+            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
@@ -2892,12 +2953,13 @@ fn copyWord(word: []const u8, dest: []u8) u8 {
     return @intCast(len);
 }
 
-fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, theme: layout.Theme) ![]u32 {
+fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme: layout.Theme) ![]u32 {
     const count = try std.math.mul(u32, spec.width, spec.height);
     const pixels = try gpa.alloc(u32, count);
     @memset(pixels, theme.bar);
     for (spec.slots.items) |slot| {
-        const color: u32 = if (slot.selected) theme.selected else theme.unselected;
+        const under = if (hover) |point| insideSlot(slot, point) else false;
+        const color: u32 = if (slot.selected) theme.selected else if (under) hoverInk(theme) else theme.unselected;
         const local_x = slot.x - spec.x;
         const local_y = slot.y - spec.y;
         fillRect(pixels, spec, local_x, local_y, slot.width, slot.height, color);
@@ -3108,6 +3170,26 @@ fn stampRaw(pixels: []u32, width: u32, height: u32, x: i32, y: i32, color: u32) 
 
 fn borderInk(theme: layout.Theme) u32 {
     return theme.border_color orelse theme.glyph;
+}
+
+fn hoverInk(theme: layout.Theme) u32 {
+    return theme.hover orelse theme.unselected;
+}
+
+fn insideSlot(tab: Slot, point: Point) bool {
+    if (tab.name_len == 0) return false;
+    const right = tab.x + @as(i32, @intCast(tab.width));
+    const bottom = tab.y + @as(i32, @intCast(tab.height));
+    if (point.x < tab.x or point.y < tab.y) return false;
+    if (point.x >= right or point.y >= bottom) return false;
+    return true;
+}
+
+fn sameHover(left: ?HoverAt, right: ?HoverAt) bool {
+    if (left == null and right == null) return true;
+    const a = left orelse return false;
+    const b = right orelse return false;
+    return a.surface == b.surface and a.x == b.x and a.y == b.y;
 }
 
 /// A ring inside the rounded slot. Thickness above half the short side is clamped here.
@@ -6236,6 +6318,105 @@ test "theme border draws inside the tab slots and the right-click rows" {
     try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
 }
 
+test "theme hover colors the unselected slot under the pointer" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // No pointer, and the default hover is the unselected color, so the corner stays idle.
+    try std.testing.expectEqual(@as(?u32, null), conn.adapter.session.theme.hover);
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+    bytes.clearRetainingCapacity();
+    try pointerLeave(&bytes, pointer, shell.surface);
+    try conn.push(bytes.items);
+
+    var buf: [256]u8 = undefined;
+    const colors = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00 --hover 00FF88", &buf);
+    switch (colors) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const tinted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, tinted);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(?u32, 0xFF00FF88), conn.adapter.session.theme.hover);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+
+    // Entering the left slot repaints it. The selected slot keeps its color.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 20, 8);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 500, 8);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 8, 8);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+
+    // A gap is outside every slot, so the left slot returns to the unselected color.
+    const spaced = try cli.parseLine("theme set --gap 10", &buf);
+    switch (spaced) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const gapped = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, gapped);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 398, 8);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(398, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 0).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerLeave(&bytes, pointer, shell.surface);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 0).?);
+}
+
 test "a name label paints the title into the tab slot" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
@@ -6969,6 +7150,14 @@ fn pointerMotion(out: *std.ArrayList(u8), pointer: u32, x: i32, y: i32) !void {
     try putU32(out, gpa, 1);
     try putI32(out, gpa, x * 256);
     try putI32(out, gpa, y * 256);
+    end(out, at);
+}
+
+fn pointerLeave(out: *std.ArrayList(u8), pointer: u32, surface: u32) !void {
+    const gpa = std.testing.allocator;
+    const at = try server(out, gpa, pointer, 1);
+    try putU32(out, gpa, 1);
+    try putU32(out, gpa, surface);
     end(out, at);
 }
 

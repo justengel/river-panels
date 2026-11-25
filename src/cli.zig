@@ -171,7 +171,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return error.MissingFlag;
         }
         if (eql(toks[1], "set")) {
-            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius", "border", "border-color" });
+            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius", "border", "border-color", "hover" });
             const bar = try flag(toks[2..], "bar");
             const selected = try flag(toks[2..], "selected");
             const unselected = try flag(toks[2..], "unselected");
@@ -187,7 +187,8 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             const radius = try span(toks[2..], "radius");
             const border = try span(toks[2..], "border");
             const border_color = try flag(toks[2..], "border-color");
-            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null and border == null and border_color == null) return error.MissingFlag;
+            const hover = try flag(toks[2..], "hover");
+            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null and border == null and border_color == null and hover == null) return error.MissingFlag;
             var edit: layout.ThemeEdit = .{
                 .bar_size = bar_size,
                 .padding = padding,
@@ -202,6 +203,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             if (glyph_color) |text| edit.glyph = try rgb(text);
             if (glyph_selected) |text| edit.glyph_selected = try rgb(text);
             if (border_color) |text| edit.border_color = try rgb(text);
+            if (hover) |text| edit.hover = try rgb(text);
             return .{ .layout = .{ .set_theme = edit } };
         }
         return error.BadCommand;
