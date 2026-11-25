@@ -42,6 +42,7 @@ const op_set_position: u16 = 1;
 const op_place_top: u16 = 2;
 const op_place_above: u16 = 4;
 const op_focus: u16 = 1;
+const op_get_pointer: u16 = 0;
 const op_get_xkb: u16 = 1;
 const op_enable: u16 = 2;
 const manager_version: u32 = 7;
@@ -98,6 +99,7 @@ const Bar = struct {
     shell: u32,
     node: u32,
     pixels: []u32,
+    slots: std.ArrayList(Slot) = .empty,
     placed: bool = false,
     seen: bool = false,
 };
@@ -125,6 +127,11 @@ pub const Conn = struct {
     manager: u32 = 0,
     xkb: u32 = 0,
     seat: u32 = 0,
+    wl_seat: u32 = 0,
+    pointer: u32 = 0,
+    pointer_surface: u32 = 0,
+    pointer_x: i32 = 0,
+    pointer_y: i32 = 0,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     output: ?OutputSlot = null,
@@ -144,7 +151,10 @@ pub const Conn = struct {
     }
 
     pub fn deinit(self: *Conn) void {
-        for (self.bars.items) |bar| self.gpa.free(bar.pixels);
+        for (self.bars.items) |*bar| {
+            bar.slots.deinit(self.gpa);
+            self.gpa.free(bar.pixels);
+        }
         self.bars.deinit(self.gpa);
         for (self.maps.items) |map| {
             _ = linux.munmap(map.ptr, map.len);
@@ -222,6 +232,7 @@ pub const Conn = struct {
             return;
         }
         if (self.keyOf(object) != null) try self.onKey(object, opcode);
+        if (self.pointer != 0 and object == self.pointer) try self.onPointer(opcode, &rest);
     }
 
     fn onGlobal(self: *Conn, rest: *[]const u8) !void {
@@ -238,6 +249,12 @@ pub const Conn = struct {
             self.compositor = try self.bind(name, interface, @min(version, 4));
         } else if (std.mem.eql(u8, interface, "wl_shm")) {
             self.shm = try self.bind(name, interface, @min(version, 1));
+        } else if (std.mem.eql(u8, interface, "wl_seat") and self.wl_seat == 0) {
+            self.wl_seat = try self.bind(name, interface, @min(version, 7));
+            self.pointer = self.allocId();
+            const at = try begin(&self.out, self.gpa, self.wl_seat, op_get_pointer);
+            try putU32(&self.out, self.gpa, self.pointer);
+            end(&self.out, at);
         }
     }
 
@@ -327,6 +344,57 @@ pub const Conn = struct {
         const parent_id = try takeU32(rest);
         const parent: ?u32 = if (parent_id == 0) null else parent_id;
         self.adapter.push(.{ .parent = .{ .window = window, .parent = parent } }) catch {};
+    }
+
+    fn onPointer(self: *Conn, opcode: u16, rest: *[]const u8) !void {
+        switch (opcode) {
+            0 => {
+                _ = try takeU32(rest);
+                self.pointer_surface = try takeU32(rest);
+                self.pointer_x = fixedToInt(try takeI32(rest));
+                self.pointer_y = fixedToInt(try takeI32(rest));
+            },
+            1 => {
+                _ = try takeU32(rest);
+                const surface = try takeU32(rest);
+                if (surface == self.pointer_surface) self.pointer_surface = 0;
+            },
+            2 => {
+                _ = try takeU32(rest);
+                self.pointer_x = fixedToInt(try takeI32(rest));
+                self.pointer_y = fixedToInt(try takeI32(rest));
+            },
+            3 => {
+                _ = try takeU32(rest);
+                _ = try takeU32(rest);
+                _ = try takeU32(rest);
+                const state = try takeU32(rest);
+                if (state == 1) self.pressTab();
+            },
+            else => {},
+        }
+    }
+
+    fn pressTab(self: *Conn) void {
+        if (self.pointer_surface == 0) return;
+        const bar = self.barBySurface(self.pointer_surface) orelse return;
+        for (bar.slots.items) |tab| {
+            const local_x = tab.x - bar.x;
+            const local_y = tab.y - bar.y;
+            const right = local_x + @as(i32, @intCast(tab.width));
+            const bottom = local_y + @as(i32, @intCast(tab.height));
+            if (self.pointer_x < local_x or self.pointer_y < local_y) continue;
+            if (self.pointer_x >= right or self.pointer_y >= bottom) continue;
+            const title = tab.name[0..tab.name_len];
+            if (title.len == 0) return;
+            self.adapter.apply(.{ .focus = .{ .title = title } }) catch {};
+            return;
+        }
+    }
+
+    fn barBySurface(self: *const Conn, surface: u32) ?*const Bar {
+        for (self.bars.items) |*bar| if (bar.surface == surface) return bar;
+        return null;
     }
 
     fn onKey(self: *Conn, object: u32, opcode: u16) !void {
@@ -553,6 +621,8 @@ pub const Conn = struct {
                 end(&self.out, at);
                 slot.placed = true;
             }
+            slot.slots.clearRetainingCapacity();
+            for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
             const painted = try paintSlots(self.gpa, spec);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
@@ -571,6 +641,7 @@ pub const Conn = struct {
             try self.destroyObject(gone.node);
             try self.destroyObject(gone.shell);
             try self.destroyObject(gone.surface);
+            self.bars.items[index].slots.deinit(self.gpa);
             self.gpa.free(gone.pixels);
             _ = self.bars.orderedRemove(index);
         }
@@ -1053,6 +1124,10 @@ fn idOf(text: []const u8) !u32 {
     return std.fmt.parseInt(u32, text, 10) catch return error.Protocol;
 }
 
+fn fixedToInt(value: i32) i32 {
+    return @divFloor(value, 256);
+}
+
 fn signed(text: []const u8) !i32 {
     if (text.len == 0) return error.Protocol;
     return std.fmt.parseInt(i32, text, 10) catch return error.Protocol;
@@ -1443,6 +1518,44 @@ test "a render commits one shell surface for the top bar" {
     try std.testing.expect(commitFollowsSync(&conn, shell.shell, shell.surface));
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(400, 0).?);
+}
+
+test "a pointer press on a tab slot focuses that window" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    // Terminal is focused. The left slot is Firefox.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 500, 8);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    const after = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(after).?);
 }
 
 test "a name label paints the title into the tab slot" {
@@ -1881,6 +1994,46 @@ fn outputAndWindows(out: *std.ArrayList(u8)) !void {
     end(out, seat);
     try oneWindow(out, 10, "Firefox");
     try oneWindow(out, 11, "Terminal");
+}
+
+fn pointerObject(conn: *const Conn) ?u32 {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object > 3 and item.view.opcode == 0 and item.view.body.len == 4) {
+            return std.mem.readInt(u32, item.view.body[0..4], .little);
+        }
+        index = item.next;
+    }
+    return null;
+}
+
+fn pointerEnter(out: *std.ArrayList(u8), pointer: u32, surface: u32, x: i32, y: i32) !void {
+    const gpa = std.testing.allocator;
+    const at = try server(out, gpa, pointer, 0);
+    try putU32(out, gpa, 1);
+    try putU32(out, gpa, surface);
+    try putI32(out, gpa, x * 256);
+    try putI32(out, gpa, y * 256);
+    end(out, at);
+}
+
+fn pointerMotion(out: *std.ArrayList(u8), pointer: u32, x: i32, y: i32) !void {
+    const gpa = std.testing.allocator;
+    const at = try server(out, gpa, pointer, 2);
+    try putU32(out, gpa, 1);
+    try putI32(out, gpa, x * 256);
+    try putI32(out, gpa, y * 256);
+    end(out, at);
+}
+
+fn pointerButton(out: *std.ArrayList(u8), pointer: u32, state: u32) !void {
+    const gpa = std.testing.allocator;
+    const at = try server(out, gpa, pointer, 3);
+    try putU32(out, gpa, 1);
+    try putU32(out, gpa, 1);
+    try putU32(out, gpa, 0x110);
+    try putU32(out, gpa, state);
+    end(out, at);
 }
 
 fn oneWindow(out: *std.ArrayList(u8), id: u32, title: []const u8) !void {
