@@ -415,6 +415,11 @@ pub const Session = struct {
         return window.flyout;
     }
 
+    pub fn isPinned(self: *const Session, id: WindowId) bool {
+        const window = self.at(id) orelse return false;
+        return window.pinned;
+    }
+
     /// The one Grants panel, found by its flag rather than its title.
     pub fn findGrants(self: *const Session) ?WindowId {
         for (self.windows.items) |window| {
