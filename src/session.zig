@@ -179,9 +179,13 @@ test "the session admits two windows and emits proposals and shell geometry" {
         \\propose_dimensions 10 800 572
         \\set_position 10 0 28
         \\hide 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\propose_dimensions 11 800 572
         \\set_position 11 0 28
         \\show 11
+        \\use_ssd 11
+        \\set_tiled 11 15
         \\focus 11
         \\manage_finish
         \\shell 1 top 0 0 800 28 name horizontal
@@ -242,7 +246,7 @@ test "Alt+Down moves to the other workspace" {
         \\
     );
     defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, text, "hide 10\nset_position 11 0 28\nshow 11\nfocus 11\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "hide 10\nset_position 11 0 28\nshow 11\nuse_ssd 11\nset_tiled 11 15\nfocus 11\n") != null);
     const shell = lastAfter(text, "manage_finish\n");
     try std.testing.expect(std.mem.indexOf(u8, shell, "Terminal") != null);
     try std.testing.expect(std.mem.indexOf(u8, shell, "Firefox") == null);

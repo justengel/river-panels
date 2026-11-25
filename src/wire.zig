@@ -42,7 +42,15 @@ const op_set_position: u16 = 1;
 const op_place_top: u16 = 2;
 const op_place_above: u16 = 4;
 const op_focus: u16 = 1;
+const op_use_ssd: u16 = 7;
+const op_set_tiled: u16 = 9;
 const op_get_pointer: u16 = 0;
+const op_create_region: u16 = 1;
+const op_region_add: u16 = 1;
+const op_set_input_region: u16 = 5;
+const op_shape_pointer: u16 = 1;
+const op_set_shape: u16 = 1;
+const shape_default: u32 = 1;
 const op_get_xkb: u16 = 1;
 const op_enable: u16 = 2;
 const manager_version: u32 = 7;
@@ -103,6 +111,19 @@ const Bar = struct {
     placed: bool = false,
     seen: bool = false,
 };
+const Drag = struct {
+    title: [64]u8 = @splat(0),
+    title_len: u8 = 0,
+    pane: u32 = 0,
+    origin_x: i32 = 0,
+    origin_y: i32 = 0,
+};
+const Point = struct { x: i32, y: i32 };
+const Hit = struct {
+    pane: u32,
+    name: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+};
 const KeySlot = struct { id: u32, keysym: u32, modifiers: u32 };
 const OutputSlot = struct {
     id: u32,
@@ -130,8 +151,12 @@ pub const Conn = struct {
     wl_seat: u32 = 0,
     pointer: u32 = 0,
     pointer_surface: u32 = 0,
+    pointer_serial: u32 = 0,
     pointer_x: i32 = 0,
     pointer_y: i32 = 0,
+    cursor_manager: u32 = 0,
+    cursor_device: u32 = 0,
+    drag: ?Drag = null,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     output: ?OutputSlot = null,
@@ -255,7 +280,20 @@ pub const Conn = struct {
             const at = try begin(&self.out, self.gpa, self.wl_seat, op_get_pointer);
             try putU32(&self.out, self.gpa, self.pointer);
             end(&self.out, at);
+            try self.ensureCursor();
+        } else if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1") and self.cursor_manager == 0) {
+            self.cursor_manager = try self.bind(name, interface, @min(version, 1));
+            try self.ensureCursor();
         }
+    }
+
+    fn ensureCursor(self: *Conn) !void {
+        if (self.cursor_device != 0 or self.cursor_manager == 0 or self.pointer == 0) return;
+        self.cursor_device = self.allocId();
+        const at = try begin(&self.out, self.gpa, self.cursor_manager, op_shape_pointer);
+        try putU32(&self.out, self.gpa, self.cursor_device);
+        try putU32(&self.out, self.gpa, self.pointer);
+        end(&self.out, at);
     }
 
     fn onManager(self: *Conn, opcode: u16, rest: *[]const u8) !void {
@@ -349,10 +387,11 @@ pub const Conn = struct {
     fn onPointer(self: *Conn, opcode: u16, rest: *[]const u8) !void {
         switch (opcode) {
             0 => {
-                _ = try takeU32(rest);
+                self.pointer_serial = try takeU32(rest);
                 self.pointer_surface = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
+                if (self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             1 => {
                 _ = try takeU32(rest);
@@ -363,33 +402,79 @@ pub const Conn = struct {
                 _ = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
+                if (self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             3 => {
                 _ = try takeU32(rest);
                 _ = try takeU32(rest);
                 _ = try takeU32(rest);
                 const state = try takeU32(rest);
-                if (state == 1) self.pressTab();
+                if (state == 1) self.pressTab() else self.releaseTab();
             },
             else => {},
         }
     }
 
-    fn pressTab(self: *Conn) void {
-        if (self.pointer_surface == 0) return;
-        const bar = self.barBySurface(self.pointer_surface) orelse return;
-        for (bar.slots.items) |tab| {
-            const local_x = tab.x - bar.x;
-            const local_y = tab.y - bar.y;
-            const right = local_x + @as(i32, @intCast(tab.width));
-            const bottom = local_y + @as(i32, @intCast(tab.height));
-            if (self.pointer_x < local_x or self.pointer_y < local_y) continue;
-            if (self.pointer_x >= right or self.pointer_y >= bottom) continue;
-            const title = tab.name[0..tab.name_len];
-            if (title.len == 0) return;
-            self.adapter.apply(.{ .focus = .{ .title = title } }) catch {};
-            return;
+    fn setCursorDefault(self: *Conn) !void {
+        if (self.cursor_device == 0) return;
+        const at = try begin(&self.out, self.gpa, self.cursor_device, op_set_shape);
+        try putU32(&self.out, self.gpa, self.pointer_serial);
+        try putU32(&self.out, self.gpa, shape_default);
+        end(&self.out, at);
+    }
+
+    fn pointerGlobal(self: *const Conn) ?Point {
+        if (self.drag) |drag| {
+            return .{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
         }
+        const bar = self.barBySurface(self.pointer_surface) orelse return null;
+        return .{ .x = bar.x + self.pointer_x, .y = bar.y + self.pointer_y };
+    }
+
+    fn slotAt(self: *const Conn, point: ?Point) ?Hit {
+        const at = point orelse return null;
+        for (self.bars.items) |*bar| {
+            for (bar.slots.items) |tab| {
+                const right = tab.x + @as(i32, @intCast(tab.width));
+                const bottom = tab.y + @as(i32, @intCast(tab.height));
+                if (at.x < tab.x or at.y < tab.y) continue;
+                if (at.x >= right or at.y >= bottom) continue;
+                if (tab.name_len == 0) return null;
+                var hit = Hit{ .pane = bar.pane };
+                hit.name_len = tab.name_len;
+                @memcpy(hit.name[0..tab.name_len], tab.name[0..tab.name_len]);
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    fn pressTab(self: *Conn) void {
+        const bar = self.barBySurface(self.pointer_surface) orelse return;
+        const hit = self.slotAt(self.pointerGlobal()) orelse return;
+        const title = hit.name[0..hit.name_len];
+        self.adapter.apply(.{ .focus = .{ .title = title } }) catch {};
+        var drag = Drag{
+            .pane = hit.pane,
+            .origin_x = bar.x,
+            .origin_y = bar.y,
+        };
+        drag.title_len = hit.name_len;
+        @memcpy(drag.title[0..hit.name_len], title);
+        self.drag = drag;
+    }
+
+    fn releaseTab(self: *Conn) void {
+        const drag = self.drag orelse return;
+        self.drag = null;
+        const hit = self.slotAt(.{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y }) orelse return;
+        if (hit.pane == drag.pane) return;
+        const dest = hit.name[0..hit.name_len];
+        const source = drag.title[0..drag.title_len];
+        if (dest.len > 0 and !std.mem.eql(u8, dest, source)) {
+            self.adapter.apply(.{ .focus = .{ .title = dest } }) catch {};
+        }
+        self.adapter.apply(.{ .move_to_pane = .{ .target = .{ .title = source } } }) catch {};
     }
 
     fn barBySurface(self: *const Conn, surface: u32) ?*const Bar {
@@ -532,6 +617,16 @@ pub const Conn = struct {
             const at = try begin(&self.out, self.gpa, self.seat, op_focus);
             try putU32(&self.out, self.gpa, window);
             end(&self.out, at);
+        } else if (std.mem.eql(u8, word, "use_ssd")) {
+            const window = try idOf(nextToken(&rest));
+            const at = try begin(&self.out, self.gpa, window, op_use_ssd);
+            end(&self.out, at);
+        } else if (std.mem.eql(u8, word, "set_tiled")) {
+            const window = try idOf(nextToken(&rest));
+            const edges = try idOf(nextToken(&rest));
+            const at = try begin(&self.out, self.gpa, window, op_set_tiled);
+            try putU32(&self.out, self.gpa, edges);
+            end(&self.out, at);
         } else if (std.mem.eql(u8, word, "manage_finish")) {
             const at = try begin(&self.out, self.gpa, self.manager, op_manage_finish);
             end(&self.out, at);
@@ -623,6 +718,8 @@ pub const Conn = struct {
             }
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
+            const raised = try begin(&self.out, self.gpa, slot.node, op_place_top);
+            end(&self.out, raised);
             const painted = try paintSlots(self.gpa, spec);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
@@ -706,6 +803,7 @@ pub const Conn = struct {
         try putU32(&self.out, self.gpa, shm_argb8888);
         end(&self.out, made);
 
+        try self.setInputRegion(slot);
         const attached = try begin(&self.out, self.gpa, slot.surface, op_attach);
         try putU32(&self.out, self.gpa, buffer);
         try putI32(&self.out, self.gpa, 0);
@@ -726,6 +824,28 @@ pub const Conn = struct {
         slot.pixels = painted;
         slot.width = width;
         slot.height = height;
+    }
+
+    fn setInputRegion(self: *Conn, slot: *const Bar) !void {
+        if (self.compositor == 0) return;
+        const region = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, created);
+        for (slot.slots.items) |tab| {
+            if (tab.width == 0 or tab.height == 0) continue;
+            const add = try begin(&self.out, self.gpa, region, op_region_add);
+            try putI32(&self.out, self.gpa, tab.x - slot.x);
+            try putI32(&self.out, self.gpa, tab.y - slot.y);
+            try putI32(&self.out, self.gpa, @intCast(tab.width));
+            try putI32(&self.out, self.gpa, @intCast(tab.height));
+            end(&self.out, add);
+        }
+        const set = try begin(&self.out, self.gpa, slot.surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, set);
+        const drop = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, drop);
     }
 
     fn destroyObject(self: *Conn, id: u32) !void {
@@ -1558,6 +1678,132 @@ test "a pointer press on a tab slot focuses that window" {
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(after).?);
 }
 
+test "the pointer hit region is the tab slots" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    const shape_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 6);
+    try putString(&bytes, std.testing.allocator, "wp_cursor_shape_manager_v1");
+    try putU32(&bytes, std.testing.allocator, 1);
+    end(&bytes, shape_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const rects = inputRects(&conn, shell.surface);
+    try std.testing.expectEqual(@as(usize, 2), rectCount(rects));
+    try std.testing.expect(rectsContain(rects, 0, 0, 400, 28));
+    try std.testing.expect(rectsContain(rects, 400, 0, 400, 28));
+    try std.testing.expect(!rectsHit(rects, 200, 28));
+    try std.testing.expect(!rectsHit(rects, 200, 40));
+    try std.testing.expect(placedTop(&conn, shell.node));
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try conn.push(bytes.items);
+    try std.testing.expect(cursorShapes(&conn, 1));
+    try std.testing.expect(!cursorShapes(&conn, 19));
+    try std.testing.expect(!cursorShapes(&conn, 27));
+    try std.testing.expect(!cursorShapes(&conn, 31));
+}
+
+test "dragging a tab onto another bar tabs the windows" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    try conn.adapter.apply(.{ .split = .{ .toward = .right } });
+    try conn.adapter.apply(.{ .move_to_pane = .{ .target = .{ .title = "Firefox" } } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 2), paneCount(&conn));
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 500, 8);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
+    try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 8, 200);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
+    try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
+}
+
+test "a release on the same bar does not split the tabs" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 500, 8);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
+    try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
+    const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
+}
+
 test "a name label paints the title into the tab slot" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
@@ -1994,6 +2240,110 @@ fn outputAndWindows(out: *std.ArrayList(u8)) !void {
     end(out, seat);
     try oneWindow(out, 10, "Firefox");
     try oneWindow(out, 11, "Terminal");
+}
+
+const HitRect = struct { x: i32, y: i32, width: i32, height: i32 };
+
+fn inputRects(conn: *const Conn, surface: u32) [4]HitRect {
+    var rects: [4]HitRect = @splat(.{ .x = 0, .y = 0, .width = 0, .height = 0 });
+    var region: u32 = 0;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == surface and item.view.opcode == 5 and item.view.body.len >= 4) {
+            region = std.mem.readInt(u32, item.view.body[0..4], .little);
+        }
+        index = item.next;
+    }
+    if (region == 0) return rects;
+    var count: usize = 0;
+    index = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == region and item.view.opcode == 1 and item.view.body.len >= 16 and count < rects.len) {
+            rects[count] = .{
+                .x = std.mem.readInt(i32, item.view.body[0..4], .little),
+                .y = std.mem.readInt(i32, item.view.body[4..8], .little),
+                .width = std.mem.readInt(i32, item.view.body[8..12], .little),
+                .height = std.mem.readInt(i32, item.view.body[12..16], .little),
+            };
+            count += 1;
+        }
+        index = item.next;
+    }
+    return rects;
+}
+
+fn rectCount(rects: [4]HitRect) usize {
+    var count: usize = 0;
+    for (rects) |rect| if (rect.width > 0 and rect.height > 0) {
+        count += 1;
+    };
+    return count;
+}
+
+fn rectsContain(rects: [4]HitRect, x: i32, y: i32, width: i32, height: i32) bool {
+    for (rects) |rect| {
+        if (rect.x == x and rect.y == y and rect.width == width and rect.height == height) return true;
+    }
+    return false;
+}
+
+fn rectsHit(rects: [4]HitRect, x: i32, y: i32) bool {
+    for (rects) |rect| {
+        if (rect.width <= 0 or rect.height <= 0) continue;
+        if (x < rect.x or y < rect.y) continue;
+        if (x >= rect.x + rect.width or y >= rect.y + rect.height) continue;
+        return true;
+    }
+    return false;
+}
+
+fn placedTop(conn: *const Conn, node: u32) bool {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == node and item.view.opcode == op_place_top and item.view.body.len == 0) return true;
+        index = item.next;
+    }
+    return false;
+}
+
+fn cursorShapes(conn: *const Conn, shape: u32) bool {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == 1 and item.view.body.len == 8) {
+            const value = std.mem.readInt(u32, item.view.body[4..8], .little);
+            if (value == shape and value <= 36) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn paneCount(conn: *const Conn) usize {
+    const output = conn.adapter.output orelse return 0;
+    var arranged = conn.adapter.session.arrange(output, std.testing.allocator) catch return 0;
+    defer arranged.deinit();
+    var count: usize = 0;
+    var seen: [8]u32 = @splat(0);
+    for (arranged.frames) |frame| {
+        var known = false;
+        for (seen[0..count]) |pane| if (pane == frame.pane) {
+            known = true;
+        };
+        if (!known and count < seen.len) {
+            seen[count] = frame.pane;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn tabCount(conn: *const Conn) usize {
+    const output = conn.adapter.output orelse return 0;
+    var arranged = conn.adapter.session.arrange(output, std.testing.allocator) catch return 0;
+    defer arranged.deinit();
+    var count: usize = 0;
+    for (arranged.frames) |frame| count += frame.tabs.len;
+    return count;
 }
 
 fn pointerObject(conn: *const Conn) ?u32 {

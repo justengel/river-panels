@@ -205,6 +205,16 @@ pub const Adapter = struct {
 
             const visible = if (placed) |p| p.visible and !tiled_collapse else false;
             try self.write("{s} {d}\n", .{ if (visible) "show" else "hide", protocol });
+            // A tiled window sits against the bar. Server-side decoration and
+            // every edge tiled keep its resize border off the slots and the seam.
+            if (manage) {
+                if (placed) |p| {
+                    if (!p.floating) {
+                        try self.write("use_ssd {d}\n", .{protocol});
+                        try self.write("set_tiled {d} 15\n", .{protocol});
+                    }
+                }
+            }
 
             if (parent) |above| {
                 if (self.indexOf(above) != null) {
@@ -336,13 +346,39 @@ test "two tabs propose the content size and hide the one that is not selected" {
         \\propose_dimensions 10 800 572
         \\set_position 10 0 28
         \\hide 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\propose_dimensions 11 800 572
         \\set_position 11 0 28
         \\show 11
+        \\use_ssd 11
+        \\set_tiled 11 15
         \\focus 11
         \\manage_finish
         \\
     , adapter.proposals());
+}
+
+test "a tiled window is not given a resize edge" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try expectHas(adapter.proposals(), "use_ssd 10\n");
+    try expectHas(adapter.proposals(), "set_tiled 10 15\n");
+    try expectHas(adapter.proposals(), "use_ssd 11\n");
+    try expectHas(adapter.proposals(), "set_tiled 11 15\n");
+    try expectMissing(adapter.proposals(), "set_borders");
+
+    try adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    try adapter.push(.manage_start);
+    const floated = adapter.proposals();
+    try std.testing.expect(std.mem.indexOf(u8, floated, "use_ssd 11\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, floated, "set_tiled 11 ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, floated, "use_ssd 10\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, floated, "set_tiled 10 15\n") != null);
 }
 
 test "a later size of the same output changes the content size" {
@@ -373,6 +409,8 @@ test "positions are added to the output origin" {
         \\propose_dimensions 10 800 572
         \\set_position 10 100 68
         \\show 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\focus 10
         \\manage_finish
         \\
@@ -393,6 +431,8 @@ test "a dialog floats over its parent" {
     try std.testing.expectEqualStrings(
         \\set_position 10 0 28
         \\show 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\propose_dimensions 12 400 300
         \\set_position 12 200 164
         \\show 12
@@ -415,6 +455,8 @@ test "a floated window is placed above the tiled windows" {
     try std.testing.expectEqualStrings(
         \\set_position 10 0 28
         \\show 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\propose_dimensions 11 480 320
         \\set_position 11 80 60
         \\show 11
@@ -435,6 +477,8 @@ test "a window on another workspace is hidden" {
     try std.testing.expectEqualStrings(
         \\set_position 10 0 28
         \\show 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\hide 11
         \\focus 10
         \\manage_finish
@@ -450,7 +494,11 @@ test "a collapsed tiled window is hidden and is not given a zero size" {
     try adapter.push(.manage_start);
     try std.testing.expectEqualStrings(
         \\hide 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\hide 11
+        \\use_ssd 11
+        \\set_tiled 11 15
         \\focus 11
         \\manage_finish
         \\
@@ -484,9 +532,13 @@ test "a committed size that misses the layout is proposed once more" {
     try std.testing.expectEqualStrings(
         \\set_position 10 0 28
         \\hide 10
+        \\use_ssd 10
+        \\set_tiled 10 15
         \\propose_dimensions 11 800 572
         \\set_position 11 0 28
         \\show 11
+        \\use_ssd 11
+        \\set_tiled 11 15
         \\focus 11
         \\manage_finish
         \\
