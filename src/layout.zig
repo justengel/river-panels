@@ -420,6 +420,11 @@ pub const Session = struct {
         return window.pinned;
     }
 
+    pub fn isMaximized(self: *const Session, id: WindowId) bool {
+        const maximized = self.workspaces.items[self.focused_workspace].maximized orelse return false;
+        return maximized == id;
+    }
+
     /// The one Grants panel, found by its flag rather than its title.
     pub fn findGrants(self: *const Session) ?WindowId {
         for (self.windows.items) |window| {
