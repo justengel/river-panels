@@ -202,6 +202,11 @@ pub const Command = union(enum) {
         target: Target,
         output: OutputId,
     },
+    /// A window that is already open becomes a dialog of this parent.
+    reparent: struct {
+        target: Target,
+        parent: WindowId,
+    },
     /// Override one output's factor. Layout then uses physical size divided by it.
     set_output_factor: struct {
         output: OutputId,
@@ -659,7 +664,7 @@ pub const Session = struct {
         if (cmd == .lock_screen) return self.cmdLock();
         if (cmd == .undo) return self.undo();
         try self.preflight(cmd);
-        if (self.sameOutput(cmd) or self.sameFactor(cmd)) return;
+        if (self.sameOutput(cmd) or self.sameFactor(cmd) or self.sameDialog(cmd)) return;
         try self.undo_stack.ensureUnusedCapacity(self.gpa, 1);
         const snap = try self.snapshot();
         self.applyLive(cmd) catch |err| {
@@ -750,6 +755,18 @@ pub const Session = struct {
         if (cmd != .set_output_factor) return false;
         const index = self.outputIndex(cmd.set_output_factor.output) orelse return false;
         return self.outputs.items[index].factor == cmd.set_output_factor.factor;
+    }
+
+    fn sameDialog(self: *const Session, cmd: Command) bool {
+        if (cmd != .reparent) return false;
+        const id = self.resolve(cmd.reparent.target) catch return false;
+        const window = self.at(id) orelse return false;
+        const owner = self.at(cmd.reparent.parent) orelse return false;
+        return window.parent == cmd.reparent.parent and
+            window.floating and
+            window.pane == null and
+            window.output == owner.output and
+            window.workspace == owner.workspace;
     }
 
     pub fn isVisiting(self: *const Session, id: WindowId) bool {
@@ -1466,6 +1483,10 @@ pub const Session = struct {
                 _ = try self.resolve(spec.target);
                 if (self.outputIndex(spec.output) == null) return error.UnknownOutput;
             },
+            .reparent => |spec| {
+                const id = try self.resolve(spec.target);
+                if (self.at(spec.parent) == null or id == spec.parent) return error.UnknownWindow;
+            },
             .set_output_factor => |spec| {
                 if (spec.factor == 0) return error.BadFactor;
                 if (self.outputIndex(spec.output) == null) return error.UnknownOutput;
@@ -1551,6 +1572,11 @@ pub const Session = struct {
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
             .move_to_output => |spec| self.cmdMoveOutput(try self.resolve(spec.target), spec.output),
+            .reparent => |spec| {
+                const id = try self.resolve(spec.target);
+                self.detachFromPane(id);
+                self.adoptDialog(id, spec.parent);
+            },
             .set_output_factor => |spec| {
                 const index = self.outputIndex(spec.output) orelse return error.UnknownOutput;
                 self.outputs.items[index].factor = spec.factor;

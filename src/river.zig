@@ -159,7 +159,20 @@ pub const Adapter = struct {
             },
             .parent => |event| {
                 const index = self.indexOf(event.window) orelse return error.UnknownWindow;
-                if (self.windows.items[index].admitted) return;
+                if (!self.windows.items[index].admitted) {
+                    self.windows.items[index].parent = event.parent;
+                    return;
+                }
+                const layout_id = self.windows.items[index].layout_id orelse return;
+                const protocol_parent = event.parent orelse return;
+                const parent_index = self.indexOf(protocol_parent) orelse return;
+                if (!self.windows.items[parent_index].admitted) return;
+                const parent_layout = self.windows.items[parent_index].layout_id orelse return;
+                if (parent_layout == layout_id) return;
+                try self.session.apply(.{ .reparent = .{
+                    .target = .{ .id = layout_id },
+                    .parent = parent_layout,
+                } });
                 self.windows.items[index].parent = event.parent;
             },
             .closed => |id| {
@@ -301,7 +314,8 @@ pub const Adapter = struct {
             }
 
             if (parent) |above| {
-                if (self.indexOf(above) != null) {
+                const floats = if (placed) |p| p.floating else false;
+                if (floats and self.indexOf(above) != null) {
                     try self.write("place_above {d} {d}\n", .{ protocol, above });
                 }
             }
@@ -709,15 +723,111 @@ test "a committed size that matches the layout is not proposed again" {
     try expectMissing(adapter.proposals(), "propose_dimensions");
 }
 
-test "a parent announced after the window is tiled stays tiled" {
+test "a parent announced after the window is tiled adopts it as a dialog" {
+    const chrome = @import("chrome.zig");
     var adapter = try fresh();
     defer adapter.deinit();
     try twoTabs(&adapter);
-    try adapter.push(.{ .parent = .{ .window = 11, .parent = 10 } });
+    const depth = adapter.session.undoDepth();
+
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = null } });
     try adapter.push(.manage_start);
     try expectMissing(adapter.proposals(), "place_above");
     try expectMissing(adapter.proposals(), "400 300");
     try expectHas(adapter.proposals(), "set_position 11 0 28\n");
+    try expectHas(adapter.proposals(), "set_tiled 11 15\n");
+    try std.testing.expectEqual(depth, adapter.session.undoDepth());
+
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = 99 } });
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "place_above");
+    try expectHas(adapter.proposals(), "set_tiled 11 15\n");
+    try std.testing.expectEqual(depth, adapter.session.undoDepth());
+
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = 10 } });
+    try std.testing.expectEqual(depth + 1, adapter.session.undoDepth());
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = 10 } });
+    try std.testing.expectEqual(depth + 1, adapter.session.undoDepth());
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "propose_dimensions 11 400 300\n");
+    try expectHas(adapter.proposals(), "set_position 11 200 164\n");
+    try expectHas(adapter.proposals(), "show 11\n");
+    try expectHas(adapter.proposals(), "place_above 11 10\n");
+    try expectMissing(adapter.proposals(), "use_ssd 11\n");
+    try expectMissing(adapter.proposals(), "set_tiled 11 15\n");
+    try expectHas(adapter.proposals(), "set_position 10 0 28\n");
+    try expectHas(adapter.proposals(), "focus 11\n");
+
+    const floated = try chrome.writeOutputShell(&adapter.session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(floated);
+    try std.testing.expect(std.mem.indexOf(u8, floated, "Firefox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, floated, "Terminal") == null);
+
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = null } });
+    try std.testing.expectEqual(depth + 1, adapter.session.undoDepth());
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "place_above 11 10\n");
+
+    try adapter.apply(.undo);
+    try std.testing.expectEqual(depth, adapter.session.undoDepth());
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "place_above");
+    try expectMissing(adapter.proposals(), "400 300");
+    try expectHas(adapter.proposals(), "set_position 11 0 28\n");
+    try expectHas(adapter.proposals(), "set_tiled 11 15\n");
+    try expectHas(adapter.proposals(), "use_ssd 11\n");
+    const restored = try chrome.writeOutputShell(&adapter.session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(restored);
+    try std.testing.expect(std.mem.indexOf(u8, restored, "Terminal") != null);
+    try std.testing.expect(adapter.session.findTitle("Terminal") != null);
+}
+
+test "a late parent puts the dialog on the parent's output" {
+    const chrome = @import("chrome.zig");
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = 800, .height = 600 } });
+    try adapter.push(.{ .output = .{ .id = 2, .x = 800, .y = 0, .width = 1280, .height = 720 } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.{ .window = 11 });
+    try adapter.push(.{ .title = .{ .window = 11, .text = "Terminal" } });
+    try adapter.push(.manage_start);
+    try adapter.apply(.{ .move_to_output = .{ .target = .{ .title = "Firefox" }, .output = 2 } });
+    const depth = adapter.session.undoDepth();
+
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = 10 } });
+    try std.testing.expectEqual(depth + 1, adapter.session.undoDepth());
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "propose_dimensions 11 400 300\n");
+    try expectHas(adapter.proposals(), "set_position 11 1240 224\n");
+    try expectHas(adapter.proposals(), "place_above 11 10\n");
+    try expectHas(adapter.proposals(), "set_position 10 800 28\n");
+    try expectMissing(adapter.proposals(), "set_tiled 11 15\n");
+    try expectMissing(adapter.proposals(), "use_ssd 11\n");
+
+    const home = try chrome.writeOutputShell(&adapter.session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    try std.testing.expectEqualStrings("", home);
+    const over = try chrome.writeOutputShell(&adapter.session, 2, std.testing.allocator);
+    defer std.testing.allocator.free(over);
+    try std.testing.expect(std.mem.indexOf(u8, over, "Firefox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, over, "Terminal") == null);
+
+    try adapter.apply(.undo);
+    try std.testing.expectEqual(depth, adapter.session.undoDepth());
+    try adapter.push(.manage_start);
+    try expectMissing(adapter.proposals(), "place_above");
+    try expectMissing(adapter.proposals(), "400 300");
+    try expectHas(adapter.proposals(), "set_position 11 0 28\n");
+    try expectHas(adapter.proposals(), "set_tiled 11 15\n");
+    try expectHas(adapter.proposals(), "set_position 10 800 28\n");
+    const back = try chrome.writeOutputShell(&adapter.session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(back);
+    try std.testing.expect(std.mem.indexOf(u8, back, "Terminal") != null);
+    const stayed = try chrome.writeOutputShell(&adapter.session, 2, std.testing.allocator);
+    defer std.testing.allocator.free(stayed);
+    try std.testing.expect(std.mem.indexOf(u8, stayed, "Firefox") != null);
 }
 
 test "pinned close is refused and emits no close request" {
