@@ -1120,6 +1120,7 @@ pub const Conn = struct {
             fillRaw(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.unselected);
             const text_y = row_y + glyphInset(thick, box.h);
             paintWord(pixels, list.width, list.height, word, list.row_x + @as(i32, @intCast(theme.padding)), text_y, theme.glyph, box);
+            coverCorners(pixels, list.width, list.height, list.row_x, row_y, list_row_w, thick, theme.radius, theme.bar);
         }
         try self.commitList(pixels);
     }
@@ -2905,6 +2906,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, theme: layout.Theme)
             const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
             paintTitle(pixels, spec, slot, ink, theme);
         }
+        coverCorners(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.bar);
     }
     return pixels;
 }
@@ -3100,6 +3102,44 @@ fn rowAt(theme: layout.Theme, down: i32) ?i32 {
 fn stampRaw(pixels: []u32, width: u32, height: u32, x: i32, y: i32, color: u32) void {
     if (x < 0 or y < 0 or x >= width or y >= height) return;
     pixels[@as(u32, @intCast(y)) * width + @as(u32, @intCast(x))] = color;
+}
+
+/// Pixels outside the rounded corner become `bar`. The stored radius is clamped to half the short side.
+fn coverCorners(pixels: []u32, stride: u32, limit: u32, origin_x: i32, origin_y: i32, width: u32, height: u32, radius: u32, bar: u32) void {
+    const used = drawnRadius(width, height, radius);
+    if (used == 0) return;
+    var y: u32 = 0;
+    while (y < height) : (y += 1) {
+        if (y >= used and y < height - used) continue;
+        var x: u32 = 0;
+        while (x < width) : (x += 1) {
+            if (x >= used and x < width - used) continue;
+            if (!outsideCorner(x, y, width, height, radius)) continue;
+            stampRaw(pixels, stride, limit, origin_x + @as(i32, @intCast(x)), origin_y + @as(i32, @intCast(y)), bar);
+        }
+    }
+}
+
+fn drawnRadius(width: u32, height: u32, radius: u32) u32 {
+    if (width == 0 or height == 0 or radius == 0) return 0;
+    return @min(radius, @min(width, height) / 2);
+}
+
+fn outsideCorner(x: u32, y: u32, width: u32, height: u32, radius: u32) bool {
+    const used = drawnRadius(width, height, radius);
+    if (used == 0) return false;
+    const xi: i32 = @intCast(x);
+    const yi: i32 = @intCast(y);
+    const w: i32 = @intCast(width);
+    const h: i32 = @intCast(height);
+    const ri: i32 = @intCast(used);
+    const cx: i32 = if (xi < ri) ri else if (xi >= w - ri) w - ri - 1 else -1;
+    const cy: i32 = if (yi < ri) ri else if (yi >= h - ri) h - ri - 1 else -1;
+    if (cx < 0 or cy < 0) return false;
+    const dx: i64 = xi - cx;
+    const dy: i64 = yi - cy;
+    const reach: i64 = ri;
+    return dx * dx + dy * dy > reach * reach;
 }
 
 fn fillRect(pixels: []u32, spec: *const BarSpec, x: i32, y: i32, width: u32, height: u32, color: u32) void {
@@ -5924,6 +5964,105 @@ test "the bar list ends a visit and leaves the workspace" {
     var home = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer home.deinit();
     try std.testing.expect(home.placement(terminal) != null);
+}
+
+test "theme radius rounds tab slots and right-click rows" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // The selected tab starts at x=400. Radius 0 leaves its corner square.
+    try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.radius);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+
+    var buf: [256]u8 = undefined;
+    const colors = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
+    switch (colors) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const tinted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, tinted);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+
+    // Radius 8 cuts the corner back to the bar. The top edge past the radius stays the slot.
+    const curved = try cli.parseLine("theme set --radius 8", &buf);
+    switch (curved) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const rounded = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, rounded);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 8), conn.adapter.session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 28), conn.adapter.session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 4), conn.adapter.session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.adapter.session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 1).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(406, 6).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(408, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(8, 0).?);
+
+    // 100 is stored as 100. A 28px slot draws at 14, so the corner is deeper but the edge past 14 is not.
+    const wide = try cli.parseLine("theme set --radius 100", &buf);
+    switch (wide) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const clamped = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, clamped);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 100), conn.adapter.session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(404, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(405, 5).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(414, 0).?);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    // A 16px row draws at radius 8. The corner is the bar; the top edge past that is the row.
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.menuPixel(8, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.menuPixel(16, 8).?);
+
+    const square = try cli.parseLine("theme set --radius 0", &buf);
+    switch (square) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const flat = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, flat);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
 }
 
 test "a name label paints the title into the tab slot" {

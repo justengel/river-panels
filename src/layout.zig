@@ -95,6 +95,8 @@ pub const Theme = struct {
     gap: u32 = 0,
     /// Glyph height. Width is 5/7 of this, so 7 is the 5 by 7 bitmap.
     label_size: u32 = 7,
+    /// Corner radius of a tab slot and a right-click row. Zero is square.
+    radius: u32 = 0,
 };
 
 /// A theme change that leaves out whatever the command did not set.
@@ -108,6 +110,7 @@ pub const ThemeEdit = struct {
     padding: ?u32 = null,
     gap: ?u32 = null,
     label_size: ?u32 = null,
+    radius: ?u32 = null,
 
     pub fn applyTo(self: ThemeEdit, theme: *Theme) void {
         if (self.bar) |value| theme.bar = value;
@@ -119,6 +122,7 @@ pub const ThemeEdit = struct {
         if (self.padding) |value| theme.padding = value;
         if (self.gap) |value| theme.gap = value;
         if (self.label_size) |value| theme.label_size = value;
+        if (self.radius) |value| theme.radius = value;
     }
 };
 
@@ -554,6 +558,7 @@ pub const Session = struct {
         try writer.print("padding {d}\n", .{self.theme.padding});
         try writer.print("gap {d}\n", .{self.theme.gap});
         try writer.print("label-size {d}\n", .{self.theme.label_size});
+        try writer.print("radius {d}\n", .{self.theme.radius});
     }
 
     /// Load a saved theme from the owner config file. A missing file keeps the
@@ -608,6 +613,8 @@ pub const Session = struct {
                 theme.gap = try parseCount(value, true);
             } else if (std.mem.eql(u8, key, "label-size")) {
                 theme.label_size = try parseCount(value, false);
+            } else if (std.mem.eql(u8, key, "radius")) {
+                theme.radius = try parseCount(value, true);
             } else if (std.mem.eql(u8, key, "background")) {
                 if (std.mem.eql(u8, value, "none")) {
                     kind = .none;
@@ -4369,6 +4376,7 @@ test "theme set replaces the colors and undo restores them" {
         \\padding 4
         \\gap 0
         \\label-size 7
+        \\radius 0
         \\
     , shown);
 
@@ -4400,6 +4408,7 @@ test "theme set replaces the colors and undo restores them" {
         \\padding 4
         \\gap 0
         \\label-size 7
+        \\radius 0
         \\
     , painted);
 

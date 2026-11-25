@@ -171,7 +171,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return error.MissingFlag;
         }
         if (eql(toks[1], "set")) {
-            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size" });
+            try only(toks[2..], &.{ "bar", "selected", "unselected", "glyph", "glyph-selected", "bar-size", "padding", "gap", "label-size", "radius" });
             const bar = try flag(toks[2..], "bar");
             const selected = try flag(toks[2..], "selected");
             const unselected = try flag(toks[2..], "unselected");
@@ -184,12 +184,14 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             const padding = try metric(toks[2..], "padding");
             const gap = try metric(toks[2..], "gap");
             const label_size = try metric(toks[2..], "label-size");
-            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null) return error.MissingFlag;
+            const radius = try span(toks[2..], "radius");
+            if (!any_color and bar_size == null and padding == null and gap == null and label_size == null and radius == null) return error.MissingFlag;
             var edit: layout.ThemeEdit = .{
                 .bar_size = bar_size,
                 .padding = padding,
                 .gap = gap,
                 .label_size = label_size,
+                .radius = radius,
             };
             if (bar) |text| edit.bar = try rgb(text);
             if (selected) |text| edit.selected = try rgb(text);
@@ -563,6 +565,11 @@ fn metric(toks: []const []const u8, name: []const u8) error{BadFlag}!?u32 {
     const n = try number(text);
     if (n == 0) return error.BadFlag;
     return n;
+}
+
+fn span(toks: []const []const u8, name: []const u8) error{BadFlag}!?u32 {
+    const text = try flag(toks, name) orelse return null;
+    return try number(text);
 }
 
 fn number(text: []const u8) error{BadFlag}!u32 {

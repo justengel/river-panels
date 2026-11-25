@@ -436,6 +436,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
         \\padding 4
         \\gap 0
         \\label-size 7
+        \\radius 0
         \\
     , defaults);
 
@@ -478,6 +479,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
         \\padding 6
         \\gap 10
         \\label-size 14
+        \\radius 0
         \\
     , shown);
 
@@ -595,6 +597,89 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     const float_shell = try chrome.writeShell(&floated, screen, 0, 0, std.testing.allocator);
     defer std.testing.allocator.free(float_shell);
     try std.testing.expectEqualStrings(expect.written(), float_shell);
+}
+
+test "theme radius is saved with the theme and one undo writes the previous value back" {
+    const layout = @import("layout.zig");
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const store = "/tmp/river-panels-slot-radius/theme";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink("/tmp/river-panels-slot-radius-old");
+    try session.loadTheme(store);
+
+    const defaults = try session.themeText(session.gpa);
+    defer session.gpa.free(defaults);
+    try std.testing.expect(std.mem.endsWith(u8, defaults, "label-size 7\nradius 0\n"));
+    try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
+
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00");
+    try metricApply(&session, "theme set --padding 6");
+    const depth = session.undoDepth();
+    try metricApply(&session, "theme set --radius 12");
+    try std.testing.expectEqual(depth + 1, session.undoDepth());
+    try std.testing.expectEqual(@as(u32, 12), session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), session.theme.selected);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), session.theme.unselected);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    try std.testing.expectEqual(@as(u32, 28), session.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 0), session.theme.gap);
+    try std.testing.expectEqual(@as(u32, 7), session.theme.label_size);
+
+    const shown = try session.themeText(session.gpa);
+    defer session.gpa.free(shown);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "bar 112233\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "padding 6\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "radius 12\n"));
+
+    // 0 is square and is stored. A missing number is refused and the theme stays.
+    try metricApply(&session, "theme set --radius 0");
+    try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    const square = session.undoDepth();
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --radius"));
+    try std.testing.expectError(error.BadFlag, metricLine("theme set --radius -1"));
+    try std.testing.expectEqual(square, session.undoDepth());
+    try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+
+    try metricApply(&session, "theme set --radius 40");
+    const held = session.undoDepth();
+    try metricApply(&session, "theme set --radius 40");
+    try std.testing.expectEqual(held, session.undoDepth());
+
+    var loaded = try layout.Session.init(std.testing.allocator);
+    defer loaded.deinit();
+    try loaded.loadTheme(store);
+    try std.testing.expectEqual(session.theme, loaded.theme);
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 0), session.theme.radius);
+    try std.testing.expectEqual(@as(u32, 6), session.theme.padding);
+    var written = try layout.Session.init(std.testing.allocator);
+    defer written.deinit();
+    try written.loadTheme(store);
+    try std.testing.expectEqual(session.theme, written.theme);
+
+    const old =
+        \\bar AA0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\background none
+        \\
+    ;
+    try writeWhole("/tmp/river-panels-slot-radius-old", old);
+    var aged = try layout.Session.init(std.testing.allocator);
+    defer aged.deinit();
+    try aged.loadTheme("/tmp/river-panels-slot-radius-old");
+    try std.testing.expectEqual(@as(u32, 0xFFAA0000), aged.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0), aged.theme.radius);
+    try std.testing.expectEqual(@as(u32, 28), aged.theme.bar_size);
+    try std.testing.expectEqual(@as(u32, 4), aged.theme.padding);
 }
 
 fn writeWhole(path: [*:0]const u8, bytes: []const u8) !void {
