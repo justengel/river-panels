@@ -428,6 +428,17 @@ pub const Session = struct {
         self.atMut(id).desk_grants = true;
     }
 
+    /// True when this window's pane also holds another window.
+    pub fn sharesPane(self: *const Session, id: WindowId) bool {
+        const window = self.at(id) orelse return false;
+        const pane_id = window.pane orelse return false;
+        const node = self.nodes.items[pane_id] orelse return false;
+        if (node != .pane) return false;
+        var count: usize = 0;
+        for (node.pane.bars) |bar| count += bar.items.len;
+        return count > 1;
+    }
+
     /// Where the grant list is drawn. Null when that panel is hidden.
     pub fn grantsRect(self: *const Session, output: Rect, gpa: std.mem.Allocator) !?Rect {
         const id = self.findGrants() orelse return null;

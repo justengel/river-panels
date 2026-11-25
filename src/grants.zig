@@ -81,6 +81,11 @@ fn openPanel(session: *layout.Session, writer: *std.Io.Writer) !void {
     try session.apply(.{ .new_window = .{ .title = "Grants" } });
     const id = session.focusedId() orelse return error.NoFocusedWindow;
     session.setDeskGrants(id);
+    // A shared tab paints the list across the other client's rectangle.
+    // The panel takes the pane to its right so the rows sit in Grants.
+    if (session.sharesPane(id)) {
+        try session.apply(.{ .split = .{ .toward = .right, .target = .{ .id = id } } });
+    }
     try writer.writeAll("ok\n");
 }
 
@@ -736,6 +741,11 @@ test "the grants panel lists every row and a click waits for confirm" {
     try std.testing.expectEqualStrings("Grants", session.windowTitle(panel).?);
     try std.testing.expect(session.windowTitle(session.focusedId().?) != null);
     try std.testing.expectEqual(panel, session.focusedId().?);
+    var arranged = try session.arrange(layout.default_output, gpa);
+    defer arranged.deinit();
+    const list_rect = (arranged.placement(panel) orelse return error.TestExpectedEqual).rect;
+    const client_rect = (arranged.placement(findTitle(&session, "Firefox")) orelse return error.TestExpectedEqual).rect;
+    try std.testing.expect(!rectsOverlap(list_rect, client_rect));
     const titled = session.windowCount();
     reply.clearRetainingCapacity();
     try openPanel(&session, &reply.writer);
@@ -818,6 +828,15 @@ test "the grants panel lists every row and a click waits for confirm" {
     try session.apply(.{ .new_window = .{ .title = "Extra" } });
     try session.apply(.undo);
     try std.testing.expectEqual(panel, session.findGrants().?);
+}
+
+fn rectsOverlap(a: layout.Rect, b: layout.Rect) bool {
+    if (a.width == 0 or a.height == 0 or b.width == 0 or b.height == 0) return false;
+    const ax2 = a.x + @as(i32, @intCast(a.width));
+    const ay2 = a.y + @as(i32, @intCast(a.height));
+    const bx2 = b.x + @as(i32, @intCast(b.width));
+    const by2 = b.y + @as(i32, @intCast(b.height));
+    return a.x < bx2 and b.x < ax2 and a.y < by2 and b.y < ay2;
 }
 
 fn findTitle(session: *layout.Session, title: []const u8) layout.WindowId {

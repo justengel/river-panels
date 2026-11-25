@@ -2702,8 +2702,24 @@ test "the grants panel paints each row and a click asks to revoke it" {
     try conn.push(bytes.items);
 
     const sheet = conn.sheet orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(i32, 0), sheet.x);
-    try std.testing.expectEqual(@as(i32, 28), sheet.y);
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    const panel_id = conn.adapter.session.findGrants() orelse return error.TestExpectedEqual;
+    const list_at = (arranged.placement(panel_id) orelse return error.TestExpectedEqual).rect;
+    try std.testing.expectEqual(list_at.x + conn.adapter.origin_x, sheet.x);
+    try std.testing.expectEqual(list_at.y + conn.adapter.origin_y, sheet.y);
+    var saw_client = false;
+    for (arranged.placements) |place| {
+        if (place.window == panel_id or !place.visible) continue;
+        saw_client = true;
+        const right = place.rect.x + @as(i32, @intCast(place.rect.width));
+        const bottom = place.rect.y + @as(i32, @intCast(place.rect.height));
+        const list_right = list_at.x + @as(i32, @intCast(list_at.width));
+        const list_bottom = list_at.y + @as(i32, @intCast(list_at.height));
+        const overlaps = list_at.x < right and place.rect.x < list_right and list_at.y < bottom and place.rect.y < list_bottom;
+        try std.testing.expect(!overlaps);
+    }
+    try std.testing.expect(saw_client);
     try std.testing.expectEqual(color_idle, conn.grantPixel(0, 0).?);
     try std.testing.expectEqual(color_selected, conn.grantPixel(5, 4).?);
     const line = try grants.rowText(&conn.adapter.session, 0, std.testing.allocator);
