@@ -73,7 +73,7 @@ const btn_left: u32 = 0x110;
 const btn_right: u32 = 0x111;
 const list_row_w: u32 = 48;
 const list_row_h: u32 = 16;
-const list_rows = [_][]const u8{ "top", "left", "bottom", "right", "name", "icon", "id" };
+const list_rows = [_][]const u8{ "top", "left", "bottom", "right", "name", "icon", "id", "float" };
 
 const NodeSlot = struct { window: u32, node: u32 };
 const OutFd = struct { at: usize, len: usize, fd: i32 };
@@ -130,6 +130,7 @@ const Point = struct { x: i32, y: i32 };
 const ListPick = union(enum) {
     edge: layout.TabEdge,
     label: layout.LabelMode,
+    float: void,
 };
 const EdgeList = struct {
     surface: u32,
@@ -499,6 +500,7 @@ pub const Conn = struct {
             if (self.listRow()) |pick| switch (pick) {
                 .edge => |edge| self.chooseEdge(edge),
                 .label => |mode| self.chooseLabel(mode),
+                .float => self.chooseFloat(),
             } else self.closeList();
             return;
         }
@@ -527,6 +529,7 @@ pub const Conn = struct {
             4 => .{ .label = .name },
             5 => .{ .label = .icon },
             6 => .{ .label = .id },
+            7 => .float,
             else => null,
         };
     }
@@ -589,6 +592,33 @@ pub const Conn = struct {
             self.adapter.apply(.{ .place_tab = .{ .target = .{ .id = ids[index] }, .edge = edge } }) catch {};
         }
         if (focused) |id| self.adapter.apply(.{ .focus = .{ .id = id } }) catch {};
+        self.markDirty();
+    }
+
+    fn chooseFloat(self: *Conn) void {
+        const list = self.list orelse return;
+        const pane = list.pane;
+        const output = self.adapter.output orelse {
+            self.closeList();
+            return;
+        };
+        var picked: ?layout.WindowId = null;
+        if (self.adapter.session.arrange(output, self.gpa)) |arranged_value| {
+            var arranged = arranged_value;
+            defer arranged.deinit();
+            for (arranged.frames) |frame| {
+                if (frame.pane != pane) continue;
+                if (frame.selected) |id| picked = id;
+            }
+        } else |_| {}
+        self.closeList();
+        if (picked) |id| {
+            // The same rectangle `panel float` uses when no size is given.
+            self.adapter.apply(.{ .place = .{
+                .target = .{ .id = id },
+                .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+            } }) catch {};
+        }
         self.markDirty();
     }
 
@@ -2078,7 +2108,8 @@ test "a right-click lists the four edges and a choice places that bar" {
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 44).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 60).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 76).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 120).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 136).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 32);
@@ -2209,7 +2240,8 @@ test "the edge list can label slots with a name, an icon, or an id" {
     try std.testing.expectEqual(color_selected, conn.menuPixel(12, 76).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 92).?);
     try std.testing.expectEqual(color_selected, conn.menuPixel(13, 108).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 120).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 136).?);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, list.surface, 32, 96);
@@ -2281,6 +2313,86 @@ test "the edge list can label slots with a name, an icon, or an id" {
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(stayed.frames[0].tabs[0]).?);
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(stayed.frames[0].tabs[1]).?);
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+}
+
+test "choosing float detaches the focused window" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x111, 1);
+    try pointerClick(&bytes, pointer, 0x111, 0);
+    try conn.push(bytes.items);
+    const list = conn.list orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 136).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, list.surface, 32, 128);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.list == null);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    const firefox = titledId(&conn, "Firefox");
+    const terminal = titledId(&conn, "Terminal");
+    const stayed = arranged.placement(firefox).?;
+    const lifted = arranged.placement(terminal).?;
+    const content = layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 };
+    const floated = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    try std.testing.expect(stayed.visible);
+    try std.testing.expect(!stayed.floating);
+    try std.testing.expectEqual(content, stayed.rect);
+    try std.testing.expect(lifted.visible);
+    try std.testing.expect(lifted.floating);
+    try std.testing.expectEqual(floated, lifted.rect);
+    try std.testing.expect(lifted.z > stayed.z);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+    try std.testing.expectEqual(@as(usize, 1), arranged.frames[0].tabs.len);
+    try std.testing.expectEqual(firefox, arranged.frames[0].tabs[0]);
+
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+    var after = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer after.deinit();
+    try std.testing.expectEqual(floated, after.placement(terminal).?.rect);
+    try std.testing.expect(after.placement(terminal).?.floating);
+    try std.testing.expectEqual(content, after.placement(firefox).?.rect);
+    try std.testing.expectEqual(@as(usize, 1), after.frames[0].tabs.len);
+}
+
+fn titledId(conn: *const Conn, title: []const u8) layout.WindowId {
+    return conn.adapter.session.findTitle(title).?;
 }
 
 test "the pointer hit region is the tab slots" {
