@@ -57,18 +57,29 @@ const op_commit: u16 = 6;
 const shm_argb8888: u32 = 0;
 const color_idle: u32 = 0xFF2C2C2C;
 const color_selected: u32 = 0xFFE6E6E6;
+const color_ink: u32 = 0xFF1A1A1A;
 const color_icon: u32 = 0xFF3D7A5A;
 
 const NodeSlot = struct { window: u32, node: u32 };
 const OutFd = struct { at: usize, len: usize, fd: i32 };
 const Map = struct { ptr: [*]u8, len: usize, fd: i32 };
-const Slot = struct { x: i32, y: i32, width: u32, height: u32, selected: bool };
+const Slot = struct {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    selected: bool,
+    name: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+};
 const BarSpec = struct {
     pane: u32 = 0,
     edge: [8]u8 = @splat(0),
     edge_len: u8 = 0,
     label: [16]u8 = @splat(0),
     label_len: u8 = 0,
+    orient: [16]u8 = @splat(0),
+    orient_len: u8 = 0,
     x: i32 = 0,
     y: i32 = 0,
     width: u32 = 0,
@@ -828,19 +839,22 @@ fn parseBars(gpa: std.mem.Allocator, text: []const u8, specs: *std.ArrayList(Bar
             spec.width = try idOf(nextToken(&rest));
             spec.height = try idOf(nextToken(&rest));
             spec.label_len = copyWord(nextToken(&rest), &spec.label);
+            spec.orient_len = copyWord(nextToken(&rest), &spec.orient);
             try specs.append(gpa, spec);
         } else if (std.mem.eql(u8, word, "tab")) {
             if (specs.items.len == 0) continue;
             _ = nextToken(&rest);
             _ = nextToken(&rest);
             _ = nextToken(&rest);
-            const slot = Slot{
+            var slot = Slot{
                 .x = try signed(nextToken(&rest)),
                 .y = try signed(nextToken(&rest)),
                 .width = try idOf(nextToken(&rest)),
                 .height = try idOf(nextToken(&rest)),
                 .selected = std.mem.eql(u8, nextToken(&rest), "1"),
             };
+            const title = std.mem.trim(u8, rest, " ");
+            slot.name_len = copyWord(title, &slot.name);
             try specs.items[specs.items.len - 1].slots.append(gpa, slot);
         }
     }
@@ -858,12 +872,102 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec) ![]u32 {
     @memset(pixels, color_idle);
     for (spec.slots.items) |slot| {
         const color: u32 = if (slot.selected) color_selected else color_idle;
-        fillRect(pixels, spec, slot.x - spec.x, slot.y - spec.y, slot.width, slot.height, color);
+        const local_x = slot.x - spec.x;
+        const local_y = slot.y - spec.y;
+        fillRect(pixels, spec, local_x, local_y, slot.width, slot.height, color);
         if (std.mem.eql(u8, spec.label[0..spec.label_len], "icon")) {
-            fillRect(pixels, spec, slot.x - spec.x, slot.y - spec.y, 8, 8, color_icon);
+            fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
+        } else {
+            const ink: u32 = if (slot.selected) color_ink else color_selected;
+            paintTitle(pixels, spec, slot, ink);
         }
     }
     return pixels;
+}
+
+fn paintTitle(pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32) void {
+    const stacked = std.mem.eql(u8, spec.label[0..spec.label_len], "vertical-text") or
+        std.mem.eql(u8, spec.orient[0..spec.orient_len], "vertical");
+    const local_x = slot.x - spec.x;
+    const local_y = slot.y - spec.y;
+    const origin_x: i32 = if (stacked)
+        local_x + glyphInset(slot.width, 5)
+    else
+        local_x + 4;
+    const origin_y: i32 = if (stacked)
+        local_y + 4
+    else
+        local_y + glyphInset(slot.height, 7);
+    const title = slot.name[0..slot.name_len];
+    for (title, 0..) |raw, index| {
+        const rows = glyph(raw) orelse continue;
+        const step: i32 = @intCast(index);
+        const gx = if (stacked) origin_x else origin_x + step * 6;
+        const gy = if (stacked) origin_y + step * 8 else origin_y;
+        var row: u8 = 0;
+        while (row < 7) : (row += 1) {
+            var col: u8 = 0;
+            while (col < 5) : (col += 1) {
+                if ((rows[row] & (@as(u8, 0x10) >> @intCast(col))) == 0) continue;
+                stamp(pixels, spec, gx + col, gy + row, ink);
+            }
+        }
+    }
+}
+
+fn glyphInset(span: u32, glyph_size: u32) i32 {
+    if (span <= glyph_size) return 0;
+    return @intCast((span - glyph_size) / 2);
+}
+
+fn stamp(pixels: []u32, spec: *const BarSpec, x: i32, y: i32, color: u32) void {
+    if (x < 0 or y < 0 or x >= spec.width or y >= spec.height) return;
+    pixels[@as(u32, @intCast(y)) * spec.width + @as(u32, @intCast(x))] = color;
+}
+
+fn glyph(raw: u8) ?[7]u8 {
+    const c: u8 = if (raw >= 'a' and raw <= 'z') raw - 32 else raw;
+    return switch (c) {
+        ' ' => .{ 0, 0, 0, 0, 0, 0, 0 },
+        '-' => .{ 0, 0, 0, 0x0E, 0, 0, 0 },
+        '0' => .{ 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
+        '1' => .{ 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
+        '2' => .{ 0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F },
+        '3' => .{ 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E },
+        '4' => .{ 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
+        '5' => .{ 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
+        '6' => .{ 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
+        '7' => .{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
+        '8' => .{ 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
+        '9' => .{ 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
+        'A' => .{ 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+        'B' => .{ 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E },
+        'C' => .{ 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E },
+        'D' => .{ 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E },
+        'E' => .{ 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },
+        'F' => .{ 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 },
+        'G' => .{ 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F },
+        'H' => .{ 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+        'I' => .{ 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E },
+        'J' => .{ 0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0E },
+        'K' => .{ 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 },
+        'L' => .{ 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F },
+        'M' => .{ 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 },
+        'N' => .{ 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 },
+        'O' => .{ 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
+        'P' => .{ 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },
+        'Q' => .{ 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D },
+        'R' => .{ 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 },
+        'S' => .{ 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E },
+        'T' => .{ 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },
+        'U' => .{ 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
+        'V' => .{ 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 },
+        'W' => .{ 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A },
+        'X' => .{ 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 },
+        'Y' => .{ 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 },
+        'Z' => .{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F },
+        else => null,
+    };
 }
 
 fn fillRect(pixels: []u32, spec: *const BarSpec, x: i32, y: i32, width: u32, height: u32, color: u32) void {
@@ -1339,6 +1443,53 @@ test "a render commits one shell surface for the top bar" {
     try std.testing.expect(commitFollowsSync(&conn, shell.shell, shell.surface));
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(400, 0).?);
+}
+
+test "a name label paints the title into the tab slot" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // Firefox is the unselected left tab. F is a 5x7 glyph at (4, 10).
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(9, 10).?);
+    // Terminal is the selected right tab. T is dark ink on the light slot.
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(406, 11).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 11).?);
+}
+
+test "vertical text stacks the title down the tab" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try conn.adapter.session.apply(.{ .change_label_mode = .vertical_text });
+    bytes.clearRetainingCapacity();
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    // F sits at the top of the left slot, centered in a 400-wide span.
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(197, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(4, 10).?);
 }
 
 test "a second bar is its own shell surface" {
