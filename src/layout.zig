@@ -1099,6 +1099,23 @@ pub const Session = struct {
             self.atMut(id).floating = false;
         }
         try self.addTab(dest, id, self.defaultEdge(dest));
+        self.leadTab(dest, id);
+    }
+
+    fn leadTab(self: *Session, pane_id: NodeId, id: WindowId) void {
+        const pane = self.paneMut(pane_id);
+        for (&pane.bars) |*bar| {
+            for (bar.items, 0..) |tab, index| {
+                if (tab != id or index == 0) continue;
+                var cursor = index;
+                while (cursor > 0) : (cursor -= 1) {
+                    const previous = bar.items[cursor - 1];
+                    bar.items[cursor - 1] = bar.items[cursor];
+                    bar.items[cursor] = previous;
+                }
+                return;
+            }
+        }
     }
 
     fn moveTo(self: *Session, id: WindowId, dest: WorkspaceId) !void {

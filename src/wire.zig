@@ -1770,6 +1770,63 @@ test "dragging a tab onto another bar tabs the windows" {
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
 }
 
+test "a drop on another bar shows that window under its own slot" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    try conn.adapter.apply(.{ .split = .{ .toward = .right } });
+    try conn.adapter.apply(.{ .move_to_pane = .{ .target = .{ .title = "Firefox" } } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    const right = surfaceAt(&conn, 400, 0) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, right, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, -392, 8);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer arranged.deinit();
+    try std.testing.expectEqual(@as(usize, 1), arranged.frames.len);
+    const frame = arranged.frames[0];
+    try std.testing.expectEqual(@as(usize, 2), frame.tabs.len);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(frame.tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(frame.tabs[1]).?);
+    try std.testing.expectEqual(frame.tabs[0], frame.selected.?);
+    try std.testing.expectEqual(@as(i32, 0), frame.content.x);
+    try std.testing.expectEqual(@as(i32, 28), frame.content.y);
+    try std.testing.expectEqual(@as(u32, 800), frame.content.width);
+    try std.testing.expectEqual(@as(u32, 572), frame.content.height);
+    const shown = arranged.placement(frame.tabs[0]).?;
+    const hidden = arranged.placement(frame.tabs[1]).?;
+    try std.testing.expect(shown.visible);
+    try std.testing.expect(!hidden.visible);
+    try std.testing.expectEqual(frame.content, shown.rect);
+    try std.testing.expectEqual(frame.content, hidden.rect);
+}
+
 test "a release on the same bar does not split the tabs" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
@@ -2022,6 +2079,19 @@ fn shellSurface(conn: *const Conn, manager: u32) ?FoundShell {
         index = item.next;
     }
     return found;
+}
+
+fn surfaceAt(conn: *const Conn, x: i32, y: i32) ?u32 {
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == 4 and item.view.opcode == op_get_shell and item.view.body.len >= 8) {
+            const shell = std.mem.readInt(u32, item.view.body[0..4], .little);
+            const surface = std.mem.readInt(u32, item.view.body[4..8], .little);
+            if (positioned(conn, nodeFor(conn, shell), x, y)) return surface;
+        }
+        index = item.next;
+    }
+    return null;
 }
 
 fn nodeFor(conn: *const Conn, shell: u32) u32 {
