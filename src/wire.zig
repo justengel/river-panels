@@ -125,6 +125,14 @@ const Drag = struct {
     pane: u32 = 0,
     origin_x: i32 = 0,
     origin_y: i32 = 0,
+    press_x: i32 = 0,
+    press_y: i32 = 0,
+    home_x: i32 = 0,
+    home_y: i32 = 0,
+    home_w: u32 = 0,
+    home_h: u32 = 0,
+    /// A parentless float. Its rectangle follows the pointer.
+    floating: bool = false,
 };
 const Point = struct { x: i32, y: i32 };
 const ListPick = union(enum) {
@@ -430,6 +438,7 @@ pub const Conn = struct {
                 _ = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
+                if (self.drag) |drag| if (drag.floating) self.shiftFloat(drag);
                 if (self.overList() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             3 => {
@@ -774,17 +783,91 @@ pub const Conn = struct {
             .pane = hit.pane,
             .origin_x = bar.x,
             .origin_y = bar.y,
+            .press_x = self.pointer_x,
+            .press_y = self.pointer_y,
         };
+        if (self.floatOuter(hit.pane)) |outer| {
+            drag.floating = true;
+            drag.home_x = outer.x;
+            drag.home_y = outer.y;
+            drag.home_w = outer.width;
+            drag.home_h = outer.height;
+        }
         drag.title_len = hit.name_len;
         @memcpy(drag.title[0..hit.name_len], title);
         self.drag = drag;
     }
 
+    fn floatOuter(self: *Conn, pane: u32) ?layout.Rect {
+        if (layout.floatBarWindow(pane) == null) return null;
+        const output = self.adapter.output orelse return null;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return null;
+        defer arranged.deinit();
+        return (arranged.frame(pane) orelse return null).outer;
+    }
+
+    fn shiftFloat(self: *Conn, drag: Drag) void {
+        const id = layout.floatBarWindow(drag.pane) orelse return;
+        const dx = self.pointer_x - drag.press_x;
+        const dy = self.pointer_y - drag.press_y;
+        self.adapter.session.movePlace(id, .{
+            .x = drag.home_x + dx,
+            .y = drag.home_y + dy,
+            .width = drag.home_w,
+            .height = drag.home_h,
+        });
+        self.markDirty();
+    }
+
     fn releaseTab(self: *Conn) void {
         const drag = self.drag orelse return;
         self.drag = null;
-        const hit = self.slotAt(.{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y }) orelse return;
-        if (hit.pane == drag.pane) return;
+        const hit = self.slotAt(.{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y });
+        if (drag.floating) {
+            self.releaseFloat(drag, hit);
+            return;
+        }
+        const found = hit orelse return;
+        if (found.pane == drag.pane) return;
+        self.dropOnBar(drag, found);
+    }
+
+    fn releaseFloat(self: *Conn, drag: Drag, hit: ?Hit) void {
+        const id = layout.floatBarWindow(drag.pane) orelse return;
+        if (hit) |found| {
+            if (found.pane != drag.pane) {
+                // The live move is not an undo entry. Tabbing restores the float
+                // where the drag started.
+                self.adapter.session.movePlace(id, .{
+                    .x = drag.home_x,
+                    .y = drag.home_y,
+                    .width = drag.home_w,
+                    .height = drag.home_h,
+                });
+                self.dropOnBar(drag, found);
+                return;
+            }
+        }
+        const dx = self.pointer_x - drag.press_x;
+        const dy = self.pointer_y - drag.press_y;
+        if (dx == 0 and dy == 0) return;
+        const shifted = layout.Rect{
+            .x = drag.home_x + dx,
+            .y = drag.home_y + dy,
+            .width = drag.home_w,
+            .height = drag.home_h,
+        };
+        self.adapter.session.movePlace(id, .{
+            .x = drag.home_x,
+            .y = drag.home_y,
+            .width = drag.home_w,
+            .height = drag.home_h,
+        });
+        self.adapter.apply(.{ .place = .{ .target = .{ .id = id }, .rect = shifted } }) catch {};
+        self.markDirty();
+    }
+
+    fn dropOnBar(self: *Conn, drag: Drag, hit: Hit) void {
         const dest = hit.name[0..hit.name_len];
         const source = drag.title[0..drag.title_len];
         if (dest.len > 0 and !std.mem.eql(u8, dest, source)) {
@@ -794,6 +877,7 @@ pub const Conn = struct {
             .target = .{ .title = source },
             .at = .{ .title = dest },
         } }) catch {};
+        self.markDirty();
     }
 
     fn barBySurface(self: *const Conn, surface: u32) ?*const Bar {
@@ -2530,6 +2614,113 @@ test "a parentless float paints its own bar and leaves the tiled bar" {
     defer last.deinit();
     try std.testing.expectEqual(layout.Rect{ .x = 108, .y = 60, .width = 452, .height = 320 }, last.placement(terminal).?.rect);
     try std.testing.expectEqual(layout.TabEdge.top, last.frame(1).?.edge);
+}
+
+test "dragging a float bar moves that window and leaves the tiled bar" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const terminal = titledId(&conn, "Terminal");
+    const firefox = titledId(&conn, "Firefox");
+    const tiled_bar = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 28 };
+    const home = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+
+    // A short click focuses the float and does not move it or the tiled bar.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, barNamed(&conn, 1).surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, otherBar(&conn, barNamed(&conn, 1)).surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+    var clicked = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer clicked.deinit();
+    try std.testing.expectEqual(home, clicked.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expect(clicked.placement(terminal).?.floating);
+    try std.testing.expectEqual(tiled_bar, clicked.frame(1).?.bar);
+    try std.testing.expectEqual(@as(usize, 1), clicked.frame(1).?.tabs.len);
+    try std.testing.expectEqual(firefox, clicked.frame(1).?.selected.?);
+
+    // The float rectangle follows the pointer. The tiled bar stays put.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, otherBar(&conn, barNamed(&conn, 1)).surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 48, 38);
+    try conn.push(bytes.items);
+    const shifted = layout.Rect{ .x = 120, .y = 90, .width = 480, .height = 320 };
+    var moving = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer moving.deinit();
+    try std.testing.expectEqual(shifted, moving.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expectEqual(layout.Rect{ .x = 120, .y = 118, .width = 480, .height = 292 }, moving.placement(terminal).?.rect);
+    try std.testing.expectEqual(tiled_bar, moving.frame(1).?.bar);
+    try std.testing.expectEqual(@as(usize, 1), moving.frame(1).?.tabs.len);
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var parked = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer parked.deinit();
+    try std.testing.expectEqual(shifted, parked.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expect(parked.placement(terminal).?.floating);
+    try std.testing.expectEqual(tiled_bar, parked.frame(1).?.bar);
+    try std.testing.expectEqual(firefox, parked.frame(1).?.selected.?);
+
+    bytes.clearRetainingCapacity();
+    const settled = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, settled);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(i32, 120), otherBar(&conn, barNamed(&conn, 1)).x);
+    try std.testing.expectEqual(@as(i32, 90), otherBar(&conn, barNamed(&conn, 1)).y);
+    try std.testing.expectEqual(@as(i32, 0), barNamed(&conn, 1).x);
+    try std.testing.expectEqual(@as(i32, 0), barNamed(&conn, 1).y);
+
+    // Dropping the float bar on the tiled bar tabs it, the same as a tab drag.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, otherBar(&conn, barNamed(&conn, 1)).surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, -80, -76);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var tabbed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer tabbed.deinit();
+    try std.testing.expect(tabbed.frame(layout.floatBarPane(terminal)) == null);
+    try std.testing.expect(!tabbed.placement(terminal).?.floating);
+    try std.testing.expectEqual(tiled_bar, tabbed.frame(1).?.bar);
+    try std.testing.expectEqual(@as(usize, 2), tabbed.frame(1).?.tabs.len);
+    try std.testing.expectEqual(terminal, tabbed.frame(1).?.tabs[0]);
+    try std.testing.expectEqual(firefox, tabbed.frame(1).?.tabs[1]);
 }
 
 fn pixelOf(bar: *const Bar, x: u32, y: u32) u32 {

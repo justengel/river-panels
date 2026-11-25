@@ -327,6 +327,12 @@ pub const Session = struct {
         return window.title;
     }
 
+    /// Move a float while a drag is in progress. The drag records one undo on release.
+    pub fn movePlace(self: *Session, id: WindowId, rect: Rect) void {
+        if (self.windowIndex(id) == null) return;
+        self.atMut(id).place = rect;
+    }
+
     /// True when this window, or a pinned dialog of it, refuses the window
     /// manager's own close request.
     pub fn closeRefused(self: *const Session, target: Target) !bool {
