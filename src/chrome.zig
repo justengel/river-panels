@@ -209,8 +209,8 @@ test "two tabs share the top bar and the content sits below it" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 400 28 1 Terminal
-        \\tab 1 top 1 400 0 400 28 0 Firefox
+        \\tab 1 top 0 0 0 400 28 0 Firefox
+        \\tab 1 top 1 400 0 400 28 1 Terminal
         \\content 1 0 28 800 572
         \\
     , text);
@@ -343,8 +343,8 @@ test "a collapsed pane has an empty content rectangle" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 400 28 1 Terminal
-        \\tab 1 top 1 400 0 400 28 0 Firefox
+        \\tab 1 top 0 0 0 400 28 0 Firefox
+        \\tab 1 top 1 400 0 400 28 1 Terminal
         \\content 1 0 0 0 0
         \\
     , text);
@@ -397,8 +397,8 @@ test "Alt+Tab and Shift+Alt+Tab cycle panels" {
     defer std.testing.allocator.free(back);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 400 28 1 Terminal
-        \\tab 1 top 1 400 0 400 28 0 Firefox
+        \\tab 1 top 0 0 0 400 28 0 Firefox
+        \\tab 1 top 1 400 0 400 28 1 Terminal
         \\content 1 0 28 800 572
         \\
     , back);

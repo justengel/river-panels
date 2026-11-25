@@ -474,7 +474,10 @@ pub const Conn = struct {
         if (dest.len > 0 and !std.mem.eql(u8, dest, source)) {
             self.adapter.apply(.{ .focus = .{ .title = dest } }) catch {};
         }
-        self.adapter.apply(.{ .move_to_pane = .{ .target = .{ .title = source } } }) catch {};
+        self.adapter.apply(.{ .move_to_pane = .{
+            .target = .{ .title = source },
+            .at = .{ .title = dest },
+        } }) catch {};
     }
 
     fn barBySurface(self: *const Conn, surface: u32) ?*const Bar {
@@ -1636,8 +1639,8 @@ test "a render commits one shell surface for the top bar" {
     try std.testing.expectEqual(@as(usize, 0), bufferCount(&conn, 800, 572, 800 * 4));
     try std.testing.expectEqual(@as(usize, 0), zeroBuffers(&conn));
     try std.testing.expect(commitFollowsSync(&conn, shell.shell, shell.surface));
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(400, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(400, 0).?);
 }
 
 test "a pointer press on a tab slot focuses that window" {
@@ -1662,9 +1665,9 @@ test "a pointer press on a tab slot focuses that window" {
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
-    // Terminal is the focused left slot. Firefox is the right slot.
+    // Terminal is focused. The left slot is Firefox.
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
     try pointerButton(&bytes, pointer, 1);
     try conn.push(bytes.items);
     const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
@@ -1825,6 +1828,20 @@ test "a drop on another bar shows that window under its own slot" {
     try std.testing.expect(!hidden.visible);
     try std.testing.expectEqual(frame.content, shown.rect);
     try std.testing.expectEqual(frame.content, hidden.rect);
+
+    try conn.adapter.apply(.{ .focus = .{ .title = "Terminal" } });
+    var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer stayed.deinit();
+    const again_frame = stayed.frames[0];
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(again_frame.tabs[0]).?);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(again_frame.tabs[1]).?);
+    try std.testing.expectEqual(again_frame.tabs[1], again_frame.selected.?);
+    const focused = stayed.placement(again_frame.tabs[1]).?;
+    const other = stayed.placement(again_frame.tabs[0]).?;
+    try std.testing.expect(focused.visible);
+    try std.testing.expect(!other.visible);
+    try std.testing.expectEqual(again_frame.content, focused.rect);
+    try std.testing.expectEqual(again_frame.content, other.rect);
 }
 
 test "a release on the same bar does not split the tabs" {
@@ -1858,7 +1875,7 @@ test "a release on the same bar does not split the tabs" {
     try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
     const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused).?);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
 }
 
 test "a name label paints the title into the tab slot" {
@@ -1876,13 +1893,13 @@ test "a name label paints the title into the tab slot" {
     end(&bytes, render);
     try conn.push(bytes.items);
 
-    // Terminal is the focused left slot. T is dark ink on the light slot.
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(6, 11).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 11).?);
-    // Firefox is the idle right slot. F is light ink on the dark slot.
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(409, 10).?);
+    // Firefox is the unselected left tab. F is a 5x7 glyph at (4, 10).
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(9, 10).?);
+    // Terminal is the selected right tab. T is dark ink on the light slot.
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(406, 11).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 11).?);
 }
 
 test "vertical text stacks the title down the tab" {
@@ -1903,10 +1920,9 @@ test "vertical text stacks the title down the tab" {
     end(&bytes, render);
     try conn.push(bytes.items);
 
-    // Terminal is the focused left slot. T is centered, and E is the next step down.
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(197, 4).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(197, 12).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    // F sits at the top of the left slot, centered in a 400-wide span.
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(197, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(4, 10).?);
 }
 
 test "a second bar is its own shell surface" {

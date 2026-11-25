@@ -88,8 +88,10 @@ pub const Command = union(enum) {
         workspace: WorkspaceId,
     },
     /// Move one window into the focused pane. Split still opens an empty sibling.
+    /// `at` is the slot the window takes. Null appends.
     move_to_pane: struct {
         target: Target,
+        at: ?Target = null,
     },
     focus: Target,
     /// Zero-based index in the focused pane.
@@ -734,6 +736,7 @@ pub const Session = struct {
             .move_to_workspace => |spec| _ = try self.resolve(spec.target),
             .move_to_pane => |spec| {
                 _ = try self.resolve(spec.target);
+                if (spec.at) |anchor| _ = try self.resolve(anchor);
                 const pane = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
                 const node = self.nodes.items[pane] orelse return error.NoFocusedPane;
                 if (node != .pane) return error.NoFocusedPane;
@@ -767,7 +770,10 @@ pub const Session = struct {
             .change_name_orientation => |orientation| self.focusedPane().?.name_orientation = orientation,
             .set_new_window_rule => |rule| self.rule = rule,
             .move_to_workspace => |spec| try self.moveTo(try self.resolve(spec.target), spec.workspace),
-            .move_to_pane => |spec| try self.cmdMoveToPane(try self.resolve(spec.target)),
+            .move_to_pane => |spec| {
+                const anchor_id = if (spec.at) |anchor| try self.resolve(anchor) else null;
+                try self.cmdMoveToPane(try self.resolve(spec.target), anchor_id);
+            },
             .focus => |target| self.focusWindow(try self.resolve(target)),
             .select_tab => |index| self.cmdSelect(index),
             .cycle_panel => |step| try self.cmdCyclePanel(step),
@@ -1043,11 +1049,17 @@ pub const Session = struct {
     }
 
     fn addTab(self: *Session, pane_id: NodeId, id: WindowId, edge: TabEdge) !void {
+        const len = self.paneMut(pane_id).bars[edgeSlot(edge)].items.len;
+        try self.insertTab(pane_id, id, edge, len);
+    }
+
+    fn insertTab(self: *Session, pane_id: NodeId, id: WindowId, edge: TabEdge, index: usize) !void {
         const ws_index = self.workspaceIndexOfPane(pane_id).?;
         const ws_id = self.workspaces.items[ws_index].id;
-        try self.paneMut(pane_id).bars[edgeSlot(edge)].append(self.gpa, id);
+        const bar = &self.paneMut(pane_id).bars[edgeSlot(edge)];
+        const slot = @min(index, bar.items.len);
+        try bar.insert(self.gpa, slot, id);
         self.paneMut(pane_id).selected = id;
-        self.leadTab(pane_id, id);
         const window = self.atMut(id);
         window.pane = pane_id;
         window.floating = false;
@@ -1086,7 +1098,7 @@ pub const Session = struct {
         return new_pane;
     }
 
-    fn cmdMoveToPane(self: *Session, id: WindowId) !void {
+    fn cmdMoveToPane(self: *Session, id: WindowId, anchor: ?WindowId) !void {
         const dest = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
         const node = self.nodes.items[dest] orelse return error.NoFocusedPane;
         if (node != .pane) return error.NoFocusedPane;
@@ -1094,28 +1106,34 @@ pub const Session = struct {
             self.focusWindow(id);
             return;
         }
+        const place = if (anchor) |held| self.tabPlace(held) else null;
         if (self.at(id).?.pane) |source| {
             self.removeTab(source, id);
             self.atMut(id).pane = null;
             self.atMut(id).floating = false;
         }
-        try self.addTab(dest, id, self.defaultEdge(dest));
-    }
-
-    fn leadTab(self: *Session, pane_id: NodeId, id: WindowId) void {
-        const pane = self.paneMut(pane_id);
-        for (&pane.bars) |*bar| {
-            for (bar.items, 0..) |tab, index| {
-                if (tab != id or index == 0) continue;
-                var cursor = index;
-                while (cursor > 0) : (cursor -= 1) {
-                    const previous = bar.items[cursor - 1];
-                    bar.items[cursor - 1] = bar.items[cursor];
-                    bar.items[cursor] = previous;
-                }
+        if (place) |slot| {
+            if (self.at(slot.window).?.pane == dest) {
+                try self.insertTab(dest, id, slot.edge, slot.index);
                 return;
             }
         }
+        try self.addTab(dest, id, self.defaultEdge(dest));
+    }
+
+    fn tabPlace(self: *const Session, id: WindowId) ?struct { window: WindowId, edge: TabEdge, index: usize } {
+        const pane_id = (self.at(id) orelse return null).pane orelse return null;
+        const node = self.nodes.items[pane_id] orelse return null;
+        const pane = switch (node) {
+            .pane => |item| item,
+            .split => return null,
+        };
+        for (pane.bars, 0..) |bar, slot| {
+            for (bar.items, 0..) |tab, index| {
+                if (tab == id) return .{ .window = id, .edge = slotEdge(slot), .index = index };
+            }
+        }
+        return null;
     }
 
     fn moveTo(self: *Session, id: WindowId, dest: WorkspaceId) !void {
@@ -1223,7 +1241,6 @@ pub const Session = struct {
         if (pane) |pane_id| {
             self.workspaces.items[index].focused_pane = pane_id;
             self.paneMut(pane_id).selected = id;
-            self.leadTab(pane_id, id);
         }
     }
 
@@ -2018,6 +2035,35 @@ fn fresh() !Session {
 
 fn titled(session: *Session, title: []const u8) WindowId {
     return session.findTitle(title).?;
+}
+
+test "focusing a tab leaves its slot and shows that window across the content" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    var before = try session.arrange(screen, session.gpa);
+    const first = before.frame(1).?.tabs[0];
+    const second = before.frame(1).?.tabs[1];
+    const content = before.frame(1).?.content;
+    before.deinit();
+
+    try session.apply(.{ .focus = .{ .id = second } });
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    const frame = arranged.frame(1).?;
+    try std.testing.expectEqual(@as(usize, 2), frame.tabs.len);
+    try std.testing.expectEqual(first, frame.tabs[0]);
+    try std.testing.expectEqual(second, frame.tabs[1]);
+    try std.testing.expectEqual(second, frame.selected.?);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, content);
+    try std.testing.expectEqual(content, frame.content);
+    const shown = arranged.placement(second).?;
+    const hidden = arranged.placement(first).?;
+    try std.testing.expect(shown.visible);
+    try std.testing.expect(!hidden.visible);
+    try std.testing.expectEqual(frame.content, shown.rect);
+    try std.testing.expectEqual(frame.content, hidden.rect);
 }
 
 test "new windows tab into the focused pane and hide the other tab" {
