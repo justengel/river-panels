@@ -279,6 +279,7 @@ fn writeUsage(io: std.Io) !void {
         \\grant revoke --id ID
         \\grant confirm
         \\grant list
+        \\grant panel
         \\grant show
         \\grant watch
         \\grant see [--subject APP]

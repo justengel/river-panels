@@ -8,4 +8,5 @@ test {
     std.testing.refAllDecls(@import("chrome.zig"));
     std.testing.refAllDecls(@import("session.zig"));
     std.testing.refAllDecls(@import("wire.zig"));
+    std.testing.refAllDecls(@import("grants.zig"));
 }

@@ -266,6 +266,8 @@ const Window = struct {
     home: ?WorkspaceId = null,
     /// Drawn smaller over its pane. The slot stays, and this is not a float.
     flyout: bool = false,
+    /// The desk's grant list. A client titled Grants is not this window.
+    desk_grants: bool = false,
     /// Bar of this window while it is a parentless float.
     chrome_edge: TabEdge = .top,
     chrome_label: LabelMode = .name,
@@ -411,6 +413,30 @@ pub const Session = struct {
     pub fn isFlyout(self: *const Session, id: WindowId) bool {
         const window = self.at(id) orelse return false;
         return window.flyout;
+    }
+
+    /// The one Grants panel, found by its flag rather than its title.
+    pub fn findGrants(self: *const Session) ?WindowId {
+        for (self.windows.items) |window| {
+            if (window.desk_grants) return window.id;
+        }
+        return null;
+    }
+
+    pub fn setDeskGrants(self: *Session, id: WindowId) void {
+        if (self.windowIndex(id) == null) return;
+        self.atMut(id).desk_grants = true;
+    }
+
+    /// Where the grant list is drawn. Null when that panel is hidden.
+    pub fn grantsRect(self: *const Session, output: Rect, gpa: std.mem.Allocator) !?Rect {
+        const id = self.findGrants() orelse return null;
+        var arranged = try self.arrange(output, gpa);
+        defer arranged.deinit();
+        const placed = arranged.placement(id) orelse return null;
+        if (!placed.visible or placed.collapsed) return null;
+        if (placed.rect.width == 0 or placed.rect.height == 0) return null;
+        return placed.rect;
     }
 
     pub fn windowTitle(self: *const Session, id: WindowId) ?[]const u8 {
@@ -2060,6 +2086,7 @@ pub const Session = struct {
                 .workspace = window.workspace,
                 .home = window.home,
                 .flyout = window.flyout,
+                .desk_grants = window.desk_grants,
                 .chrome_edge = window.chrome_edge,
                 .chrome_label = window.chrome_label,
             });

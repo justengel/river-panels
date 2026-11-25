@@ -10,9 +10,9 @@
 //!
 //! A bar is one `wl_surface` with the `river_shell_surface_v1` role. Its
 //! node is `set_position`ed to the shell rectangle, and the buffer is that
-//! rectangle. Tab slots are painted into the buffer. The content rectangle
-//! stays a window, not a second surface. The fixture path still prints the
-//! shell geometry.
+//! rectangle. Tab slots are painted into the buffer. The Grants panel paints
+//! its rows into a shell surface on that window's rectangle. The fixture path
+//! still prints the shell geometry.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -181,6 +181,18 @@ const OutputSlot = struct {
     sent: bool = false,
 };
 
+const GrantSheet = struct {
+    surface: u32,
+    shell: u32,
+    node: u32,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    placed: bool = false,
+    pixels: []u32,
+};
+
 pub const Conn = struct {
     gpa: std.mem.Allocator,
     adapter: river.Adapter,
@@ -203,6 +215,7 @@ pub const Conn = struct {
     cursor_device: u32 = 0,
     drag: ?Drag = null,
     list: ?EdgeList = null,
+    sheet: ?GrantSheet = null,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     output: ?OutputSlot = null,
@@ -230,6 +243,7 @@ pub const Conn = struct {
         }
         self.bars.deinit(self.gpa);
         if (self.list) |list| self.gpa.free(list.pixels);
+        if (self.sheet) |sheet| self.gpa.free(sheet.pixels);
         for (self.maps.items) |map| {
             _ = linux.munmap(map.ptr, map.len);
             _ = linux.close(map.fd);
@@ -447,7 +461,7 @@ pub const Conn = struct {
                 self.pointer_surface = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
-                if (self.overList() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             1 => {
                 _ = try takeU32(rest);
@@ -459,7 +473,7 @@ pub const Conn = struct {
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
                 if (self.drag) |drag| if (drag.floating) self.shiftFloat(drag);
-                if (self.overList() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
             },
             3 => {
                 _ = try takeU32(rest);
@@ -536,7 +550,27 @@ pub const Conn = struct {
             } else self.closeList();
             return;
         }
+        if (self.overSheet()) {
+            self.pickGrant();
+            return;
+        }
         self.pressTab();
+    }
+
+    fn overSheet(self: *const Conn) bool {
+        const sheet = self.sheet orelse return false;
+        return self.pointer_surface == sheet.surface;
+    }
+
+    fn pickGrant(self: *Conn) void {
+        const sheet = self.sheet orelse return;
+        if (self.pointer_surface != sheet.surface or self.pointer_y < 0) return;
+        const index = @divFloor(self.pointer_y, @as(i32, @intCast(list_row_h)));
+        if (index < 0) return;
+        var reply: std.Io.Writer.Allocating = .init(self.gpa);
+        defer reply.deinit();
+        grants.pickRow(&self.adapter.session, @intCast(index), &reply.writer) catch return;
+        self.markDirty();
     }
 
     fn overList(self: *const Conn) bool {
@@ -1150,6 +1184,10 @@ pub const Conn = struct {
                 };
                 try writeAll(fd, allocating.written());
                 if (cmd == .watch) self.hold_fd = fd;
+                if (cmd == .panel and self.manager != 0) {
+                    const at = try begin(&self.out, self.gpa, self.manager, op_manage_dirty);
+                    end(&self.out, at);
+                }
             },
         }
     }
@@ -1294,6 +1332,12 @@ pub const Conn = struct {
         return list.pixels[y * list.width + x];
     }
 
+    pub fn grantPixel(self: *const Conn, x: u32, y: u32) ?u32 {
+        const sheet = self.sheet orelse return null;
+        if (x >= sheet.width or y >= sheet.height) return null;
+        return sheet.pixels[y * sheet.width + x];
+    }
+
     pub fn flush(self: *Conn, socket: linux.fd_t, sent: *usize) !void {
         var fd_index: usize = 0;
         while (fd_index < self.out_fds.items.len and self.out_fds.items[fd_index].at < sent.*) {
@@ -1386,6 +1430,7 @@ pub const Conn = struct {
             self.gpa.free(gone.pixels);
             _ = self.bars.orderedRemove(index);
         }
+        try self.paintGrant();
         try self.raiseList();
     }
 
@@ -1515,6 +1560,160 @@ pub const Conn = struct {
     fn destroyObject(self: *Conn, id: u32) !void {
         const at = try begin(&self.out, self.gpa, id, 0);
         end(&self.out, at);
+    }
+
+    fn paintGrant(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        const output = self.adapter.output orelse {
+            try self.dropGrant();
+            return;
+        };
+        const area = self.adapter.session.grantsRect(output, self.gpa) catch null orelse {
+            try self.dropGrant();
+            return;
+        };
+        if (self.sheet == null) try self.createGrant();
+        const sheet = &self.sheet.?;
+        const x = area.x + self.adapter.origin_x;
+        const y = area.y + self.adapter.origin_y;
+        if (!sheet.placed or sheet.x != x or sheet.y != y) {
+            const mark = try begin(&self.out, self.gpa, sheet.node, op_set_position);
+            try putI32(&self.out, self.gpa, x);
+            try putI32(&self.out, self.gpa, y);
+            end(&self.out, mark);
+            sheet.x = x;
+            sheet.y = y;
+            sheet.placed = true;
+        }
+        const painted = try self.paintGrantRows(area.width, area.height);
+        const same = sheet.width == area.width and sheet.height == area.height and std.mem.eql(u32, sheet.pixels, painted);
+        if (same) {
+            self.gpa.free(painted);
+        } else {
+            try self.commitGrant(sheet, area.width, area.height, painted);
+        }
+        const raised = try begin(&self.out, self.gpa, sheet.node, op_place_top);
+        end(&self.out, raised);
+    }
+
+    fn createGrant(self: *Conn) !void {
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        self.sheet = .{
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        };
+    }
+
+    fn dropGrant(self: *Conn) !void {
+        const sheet = self.sheet orelse return;
+        self.destroyObject(sheet.node) catch {};
+        self.destroyObject(sheet.shell) catch {};
+        self.destroyObject(sheet.surface) catch {};
+        self.gpa.free(sheet.pixels);
+        self.sheet = null;
+    }
+
+    fn paintGrantRows(self: *Conn, width: u32, height: u32) ![]u32 {
+        const count = try std.math.mul(u32, width, height);
+        const pixels = try self.gpa.alloc(u32, count);
+        @memset(pixels, color_idle);
+        const rows = self.adapter.session.grants.rows.items.len;
+        var index: usize = 0;
+        while (index < rows) : (index += 1) {
+            const line = grants.rowText(&self.adapter.session, index, self.gpa) catch continue;
+            defer self.gpa.free(line);
+            const top = @as(i32, @intCast(index)) * @as(i32, @intCast(list_row_h));
+            const y = top + glyphInset(list_row_h, 7);
+            if (y >= @as(i32, @intCast(height))) break;
+            paintWord(pixels, width, height, line, 4, y, color_selected);
+        }
+        return pixels;
+    }
+
+    fn commitGrant(self: *Conn, sheet: *GrantSheet, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-grants", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        try self.setGrantInput(sheet, width, height);
+        const attached = try begin(&self.out, self.gpa, sheet.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, sheet.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, sheet.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, sheet.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(sheet.pixels);
+        sheet.pixels = painted;
+        sheet.width = width;
+        sheet.height = height;
+    }
+
+    fn setGrantInput(self: *Conn, sheet: *const GrantSheet, width: u32, height: u32) !void {
+        if (self.compositor == 0) return;
+        const region = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, created);
+        const add = try begin(&self.out, self.gpa, region, op_region_add);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, add);
+        const set = try begin(&self.out, self.gpa, sheet.surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, set);
+        const drop = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, drop);
     }
 };
 
@@ -2462,6 +2661,87 @@ test "a pointer press on a tab slot focuses that window" {
     try conn.push(bytes.items);
     const after = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(after).?);
+}
+
+test "the grants panel paints each row and a click asks to revoke it" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    var reply: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer reply.deinit();
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    try grants.apply(&conn.adapter.session, output, .{ .add = .{
+        .holder = "app-a",
+        .allow = .see,
+        .subject = "app-b",
+    } }, &reply.writer, -1);
+    try grants.apply(&conn.adapter.session, output, .confirm, &reply.writer, -1);
+    reply.clearRetainingCapacity();
+    try grants.apply(&conn.adapter.session, output, .panel, &reply.writer, -1);
+    try std.testing.expectEqualStrings("ok\n", reply.written());
+
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    const sheet = conn.sheet orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i32, 0), sheet.x);
+    try std.testing.expectEqual(@as(i32, 28), sheet.y);
+    try std.testing.expectEqual(color_idle, conn.grantPixel(0, 0).?);
+    try std.testing.expectEqual(color_selected, conn.grantPixel(5, 4).?);
+    const line = try grants.rowText(&conn.adapter.session, 0, std.testing.allocator);
+    defer std.testing.allocator.free(line);
+    try std.testing.expectEqualStrings("app-a see app-b", line);
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, sheet.surface, 4, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), conn.adapter.session.grants.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), conn.adapter.session.grants.asks.items.len);
+    const panel = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Grants", conn.adapter.session.windowTitle(panel).?);
+
+    reply.clearRetainingCapacity();
+    try grants.apply(&conn.adapter.session, output, .list, &reply.writer, -1);
+    try std.testing.expect(std.mem.indexOf(u8, reply.written(), "1 app-a see app-b owner\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply.written(), "pending revoke 1\n") != null);
+    try grants.apply(&conn.adapter.session, output, .confirm, &reply.writer, -1);
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.grants.rows.items.len);
+
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(color_idle, conn.grantPixel(5, 4).?);
+
+    const bar = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, bar.surface, 8, 8);
+    try pointerClick(&bytes, pointer, 0x110, 1);
+    try pointerClick(&bytes, pointer, 0x110, 0);
+    try conn.push(bytes.items);
+    const next = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(next).?);
 }
 
 test "a right-click lists the four edges and a choice places that bar" {

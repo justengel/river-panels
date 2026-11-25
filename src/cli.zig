@@ -174,6 +174,10 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             try only(toks[2..], &.{});
             return .{ .grant = .list };
         }
+        if (eql(toks[1], "panel")) {
+            try only(toks[2..], &.{});
+            return .{ .grant = .panel };
+        }
         if (eql(toks[1], "show")) {
             try only(toks[2..], &.{});
             return .{ .grant = .show };
@@ -690,4 +694,10 @@ test "workspace next and previous wrap by id" {
     columns = try writeWorkspaces(&session, false, std.testing.allocator);
     try std.testing.expect(std.mem.indexOf(u8, columns, "4 1 0\n") != null);
     std.testing.allocator.free(columns);
+}
+
+test "grant panel is one command" {
+    var buf: [64]u8 = undefined;
+    const action = try parseLine("grant panel", &buf);
+    try std.testing.expect(action.grant == .panel);
 }

@@ -8,6 +8,10 @@
 //! Capture does not hand over another client's surface. Type is refused when
 //! the row exists, because river-window-management-v1 has no request that
 //! sends input into a window. The row stays.
+//!
+//! `grant panel` opens one window titled Grants. A click on a row files a
+//! revoke ask. The owner's confirm removes the row. An app without manage
+//! cannot open the panel or change a row.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -27,6 +31,7 @@ pub const Command = union(enum) {
     see: ?[]const u8,
     capture: []const u8,
     type_into: []const u8,
+    panel,
 };
 
 pub fn apply(
@@ -53,7 +58,54 @@ pub fn apply(
         .see => |subject| try see(session, output, subject, writer),
         .capture => |subject| try request(session, .capture, subject, writer),
         .type_into => |subject| try request(session, .type, subject, writer),
+        .panel => try openPanel(session, writer),
     }
+}
+
+fn appLacksManage(session: *layout.Session) !bool {
+    const who = focused(session) catch return false;
+    defer freeName(session.gpa, who);
+    return switch (who) {
+        .window => false,
+        .app => !holdsManage(session, who),
+    };
+}
+
+fn openPanel(session: *layout.Session, writer: *std.Io.Writer) !void {
+    if (try appLacksManage(session)) return error.NoGrant;
+    if (session.findGrants()) |id| {
+        try session.apply(.{ .focus = .{ .id = id } });
+        try writer.writeAll("ok\n");
+        return;
+    }
+    try session.apply(.{ .new_window = .{ .title = "Grants" } });
+    const id = session.focusedId() orelse return error.NoFocusedWindow;
+    session.setDeskGrants(id);
+    try writer.writeAll("ok\n");
+}
+
+/// A click on the panel. The row stays until the owner confirms.
+pub fn pickRow(session: *layout.Session, index: usize, writer: *std.Io.Writer) !void {
+    const panel = session.findGrants() orelse return error.NoGrant;
+    if (try appLacksManage(session)) return error.NoGrant;
+    if (index >= session.grants.rows.items.len) return error.UnknownGrant;
+    const id = session.grants.rows.items[index].id;
+    if (session.focusedId() != panel) try session.apply(.{ .focus = .{ .id = panel } });
+    if (pendingRevoke(session, id)) return error.Duplicate;
+    try session.grants.asks.append(session.gpa, .{ .revoke = .{ .asker = null, .id = id } });
+    notify(session);
+    try writer.writeAll("asked\n");
+}
+
+pub fn rowText(session: *const layout.Session, index: usize, gpa: std.mem.Allocator) ![]u8 {
+    if (index >= session.grants.rows.items.len) return error.UnknownGrant;
+    var allocating: std.Io.Writer.Allocating = .init(gpa);
+    errdefer allocating.deinit();
+    const row = session.grants.rows.items[index];
+    try writeName(session, row.holder, &allocating.writer);
+    try allocating.writer.print(" {s} ", .{@tagName(row.power)});
+    try writeSubject(session, row.subject, &allocating.writer);
+    return allocating.toOwnedSlice();
 }
 
 pub fn confirm(session: *layout.Session) !void {
@@ -658,4 +710,121 @@ fn freeAsk(gpa: std.mem.Allocator, ask: layout.GrantAsk) void {
         },
         .revoke => |spec| if (spec.asker) |who| freeName(gpa, who),
     }
+}
+
+test "the grants panel lists every row and a click waits for confirm" {
+    const gpa = std.testing.allocator;
+    var session = try layout.Session.init(gpa);
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Named", .app_id = null } });
+    try session.apply(.{ .retitle = .{ .target = .focused, .title = "Grants" } });
+    try session.apply(.{ .new_window = .{ .title = "Firefox", .app_id = "app-a" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal", .app_id = "app-b" } });
+    const clients = session.windowCount();
+
+    var reply: std.Io.Writer.Allocating = .init(gpa);
+    defer reply.deinit();
+    try std.testing.expectError(error.NoGrant, openPanel(&session, &reply.writer));
+    try std.testing.expectEqual(clients, session.windowCount());
+    try std.testing.expect(session.findGrants() == null);
+
+    try session.apply(.{ .new_window = .{ .title = "Desk" } });
+    reply.clearRetainingCapacity();
+    try openPanel(&session, &reply.writer);
+    try std.testing.expectEqualStrings("ok\n", reply.written());
+    const panel = session.findGrants() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Grants", session.windowTitle(panel).?);
+    try std.testing.expect(session.windowTitle(session.focusedId().?) != null);
+    try std.testing.expectEqual(panel, session.focusedId().?);
+    const titled = session.windowCount();
+    reply.clearRetainingCapacity();
+    try openPanel(&session, &reply.writer);
+    try std.testing.expectEqual(titled, session.windowCount());
+    try std.testing.expectEqual(panel, session.findGrants().?);
+
+    reply.clearRetainingCapacity();
+    try apply(&session, layout.default_output, .{ .add = .{
+        .holder = "app-a",
+        .allow = .see,
+        .subject = "app-b",
+    } }, &reply.writer, -1);
+    try std.testing.expectEqualStrings("asked\n", reply.written());
+    try apply(&session, layout.default_output, .confirm, &reply.writer, -1);
+    reply.clearRetainingCapacity();
+    try apply(&session, layout.default_output, .{ .add = .{
+        .holder = "app-b",
+        .allow = .capture,
+        .subject = "app-a",
+    } }, &reply.writer, -1);
+    try apply(&session, layout.default_output, .confirm, &reply.writer, -1);
+
+    const first = try rowText(&session, 0, gpa);
+    defer gpa.free(first);
+    const second = try rowText(&session, 1, gpa);
+    defer gpa.free(second);
+    try std.testing.expectEqualStrings("app-a see app-b", first);
+    try std.testing.expectEqualStrings("app-b capture app-a", second);
+    try std.testing.expectError(error.UnknownGrant, rowText(&session, 2, gpa));
+
+    reply.clearRetainingCapacity();
+    try apply(&session, layout.default_output, .list, &reply.writer, -1);
+    const listed = reply.written();
+    try std.testing.expect(std.mem.indexOf(u8, listed, "id holder allow subject by\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "1 app-a see app-b owner\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "2 app-b capture app-a owner\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "id ") == null);
+
+    try session.apply(.{ .focus = .{ .id = findTitle(&session, "Terminal") } });
+    reply.clearRetainingCapacity();
+    try std.testing.expectError(error.NoGrant, pickRow(&session, 0, &reply.writer));
+    try std.testing.expectEqual(@as(usize, 2), session.grants.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.grants.asks.items.len);
+
+    try session.apply(.{ .focus = .{ .id = panel } });
+    reply.clearRetainingCapacity();
+    try pickRow(&session, 0, &reply.writer);
+    try std.testing.expectEqualStrings("asked\n", reply.written());
+    try std.testing.expectEqual(@as(usize, 2), session.grants.rows.items.len);
+    try std.testing.expect(pendingRevoke(&session, 1));
+    reply.clearRetainingCapacity();
+    try apply(&session, layout.default_output, .list, &reply.writer, -1);
+    try std.testing.expect(std.mem.indexOf(u8, reply.written(), "1 app-a see app-b owner\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply.written(), "pending revoke 1\n") != null);
+    try apply(&session, layout.default_output, .confirm, &reply.writer, -1);
+    try std.testing.expectEqual(@as(usize, 1), session.grants.rows.items.len);
+    const left = try rowText(&session, 0, gpa);
+    defer gpa.free(left);
+    try std.testing.expectEqualStrings("app-b capture app-a", left);
+
+    reply.clearRetainingCapacity();
+    try apply(&session, layout.default_output, .{ .add = .{
+        .holder = "app-a",
+        .allow = .manage,
+        .subject = "desk",
+    } }, &reply.writer, -1);
+    try apply(&session, layout.default_output, .confirm, &reply.writer, -1);
+    try session.apply(.{ .focus = .{ .title = "Firefox" } });
+    reply.clearRetainingCapacity();
+    try pickRow(&session, 0, &reply.writer);
+    try std.testing.expectEqualStrings("asked\n", reply.written());
+    try std.testing.expectEqual(@as(usize, 2), session.grants.rows.items.len);
+    try std.testing.expect(pendingRevoke(&session, 2));
+    const before = session.windowCount();
+    reply.clearRetainingCapacity();
+    try openPanel(&session, &reply.writer);
+    try std.testing.expectEqual(before, session.windowCount());
+    try std.testing.expectEqual(panel, session.focusedId().?);
+
+    try session.apply(.{ .new_window = .{ .title = "Extra" } });
+    try session.apply(.undo);
+    try std.testing.expectEqual(panel, session.findGrants().?);
+}
+
+fn findTitle(session: *layout.Session, title: []const u8) layout.WindowId {
+    var index: usize = 0;
+    while (index < session.windowCount()) : (index += 1) {
+        const view = session.windowView(index);
+        if (std.mem.eql(u8, view.title, title)) return view.id;
+    }
+    return 0;
 }
