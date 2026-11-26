@@ -1008,6 +1008,78 @@ test "theme font loads a bdf face and one undo writes the previous face back" {
     try std.testing.expect(std.mem.endsWith(u8, fell, "font builtin\n"));
 }
 
+test "theme font loads a truetype or opentype face and one undo writes the previous face back" {
+    const layout = @import("layout.zig");
+    const ttf = "examples/tiny.ttf";
+    const otf = "examples/tiny.otf";
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    const store = "/tmp/river-panels-outline-font/theme";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink("/tmp/river-panels-outline-font-junk");
+    _ = std.os.linux.unlink("/tmp/river-panels-outline-font-bad-sfnt");
+    _ = std.os.linux.unlink("/tmp/river-panels-outline-font-missing");
+    try session.loadTheme(store);
+
+    const opened = session.undoDepth();
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-no-such-font.ttf"));
+    try writeWhole("/tmp/river-panels-outline-font-junk", "not a font\n");
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-outline-font-junk"));
+    try writeWhole("/tmp/river-panels-outline-font-bad-sfnt", "\x00\x01\x00\x00not a font");
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-outline-font-bad-sfnt"));
+    try std.testing.expectEqual(opened, session.undoDepth());
+    try std.testing.expect(session.font_path == null);
+
+    try metricApply(&session, "theme set --font examples/tiny.ttf");
+    try std.testing.expectEqual(opened + 1, session.undoDepth());
+    try std.testing.expectEqualStrings(ttf, session.font_path.?);
+    const shown = try session.themeText(session.gpa);
+    defer session.gpa.free(shown);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "font examples/tiny.ttf\n"));
+
+    const held = session.undoDepth();
+    try metricApply(&session, "theme set --font examples/tiny.ttf");
+    try std.testing.expectEqual(held, session.undoDepth());
+
+    try std.testing.expectError(error.BadFont, metricApply(&session, "theme set --font /tmp/river-panels-outline-font-junk"));
+    try std.testing.expectEqualStrings(ttf, session.font_path.?);
+
+    try metricApply(&session, "theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00 --font examples/tiny.otf");
+    try std.testing.expectEqualStrings(otf, session.font_path.?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+
+    try metricApply(&session, "theme set --font builtin");
+    try std.testing.expect(session.font_path == null);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+
+    try session.apply(.undo);
+    try std.testing.expectEqualStrings(otf, session.font_path.?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), session.theme.bar);
+    var written = try layout.Session.init(std.testing.allocator);
+    defer written.deinit();
+    try written.loadTheme(store);
+    try std.testing.expectEqualStrings(otf, written.font_path.?);
+    try std.testing.expectEqual(session.theme, written.theme);
+
+    const missing =
+        \\bar CC0000
+        \\selected E6E6E6
+        \\unselected 2C2C2C
+        \\glyph E6E6E6
+        \\glyph-selected 1A1A1A
+        \\font /tmp/river-panels-no-such-font.ttf
+        \\background none
+        \\
+    ;
+    try writeWhole("/tmp/river-panels-outline-font-missing", missing);
+    var started = try layout.Session.init(std.testing.allocator);
+    defer started.deinit();
+    try started.loadTheme("/tmp/river-panels-outline-font-missing");
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), started.theme.bar);
+    try std.testing.expect(started.font_path == null);
+}
+
 fn writeWhole(path: [*:0]const u8, bytes: []const u8) !void {
     const linux = std.os.linux;
     const opened = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
@@ -1061,5 +1133,6 @@ test {
     std.testing.refAllDecls(@import("chrome.zig"));
     std.testing.refAllDecls(@import("session.zig"));
     std.testing.refAllDecls(@import("wire.zig"));
+    std.testing.refAllDecls(@import("outline.zig"));
     std.testing.refAllDecls(@import("grants.zig"));
 }

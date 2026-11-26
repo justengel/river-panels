@@ -10,6 +10,7 @@
 //! refusal is not an undo entry.
 
 const std = @import("std");
+const outline = @import("outline.zig");
 const jpeg = @import("jpeg.zig");
 
 pub const WindowId = u64;
@@ -146,7 +147,27 @@ pub const BdfFont = struct {
     }
 };
 
-/// `builtin` is the 5 by 7 face. A path is a BDF file.
+/// A loaded BDF face or an outline face. Outline bytes stay in the file's order.
+pub const Face = union(enum) {
+    bdf: BdfFont,
+    outline: outline.Font,
+
+    pub fn deinit(self: *Face, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .bdf => |*font| font.deinit(gpa),
+            .outline => |*font| font.deinit(gpa),
+        }
+    }
+
+    pub fn clone(self: Face, gpa: std.mem.Allocator) !Face {
+        return switch (self) {
+            .bdf => |font| .{ .bdf = try font.clone(gpa) },
+            .outline => |font| .{ .outline = try font.clone(gpa) },
+        };
+    }
+};
+
+/// `builtin` is the 5 by 7 face. A path is a BDF, TrueType, or OpenType file.
 pub const FontPick = union(enum) {
     builtin,
     path: []const u8,
@@ -524,14 +545,14 @@ const Snapshot = struct {
     background: DeskBackground,
     background_path: ?[]u8 = null,
     font_path: ?[]u8 = null,
-    face: ?BdfFont = null,
+    face: ?Face = null,
     factors: []OutputFactor,
 };
 
 const PreparedFace = union(enum) {
     keep,
     builtin,
-    loaded: struct { path: []u8, face: BdfFont },
+    loaded: struct { path: []u8, face: Face },
 };
 
 const ParentSlot = enum { first, second };
@@ -571,10 +592,10 @@ pub const Session = struct {
     background_path: ?[]u8 = null,
     /// Config file for this session. Null in a session that does not persist.
     theme_path: ?[]u8 = null,
-    /// BDF path. Null is the built-in 5 by 7 face.
+    /// Font path. Null is the built-in 5 by 7 face.
     font_path: ?[]u8 = null,
-    /// Parsed BDF. Null uses the built-in glyphs.
-    face: ?BdfFont = null,
+    /// Parsed BDF or outline face. Null uses the built-in glyphs.
+    face: ?Face = null,
     /// Owner file that holds the passphrase hash. Null until a store is named.
     lock_path: ?[]u8 = null,
     /// Salted hash of the passphrase. The passphrase itself is not stored.
@@ -753,7 +774,7 @@ pub const Session = struct {
         self.clearFace();
         const wanted = font_value orelse return;
         if (std.mem.eql(u8, wanted, "builtin")) return;
-        const loaded_face = loadBdf(self.gpa, wanted) catch return;
+        const loaded_face = loadFace(self.gpa, wanted) catch return;
         const stored = self.gpa.dupe(u8, wanted) catch |err| {
             var doomed = loaded_face;
             doomed.deinit(self.gpa);
@@ -793,7 +814,7 @@ pub const Session = struct {
         self.freeOwnedFace(&self.font_path, &self.face);
     }
 
-    fn freeOwnedFace(self: *const Session, path: *?[]u8, face: *?BdfFont) void {
+    fn freeOwnedFace(self: *const Session, path: *?[]u8, face: *?Face) void {
         if (path.*) |text| self.gpa.free(text);
         path.* = null;
         if (face.*) |*font| font.deinit(self.gpa);
@@ -805,7 +826,7 @@ pub const Session = struct {
         switch (pick) {
             .builtin => return .builtin,
             .path => |path| {
-                const loaded = try loadBdf(self.gpa, path);
+                const loaded = try loadFace(self.gpa, path);
                 const copy = self.gpa.dupe(u8, path) catch |err| {
                     var doomed = loaded;
                     doomed.deinit(self.gpa);
@@ -3829,10 +3850,11 @@ fn envIn(text: []const u8, name: []const u8) []const u8 {
     return "";
 }
 
-fn loadBdf(gpa: std.mem.Allocator, path: []const u8) !BdfFont {
+fn loadFace(gpa: std.mem.Allocator, path: []const u8) !Face {
     const bytes = readWhole(gpa, path) catch return error.BadFont;
     defer gpa.free(bytes);
-    return parseBdf(gpa, bytes) catch return error.BadFont;
+    if (outline.isOutline(bytes)) return .{ .outline = try outline.load(gpa, bytes) };
+    return .{ .bdf = parseBdf(gpa, bytes) catch return error.BadFont };
 }
 
 fn parseBdf(gpa: std.mem.Allocator, text: []const u8) !BdfFont {
