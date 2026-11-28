@@ -703,6 +703,9 @@ pub const Session = struct {
     /// Salted hash of the passphrase. The passphrase itself is not stored.
     pass_hash: ?[]u8 = null,
     locked: bool = false,
+    /// Characters typed on the lock cover. Not the undo stack and not the file.
+    lock_entry: [256]u8 = @splat(0),
+    lock_len: usize = 0,
     /// The output offered to a portal. Not saved and not an undo step.
     share_output: ?OutputId = null,
     undo_stack: std.ArrayList(Snapshot) = .empty,
@@ -1166,6 +1169,46 @@ pub const Session = struct {
         return self.locked;
     }
 
+    /// How many password marks the cover should paint. Zero when the desk is open.
+    pub fn lockDots(self: *const Session) usize {
+        if (!self.locked) return 0;
+        return self.lock_len;
+    }
+
+    /// One key press on the lock cover. A release does not call this.
+    /// Return checks the salted hash the same way `session unlock` does.
+    pub fn typeLock(self: *Session, keysym: u32) void {
+        if (!self.locked) return;
+        switch (keysym) {
+            0xff08 => {
+                if (self.lock_len == 0) return;
+                self.lock_len -= 1;
+                self.lock_entry[self.lock_len] = 0;
+            },
+            0xff1b => self.clearLockEntry(),
+            0xff0d => {
+                const phrase = self.lock_entry[0..self.lock_len];
+                const hash = self.pass_hash orelse {
+                    self.clearLockEntry();
+                    return;
+                };
+                if (passphraseMatches(hash, phrase)) self.locked = false;
+                self.clearLockEntry();
+            },
+            0x20...0x7e => {
+                if (self.lock_len >= self.lock_entry.len) return;
+                self.lock_entry[self.lock_len] = @intCast(keysym);
+                self.lock_len += 1;
+            },
+            else => {},
+        }
+    }
+
+    fn clearLockEntry(self: *Session) void {
+        @memset(self.lock_entry[0..self.lock_len], 0);
+        self.lock_len = 0;
+    }
+
     /// Remember where the passphrase hash lives and load it. A missing file
     /// means no passphrase yet. The file is outside the repo.
     pub fn loadLock(self: *Session, path: []const u8) !void {
@@ -1197,6 +1240,7 @@ pub const Session = struct {
 
     fn cmdLock(self: *Session) !void {
         if (self.pass_hash == null) return error.NoPassphrase;
+        self.clearLockEntry();
         self.locked = true;
     }
 
@@ -1204,6 +1248,7 @@ pub const Session = struct {
         const hash = self.pass_hash orelse return error.NoPassphrase;
         if (!passphraseMatches(hash, phrase)) return error.BadPassword;
         self.locked = false;
+        self.clearLockEntry();
     }
 
     pub fn isMaximized(self: *const Session, id: WindowId) bool {

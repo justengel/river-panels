@@ -291,6 +291,69 @@ test "a passphrase locks every output and undo does not unlock" {
     try std.testing.expect(session.isLocked());
 }
 
+test "a locked cover takes the password and a miss stays locked" {
+    const layout = @import("layout.zig");
+    const chrome = @import("chrome.zig");
+    const store = "/tmp/river-panels-lock-keys/lock";
+    _ = std.os.linux.unlink(store);
+
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try session.loadLock(store);
+    try session.noteOutputAt(1, 0, 0, 800, 600);
+    try session.apply(.{ .set_passphrase = "river-panels-secret" });
+    try session.apply(.lock_screen);
+    try std.testing.expect(session.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), session.lockDots());
+    const covered = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(covered);
+    try std.testing.expectEqualStrings("cover 1 0 0 800 600\n", covered);
+
+    const backspace = layout.keysymOf("BackSpace").?;
+    const escape = layout.keysymOf("Escape").?;
+    const ret = layout.keysymOf("Return").?;
+    session.typeLock('r');
+    session.typeLock('i');
+    try std.testing.expectEqual(@as(usize, 2), session.lockDots());
+    session.typeLock(backspace);
+    try std.testing.expectEqual(@as(usize, 1), session.lockDots());
+    session.typeLock(escape);
+    try std.testing.expectEqual(@as(usize, 0), session.lockDots());
+    try std.testing.expect(session.isLocked());
+
+    for ("nope") |byte| session.typeLock(byte);
+    try std.testing.expectEqual(@as(usize, 4), session.lockDots());
+    const depth = session.undoDepth();
+    session.typeLock(ret);
+    try std.testing.expect(session.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), session.lockDots());
+    try std.testing.expectEqual(depth, session.undoDepth());
+    const stayed = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(stayed);
+    try std.testing.expectEqualStrings(covered, stayed);
+
+    for ("river-panels-secret") |byte| session.typeLock(byte);
+    session.typeLock(ret);
+    try std.testing.expect(!session.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), session.lockDots());
+    const gone = try chrome.writeCovers(&session, std.testing.allocator);
+    defer std.testing.allocator.free(gone);
+    try std.testing.expectEqualStrings("", gone);
+
+    session.typeLock('a');
+    try std.testing.expectEqual(@as(usize, 0), session.lockDots());
+
+    try session.apply(.lock_screen);
+    session.typeLock('a');
+    session.typeLock('b');
+    try std.testing.expectError(error.BadPassword, apply(&session, "session unlock --password nope"));
+    try std.testing.expect(session.isLocked());
+    try std.testing.expectEqual(@as(usize, 2), session.lockDots());
+    try apply(&session, "session unlock --password river-panels-secret");
+    try std.testing.expect(!session.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), session.lockDots());
+}
+
 test "session share offers one output and undo does not start or stop it" {
     const layout = @import("layout.zig");
     const store = "/tmp/river-panels-share-e37a/lock";

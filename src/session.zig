@@ -124,12 +124,14 @@ fn handle(
         const phase = next(&rest);
         if (rest.len != 0) return error.BadFixture;
         if (std.mem.eql(u8, phase, "press")) {
-            chrome.press(&adapter.session, keysym, modifiers) catch |err| switch (err) {
+            if (adapter.session.isLocked()) {
+                adapter.session.typeLock(keysym);
+            } else chrome.press(&adapter.session, keysym, modifiers) catch |err| switch (err) {
                 error.Unbound, error.NoAsk, error.NoFocusedWindow, error.Locked => {},
                 else => |left| return left,
             };
         } else if (std.mem.eql(u8, phase, "release")) {
-            try chrome.release(&adapter.session, keysym, modifiers);
+            if (!adapter.session.isLocked()) try chrome.release(&adapter.session, keysym, modifiers);
         } else return error.BadFixture;
     } else if (std.mem.eql(u8, word, "close")) {
         const id = try integer(river.Id, next(&rest));

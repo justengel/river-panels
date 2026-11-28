@@ -51,6 +51,7 @@ const op_use_ssd: u16 = 7;
 const op_set_tiled: u16 = 9;
 const op_content_clip: u16 = 22;
 const op_get_pointer: u16 = 0;
+const op_get_keyboard: u16 = 1;
 const op_create_region: u16 = 1;
 const op_region_add: u16 = 1;
 const op_set_input_region: u16 = 5;
@@ -126,6 +127,8 @@ const Cover = struct {
     height: u32 = 0,
     placed: bool = false,
     seen: bool = false,
+    /// Password marks painted into the buffer. A change redraws the cover.
+    typed: usize = 0,
     pixels: []u32,
 };
 
@@ -296,6 +299,8 @@ pub const Conn = struct {
     seat: u32 = 0,
     wl_seat: u32 = 0,
     pointer: u32 = 0,
+    keyboard: u32 = 0,
+    keyboard_mods: u32 = 0,
     pointer_surface: u32 = 0,
     pointer_serial: u32 = 0,
     pointer_x: i32 = 0,
@@ -426,7 +431,31 @@ pub const Conn = struct {
             return;
         }
         if (self.keyOf(object) != null) try self.onKey(object, opcode);
+        if (self.keyboard != 0 and object == self.keyboard) try self.onKeyboard(opcode, &rest);
         if (self.pointer != 0 and object == self.pointer) try self.onPointer(opcode, &rest);
+    }
+
+    fn onKeyboard(self: *Conn, opcode: u16, rest: *[]const u8) !void {
+        switch (opcode) {
+            4 => {
+                if (rest.len < 8) return;
+                _ = try takeU32(rest);
+                self.keyboard_mods = try takeU32(rest);
+            },
+            3 => {
+                if (rest.len < 16) return;
+                _ = try takeU32(rest);
+                _ = try takeU32(rest);
+                const key = try takeU32(rest);
+                const state = try takeU32(rest);
+                if (state != 1) return;
+                if (!self.adapter.session.isLocked()) return;
+                const sym = evdevKeysym(key, self.keyboard_mods) orelse return;
+                self.adapter.session.typeLock(sym);
+                try self.paintCovers();
+            },
+            else => {},
+        }
     }
 
     fn onGlobal(self: *Conn, rest: *[]const u8) !void {
@@ -449,6 +478,10 @@ pub const Conn = struct {
             const at = try begin(&self.out, self.gpa, self.wl_seat, op_get_pointer);
             try putU32(&self.out, self.gpa, self.pointer);
             end(&self.out, at);
+            self.keyboard = self.allocId();
+            const keys = try begin(&self.out, self.gpa, self.wl_seat, op_get_keyboard);
+            try putU32(&self.out, self.gpa, self.keyboard);
+            end(&self.out, keys);
             try self.ensureCursor();
         } else if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1") and self.cursor_manager == 0) {
             self.cursor_manager = try self.bind(name, interface, @min(version, 1));
@@ -1983,13 +2016,15 @@ pub const Conn = struct {
                 end(&self.out, at);
                 cover.placed = true;
             }
-            if (cover.width != width or cover.height != height) {
+            const dots = self.adapter.session.lockDots();
+            if (cover.width != width or cover.height != height or cover.typed != dots) {
                 const painted = self.gpa.alloc(u32, width * height) catch continue;
-                @memset(painted, 0xFF16161A);
+                paintLockCover(self.gpa, painted, width, height, dots);
                 self.commitCover(cover, width, height, painted) catch {
                     self.gpa.free(painted);
                     continue;
                 };
+                cover.typed = dots;
             }
             self.setCoverInput(cover) catch continue;
             const raised = begin(&self.out, self.gpa, cover.node, op_place_top) catch continue;
@@ -3341,6 +3376,55 @@ fn rowAt(theme: layout.Theme, down: i32) ?i32 {
     return index;
 }
 
+const lock_bg: u32 = 0xFF16161A;
+const lock_ink: u32 = 0xFFE6E6E6;
+
+fn paintLockCover(gpa: std.mem.Allocator, pixels: []u32, width: u32, height: u32, dots: usize) void {
+    @memset(pixels, lock_bg);
+    paintWord(gpa, pixels, width, height, "locked", 8, 8, lock_ink, glyphBox(7), null) catch {};
+    var index: usize = 0;
+    while (index < dots) : (index += 1) {
+        const x: i32 = 8 + @as(i32, @intCast(index)) * 6;
+        fillRaw(pixels, width, height, x, 19, 2, 2, lock_ink);
+    }
+}
+
+fn evdevKeysym(code: u32, mods: u32) ?u32 {
+    if (mods & (4 | 8 | 64) != 0) return null;
+    const shift = mods & 1 != 0;
+    return switch (code) {
+        1 => 0xff1b,
+        14 => 0xff08,
+        28 => 0xff0d,
+        57 => @as(u32, ' '),
+        2...11 => shiftedByte("1234567890", "!@#$%^&*()", code - 2, shift),
+        12 => if (shift) @as(u32, '_') else '-',
+        13 => if (shift) @as(u32, '+') else '=',
+        16...25 => letterByte("qwertyuiop", code - 16, shift),
+        30...38 => letterByte("asdfghjkl", code - 30, shift),
+        44...50 => letterByte("zxcvbnm", code - 44, shift),
+        26 => if (shift) @as(u32, '{') else '[',
+        27 => if (shift) @as(u32, '}') else ']',
+        39 => if (shift) @as(u32, ':') else ';',
+        40 => if (shift) @as(u32, '"') else '\'',
+        41 => if (shift) @as(u32, '~') else '`',
+        43 => if (shift) @as(u32, '|') else '\\',
+        51 => if (shift) @as(u32, '<') else ',',
+        52 => if (shift) @as(u32, '>') else '.',
+        53 => if (shift) @as(u32, '?') else '/',
+        else => null,
+    };
+}
+
+fn shiftedByte(plain: []const u8, shifted: []const u8, index: u32, shift: bool) u32 {
+    return if (shift) shifted[index] else plain[index];
+}
+
+fn letterByte(plain: []const u8, index: u32, shift: bool) u32 {
+    const byte = plain[index];
+    return if (shift) byte - ('a' - 'A') else byte;
+}
+
 fn stampRaw(pixels: []u32, width: u32, height: u32, x: i32, y: i32, color: u32) void {
     if (x < 0 or y < 0 or x >= width or y >= height) return;
     pixels[@as(u32, @intCast(y)) * width + @as(u32, @intCast(x))] = color;
@@ -4110,6 +4194,105 @@ test "a lock covers every output and clients lose pointer and keyboard" {
     try conn.push(bytes.items);
     try std.testing.expectEqual(before, conn.adapter.session.focusedId());
     try std.testing.expect(conn.adapter.session.isLocked());
+}
+
+test "a locked cover types a password and paints dots" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.adapter.session.loadLock("/tmp/river-panels-lock-type/lock");
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.keyboard != 0);
+
+    try conn.adapter.apply(.{ .set_passphrase = "river-panels-secret" });
+    try conn.adapter.apply(.lock_screen);
+    const mark = conn.out.items.len;
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, again);
+    const drawn = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, drawn);
+    try conn.push(bytes.items);
+
+    const fresh = conn.out.items[mark..];
+    try std.testing.expect(sawSeat(fresh, op_clear_focus, 0));
+    try std.testing.expect(!sawWindowFocus(fresh));
+    const cover = lockCover(&conn, 800) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(lock_ink, cover.pixels[8 * cover.width + 8]);
+    try std.testing.expectEqual(lock_bg, cover.pixels[8 * cover.width + 9]);
+    try std.testing.expectEqual(lock_bg, cover.pixels[19 * cover.width + 8]);
+
+    bytes.clearRetainingCapacity();
+    try keyboardKey(&bytes, conn.keyboard, 30, 1);
+    const typed = conn.out.items.len;
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isLocked());
+    try std.testing.expectEqual(@as(usize, 1), conn.adapter.session.lockDots());
+    const one = lockCover(&conn, 800) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(lock_ink, one.pixels[19 * one.width + 8]);
+    try std.testing.expectEqual(lock_bg, one.pixels[8 * one.width + 45]);
+    try std.testing.expect(!sawWindowFocus(conn.out.items[typed..]));
+
+    bytes.clearRetainingCapacity();
+    try keyboardKey(&bytes, conn.keyboard, 30, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), conn.adapter.session.lockDots());
+
+    bytes.clearRetainingCapacity();
+    try keyboardKey(&bytes, conn.keyboard, 14, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.lockDots());
+    const cleared = lockCover(&conn, 800) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(lock_bg, cleared.pixels[19 * cleared.width + 8]);
+
+    const miss = [_]u32{ 49, 24, 25, 18, 28 };
+    for (miss) |code| {
+        bytes.clearRetainingCapacity();
+        try keyboardKey(&bytes, conn.keyboard, code, 1);
+        try conn.push(bytes.items);
+    }
+    try std.testing.expect(conn.adapter.session.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.lockDots());
+    try std.testing.expect(lockCover(&conn, 800) != null);
+
+    const phrase = [_]u32{ 19, 23, 47, 18, 19, 12, 25, 30, 49, 18, 38, 31, 12, 31, 18, 46, 19, 18, 20, 28 };
+    for (phrase) |code| {
+        bytes.clearRetainingCapacity();
+        try keyboardKey(&bytes, conn.keyboard, code, 1);
+        try conn.push(bytes.items);
+    }
+    try std.testing.expect(!conn.adapter.session.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), conn.adapter.session.lockDots());
+    try std.testing.expect(lockCover(&conn, 800) == null);
+}
+
+fn lockCover(conn: *const Conn, width: u32) ?*const Cover {
+    for (conn.covers.items) |*cover| if (cover.width == width) return cover;
+    return null;
+}
+
+fn keyboardKey(out: *std.ArrayList(u8), keyboard: u32, code: u32, state: u32) !void {
+    const gpa = std.testing.allocator;
+    const at = try server(out, gpa, keyboard, 3);
+    try putU32(out, gpa, 1);
+    try putU32(out, gpa, 0);
+    try putU32(out, gpa, code);
+    try putU32(out, gpa, state);
+    end(out, at);
 }
 
 test "the grants panel paints each row and a click asks to revoke it" {
