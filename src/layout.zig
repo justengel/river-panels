@@ -359,6 +359,10 @@ pub const Command = union(enum) {
     flyout: Target,
     /// Put a flyout back as a normal tab filling the pane.
     dock: Target,
+    /// Write the layout file now. This is not an undo step.
+    save_layout,
+    /// Remove the layout file. The live desk stays. This is not an undo step.
+    clear_layout,
     undo,
 };
 
@@ -555,6 +559,85 @@ const PreparedFace = union(enum) {
     loaded: struct { path: []u8, face: Face },
 };
 
+const LayoutSlot = enum { root, first, second };
+
+const LayoutKind = union(enum) {
+    split: struct { axis: SplitAxis, ratio: u16 },
+    pane: struct { collapsed: bool, preferred: TabEdge },
+};
+
+const LayoutNode = struct {
+    key: u32,
+    workspace: WorkspaceId,
+    parent_key: u32,
+    slot: LayoutSlot,
+    kind: LayoutKind,
+    live: NodeId = 0,
+};
+
+const LayoutRow = struct {
+    title: []u8,
+    workspace: WorkspaceId,
+    output: ?OutputId = null,
+    pinned: bool = false,
+    collapsed: bool = false,
+    flyout: bool = false,
+    home: ?WorkspaceId = null,
+    floating: bool = false,
+    edge: TabEdge = .top,
+    index: usize = 0,
+    pane_key: u32 = 0,
+    pane_live: NodeId = 0,
+    parent_row: ?usize = null,
+    place: ?Rect = null,
+    chrome: TabEdge = .top,
+    maximize: bool = false,
+    used: bool = false,
+    placed: ?WindowId = null,
+};
+
+/// Rows and the split tree to apply when a window of the same title is admitted.
+/// The undo stack is not part of this.
+const LayoutPlan = struct {
+    rule: NewWindowRule = .tab,
+    toward: SplitToward = .right,
+    focus: WorkspaceId = 1,
+    saw_rule: bool = false,
+    saw_toward: bool = false,
+    desks: std.ArrayList(WorkspaceId) = .empty,
+    nodes: std.ArrayList(LayoutNode) = .empty,
+    rows: std.ArrayList(LayoutRow) = .empty,
+
+    fn deinit(self: *LayoutPlan, gpa: std.mem.Allocator) void {
+        for (self.rows.items) |row| gpa.free(row.title);
+        self.rows.deinit(gpa);
+        self.nodes.deinit(gpa);
+        self.desks.deinit(gpa);
+    }
+};
+
+const StoredRow = struct {
+    workspace: WorkspaceId,
+    output: ?OutputId,
+    pinned: bool,
+    collapsed: bool,
+    flyout: bool,
+    home: ?WorkspaceId,
+    floating: bool,
+    edge: TabEdge,
+    index: usize,
+    pane_key: u32,
+    parent: ?usize = null,
+    place: ?Rect,
+    chrome: TabEdge,
+    maximize: bool,
+    title: []const u8,
+    window: ?WindowId = null,
+    plan_index: ?usize = null,
+    parent_window: ?WindowId = null,
+    parent_plan: ?usize = null,
+};
+
 const ParentSlot = enum { first, second };
 
 const ParentSplit = struct {
@@ -598,6 +681,11 @@ pub const Session = struct {
     face: ?Face = null,
     /// Owner file that holds the passphrase hash. Null until a store is named.
     lock_path: ?[]u8 = null,
+    /// Owner file for the desk layout. Null until a store is named, and then
+    /// a layout edit writes it. The theme file stays separate.
+    layout_path: ?[]u8 = null,
+    /// Saved rows waiting for a matching title. Not the undo stack.
+    plan: ?LayoutPlan = null,
     /// Salted hash of the passphrase. The passphrase itself is not stored.
     pass_hash: ?[]u8 = null,
     locked: bool = false,
@@ -620,6 +708,8 @@ pub const Session = struct {
         self.clearFace();
         if (self.theme_path) |path| self.gpa.free(path);
         if (self.lock_path) |path| self.gpa.free(path);
+        if (self.layout_path) |path| self.gpa.free(path);
+        freePlan(self);
         if (self.pass_hash) |hash| self.gpa.free(hash);
         self.freeGrantBook();
         self.freeWindowList(&self.windows);
@@ -683,6 +773,12 @@ pub const Session = struct {
         };
         defer self.gpa.free(bytes);
         self.applyStored(bytes) catch {};
+    }
+
+    /// Load a saved layout. A missing file keeps an empty desk and remembers
+    /// the path. A file that is not a layout leaves the desk empty.
+    pub fn loadLayout(self: *Session, path: []const u8) !void {
+        try loadLayoutFile(self, path);
     }
 
     fn applyStored(self: *Session, text: []const u8) !void {
@@ -877,6 +973,8 @@ pub const Session = struct {
         if (cmd == .set_passphrase) return self.cmdPassphrase(cmd.set_passphrase);
         if (cmd == .lock_screen) return self.cmdLock();
         if (cmd == .undo) return self.undo();
+        if (cmd == .save_layout) return saveLayoutNow(self);
+        if (cmd == .clear_layout) return clearLayout(self);
         try self.preflight(cmd);
         if (self.sameOutput(cmd) or self.sameFactor(cmd) or self.sameDialog(cmd) or self.sameMetrics(cmd)) return;
         try self.undo_stack.ensureUnusedCapacity(self.gpa, 1);
@@ -890,6 +988,7 @@ pub const Session = struct {
             var old = self.undo_stack.orderedRemove(0);
             self.destroySnapshot(&old);
         }
+        if (layoutPersists(cmd)) saveLayout(self) catch {};
     }
 
     /// The focused window of the focused workspace.
@@ -1690,12 +1789,13 @@ pub const Session = struct {
     fn undo(self: *Session) !void {
         const snap = self.undo_stack.pop() orelse return error.NothingToUndo;
         self.restoreFrom(snap);
+        refreshPlan(self);
         try self.saveTheme();
     }
 
     fn preflight(self: *const Session, cmd: Command) !void {
         switch (cmd) {
-            .undo => unreachable,
+            .undo, .save_layout, .clear_layout => unreachable,
             .unmaximize, .set_new_window_rule => {},
             .new_window => |spec| {
                 if (spec.parent) |parent| _ = try self.resolve(parent);
@@ -1790,7 +1890,7 @@ pub const Session = struct {
 
     fn applyLive(self: *Session, cmd: Command) !void {
         switch (cmd) {
-            .undo => unreachable,
+            .undo, .save_layout, .clear_layout => unreachable,
             .new_window => |spec| try self.cmdNew(spec),
             .close => |target| try self.cmdClose(target),
             .pin => |target| self.setPinned(try self.resolve(target), true),
@@ -1881,6 +1981,7 @@ pub const Session = struct {
         const icon = spec.icon orelse spec.title;
         const id = try self.createWindow(spec.title, icon, parent);
         if (spec.app_id) |app| try self.setAppId(id, app);
+        if (try placeSaved(self, id, spec.title, parent)) return;
         if (parent) |owner| {
             self.adoptDialog(id, owner);
         } else if (spec.floating or self.rule == .float) {
@@ -2804,11 +2905,11 @@ pub const Session = struct {
                     .content = bars.content,
                     .bar = bars.rects[index],
                     .edge = slotEdge(index),
-                .label_mode = shown.label_mode,
-                .name_orientation = shown.name_orientation,
-                .collapsed = false,
-                .selected = shown.selected,
-                .tab_start = tab_start,
+                    .label_mode = shown.label_mode,
+                    .name_orientation = shown.name_orientation,
+                    .collapsed = false,
+                    .selected = shown.selected,
+                    .tab_start = tab_start,
                     .tab_len = bar.items.len,
                 });
             }
@@ -3752,6 +3853,666 @@ pub fn lockStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
     const root = try configRootFromEnv(gpa);
     defer gpa.free(root);
     return std.fmt.allocPrint(gpa, "{s}/lock", .{root});
+}
+
+/// `$XDG_CONFIG_HOME/river-panels/layout`, or `$HOME/.config/river-panels/layout`.
+pub fn layoutStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/layout", .{root});
+}
+
+fn layoutPersists(cmd: Command) bool {
+    return switch (cmd) {
+        .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace => true,
+        else => false,
+    };
+}
+
+fn freePlan(self: *Session) void {
+    if (self.plan) |*plan| plan.deinit(self.gpa);
+    self.plan = null;
+}
+
+fn loadLayoutFile(self: *Session, path: []const u8) !void {
+    const copy = try self.gpa.dupe(u8, path);
+    if (self.layout_path) |old| self.gpa.free(old);
+    self.layout_path = copy;
+    const bytes = readWhole(self.gpa, path) catch |err| switch (err) {
+        error.MissingImage => return,
+        else => |left| return left,
+    };
+    defer self.gpa.free(bytes);
+    freePlan(self);
+    var parsed = parseLayout(self.gpa, bytes) catch return;
+    materializePlan(self, &parsed) catch {
+        parsed.deinit(self.gpa);
+        resetEmptyDesk(self);
+        return;
+    };
+    linkPlanPanes(&parsed);
+    self.plan = parsed;
+}
+
+fn resetEmptyDesk(self: *Session) void {
+    if (self.windows.items.len != 0) return;
+    for (self.nodes.items) |*slot| self.freeNodeContents(slot);
+    self.nodes.clearRetainingCapacity();
+    self.nodes.append(self.gpa, null) catch return;
+    self.workspaces.clearRetainingCapacity();
+    self.workspaces.append(self.gpa, .{ .id = 1 }) catch return;
+    self.focused_workspace = 0;
+    self.rule = .tab;
+    self.split_toward = .right;
+}
+
+fn refreshPlan(self: *Session) void {
+    const plan = &(self.plan orelse return);
+    for (plan.rows.items) |*row| {
+        const id = row.placed orelse continue;
+        if (self.at(id) == null) {
+            row.used = false;
+            row.placed = null;
+        }
+    }
+}
+
+fn saveLayoutNow(self: *Session) !void {
+    if (self.layout_path == null) self.layout_path = try layoutStoreFromEnv(self.gpa);
+    try saveLayout(self);
+}
+
+fn clearLayout(self: *Session) !void {
+    if (self.layout_path == null) self.layout_path = layoutStoreFromEnv(self.gpa) catch null;
+    if (self.layout_path) |path| unlinkPath(path);
+    freePlan(self);
+}
+
+fn saveLayout(self: *Session) !void {
+    const path = self.layout_path orelse return;
+    try mkdirParents(path);
+    var allocating: std.Io.Writer.Allocating = .init(self.gpa);
+    defer allocating.deinit();
+    try writeLayoutFile(self, &allocating.writer);
+    try writePrivate(path, allocating.written());
+}
+
+fn unlinkPath(path: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    _ = std.os.linux.unlink(buf[0..path.len :0]);
+}
+
+fn materializePlan(self: *Session, plan: *LayoutPlan) !void {
+    if (plan.saw_rule) self.rule = plan.rule;
+    if (plan.saw_toward) self.split_toward = plan.toward;
+    _ = try self.ensureWorkspace(plan.focus);
+    for (plan.desks.items) |id| _ = try self.ensureWorkspace(id);
+    for (plan.nodes.items) |node| _ = try self.ensureWorkspace(node.workspace);
+    for (plan.rows.items) |row| {
+        _ = try self.ensureWorkspace(row.workspace);
+        if (row.home) |home| _ = try self.ensureWorkspace(home);
+    }
+
+    var left: usize = plan.nodes.items.len;
+    var guard: usize = 0;
+    while (left > 0) {
+        guard += 1;
+        if (guard > plan.nodes.items.len + 1) return error.BadImage;
+        var progressed = false;
+        var index: usize = 0;
+        while (index < plan.nodes.items.len) : (index += 1) {
+            if (plan.nodes.items[index].live != 0) continue;
+            const key = plan.nodes.items[index].key;
+            const parent_key = plan.nodes.items[index].parent_key;
+            const ws_id = plan.nodes.items[index].workspace;
+            const kind = plan.nodes.items[index].kind;
+            switch (kind) {
+                .pane => |pane| {
+                    const id = try self.allocNode(.{ .pane = .{
+                        .collapsed = pane.collapsed,
+                        .preferred = pane.preferred,
+                    } });
+                    plan.nodes.items[index].live = id;
+                    if (parent_key == 0) {
+                        const ws = self.workspaceIndex(ws_id).?;
+                        if (self.workspaces.items[ws].root != null) return error.BadImage;
+                        self.workspaces.items[ws].root = id;
+                        self.workspaces.items[ws].focused_pane = id;
+                    }
+                    left -= 1;
+                    progressed = true;
+                },
+                .split => |split| {
+                    const first = childLive(plan.nodes.items, key, .first) orelse continue;
+                    const second = childLive(plan.nodes.items, key, .second) orelse continue;
+                    const id = try self.allocNode(.{ .split = .{
+                        .axis = split.axis,
+                        .ratio_bps = clampRatio(split.ratio),
+                        .first = first,
+                        .second = second,
+                    } });
+                    plan.nodes.items[index].live = id;
+                    if (parent_key == 0) {
+                        const ws = self.workspaceIndex(ws_id).?;
+                        self.workspaces.items[ws].root = id;
+                        if (self.firstPane(id)) |pane| self.workspaces.items[ws].focused_pane = pane;
+                    }
+                    left -= 1;
+                    progressed = true;
+                },
+            }
+        }
+        if (!progressed) return error.BadImage;
+    }
+    if (self.workspaceIndex(plan.focus)) |index| self.focused_workspace = index;
+}
+
+fn childLive(nodes: []const LayoutNode, parent_key: u32, slot: LayoutSlot) ?NodeId {
+    for (nodes) |node| {
+        if (node.parent_key == parent_key and node.slot == slot and node.live != 0) return node.live;
+    }
+    return null;
+}
+
+fn liveByKey(nodes: []const LayoutNode, key: u32) NodeId {
+    for (nodes) |node| if (node.key == key) return node.live;
+    return 0;
+}
+
+fn linkPlanPanes(plan: *LayoutPlan) void {
+    var index: usize = 0;
+    while (index < plan.rows.items.len) : (index += 1) {
+        const key = plan.rows.items[index].pane_key;
+        if (key == 0) continue;
+        plan.rows.items[index].pane_live = liveByKey(plan.nodes.items, key);
+    }
+}
+
+fn matchRow(self: *const Session, title: []const u8, parent: ?WindowId) ?usize {
+    const plan = &(self.plan orelse return null);
+    for (plan.rows.items, 0..) |row, index| {
+        if (row.used) continue;
+        if (!std.mem.eql(u8, row.title, title)) continue;
+        if (parent) |owner| {
+            const parent_index = row.parent_row orelse continue;
+            if (parent_index >= plan.rows.items.len) continue;
+            const parent_row = plan.rows.items[parent_index];
+            const owner_window = self.at(owner) orelse continue;
+            if (!std.mem.eql(u8, parent_row.title, owner_window.title)) continue;
+            if (parent_row.placed) |placed| if (placed != owner) continue;
+        } else if (row.parent_row != null) {
+            continue;
+        }
+        return index;
+    }
+    return null;
+}
+
+fn planPane(self: *const Session, key: u32) ?NodeId {
+    if (key == 0) return null;
+    const plan = &(self.plan orelse return null);
+    const live = liveByKey(plan.nodes.items, key);
+    if (live == 0 or live >= self.nodes.items.len) return null;
+    const held = self.nodes.items[live] orelse return null;
+    if (held != .pane) return null;
+    return live;
+}
+
+fn placeSaved(self: *Session, id: WindowId, title: []const u8, parent: ?WindowId) !bool {
+    const index = matchRow(self, title, parent) orelse return false;
+    const row = self.plan.?.rows.items[index];
+    if (parent) |owner| {
+        const ws = try self.ensureWorkspace(row.workspace);
+        self.focused_workspace = ws;
+        self.adoptDialog(id, owner);
+        if (row.place) |rect| self.atMut(id).place = rect;
+        self.atMut(id).collapsed = row.collapsed;
+        if (row.output) |output| self.atMut(id).output = output;
+    } else if (row.floating) {
+        const ws = try self.ensureWorkspace(row.workspace);
+        self.focused_workspace = ws;
+        self.adoptFloat(id);
+        if (row.place) |rect| self.atMut(id).place = rect;
+        self.atMut(id).collapsed = row.collapsed;
+        self.atMut(id).output = row.output;
+    } else if (planPane(self, row.pane_key)) |pane| {
+        try self.insertTab(pane, id, row.edge, row.index);
+        self.atMut(id).output = row.output;
+    } else return false;
+    self.atMut(id).pinned = row.pinned;
+    self.atMut(id).home = row.home;
+    self.atMut(id).flyout = row.flyout;
+    self.atMut(id).chrome_edge = row.chrome;
+    if (row.maximize) {
+        const ws_index = self.workspaceIndex(self.at(id).?.workspace).?;
+        self.workspaces.items[ws_index].maximized = id;
+    }
+    self.plan.?.rows.items[index].used = true;
+    self.plan.?.rows.items[index].placed = id;
+    return true;
+}
+
+fn writeLayoutFile(self: *Session, writer: *std.Io.Writer) !void {
+    try writer.print("rule {s}\n", .{@tagName(self.rule)});
+    try writer.print("toward {s}\n", .{@tagName(self.split_toward)});
+    try writer.print("focus {d}\n", .{self.workspaces.items[self.focused_workspace].id});
+    for (self.workspaces.items) |ws| try writer.print("workspace {d}\n", .{ws.id});
+
+    const key_of = try self.gpa.alloc(u32, self.nodes.items.len);
+    defer self.gpa.free(key_of);
+    @memset(key_of, 0);
+    var next_key: u32 = 0;
+    for (self.workspaces.items) |ws| {
+        if (ws.root) |root| assignKeys(self, key_of, &next_key, root);
+    }
+    for (self.workspaces.items) |ws| {
+        if (ws.root) |root| try writeStoredNode(self, writer, key_of, root, ws.id, 0, .root);
+    }
+
+    var rows: std.ArrayList(StoredRow) = .empty;
+    defer rows.deinit(self.gpa);
+    for (self.workspaces.items) |ws| {
+        if (ws.root) |root| try collectTreeRows(self, &rows, key_of, root);
+    }
+    for (self.windows.items) |window| {
+        if (window.pane != null or window.parent != null) continue;
+        try rows.append(self.gpa, storedFromWindow(self, window, 0, window.chrome_edge, 0));
+    }
+    for (self.windows.items) |window| {
+        if (window.parent == null) continue;
+        try rows.append(self.gpa, storedFromWindow(self, window, 0, window.chrome_edge, 0));
+    }
+    try appendUnusedRows(self, &rows, key_of);
+    resolveParents(rows.items);
+    for (rows.items) |row| try writeStoredRow(writer, row);
+}
+
+fn assignKeys(self: *const Session, key_of: []u32, next_key: *u32, id: NodeId) void {
+    if (id == 0 or id >= key_of.len or key_of[id] != 0) return;
+    const node = self.nodes.items[id] orelse return;
+    next_key.* += 1;
+    key_of[id] = next_key.*;
+    switch (node) {
+        .pane => {},
+        .split => |split| {
+            assignKeys(self, key_of, next_key, split.first);
+            assignKeys(self, key_of, next_key, split.second);
+        },
+    }
+}
+
+fn writeStoredNode(
+    self: *const Session,
+    writer: *std.Io.Writer,
+    key_of: []const u32,
+    id: NodeId,
+    ws: WorkspaceId,
+    parent_key: u32,
+    slot: LayoutSlot,
+) !void {
+    const node = self.nodes.items[id] orelse return;
+    const key = key_of[id];
+    switch (node) {
+        .split => |split| {
+            try writer.print("split {d} {d} {s} {d} {d} {s}\n", .{
+                key, ws, @tagName(split.axis), split.ratio_bps, parent_key, @tagName(slot),
+            });
+            try writeStoredNode(self, writer, key_of, split.first, ws, key, .first);
+            try writeStoredNode(self, writer, key_of, split.second, ws, key, .second);
+        },
+        .pane => |pane| {
+            try writer.print("pane {d} {d} {d} {s} {d} {s}\n", .{
+                key, ws, parent_key, @tagName(slot), @intFromBool(pane.collapsed), @tagName(pane.preferred),
+            });
+        },
+    }
+}
+
+fn collectTreeRows(self: *const Session, rows: *std.ArrayList(StoredRow), key_of: []const u32, id: NodeId) !void {
+    const node = self.nodes.items[id] orelse return;
+    switch (node) {
+        .split => |split| {
+            try collectTreeRows(self, rows, key_of, split.first);
+            try collectTreeRows(self, rows, key_of, split.second);
+        },
+        .pane => |pane| {
+            for (pane.bars, 0..) |bar, slot| {
+                for (bar.items, 0..) |wid, index| {
+                    const window = self.at(wid) orelse continue;
+                    try rows.append(self.gpa, storedFromWindow(self, window, key_of[id], slotEdge(slot), index));
+                }
+            }
+        },
+    }
+}
+
+fn storedFromWindow(self: *const Session, window: Window, pane_key: u32, edge: TabEdge, index: usize) StoredRow {
+    var plan_index: ?usize = null;
+    if (self.plan) |plan| {
+        for (plan.rows.items, 0..) |row, i| {
+            if (row.placed != null and row.placed.? == window.id) plan_index = i;
+        }
+    }
+    const maximized = if (self.workspaceIndex(window.workspace)) |ws|
+        self.workspaces.items[ws].maximized == window.id
+    else
+        false;
+    return .{
+        .workspace = window.workspace,
+        .output = window.output,
+        .pinned = window.pinned,
+        .collapsed = window.collapsed,
+        .flyout = window.flyout,
+        .home = window.home,
+        .floating = window.pane == null,
+        .edge = edge,
+        .index = index,
+        .pane_key = if (window.pane == null) 0 else pane_key,
+        .place = window.place,
+        .chrome = window.chrome_edge,
+        .maximize = maximized,
+        .title = window.title,
+        .window = window.id,
+        .plan_index = plan_index,
+        .parent_window = window.parent,
+    };
+}
+
+fn appendUnusedRows(self: *const Session, rows: *std.ArrayList(StoredRow), key_of: []const u32) !void {
+    const plan = &(self.plan orelse return);
+    for (plan.rows.items, 0..) |row, index| {
+        if (row.used) continue;
+        var pane_key: u32 = 0;
+        if (row.pane_live != 0 and row.pane_live < key_of.len and self.nodes.items[row.pane_live] != null) {
+            pane_key = key_of[row.pane_live];
+        }
+        const dialog = row.parent_row != null;
+        if (!row.floating and !dialog and pane_key == 0) continue;
+        try rows.append(self.gpa, .{
+            .workspace = row.workspace,
+            .output = row.output,
+            .pinned = row.pinned,
+            .collapsed = row.collapsed,
+            .flyout = row.flyout,
+            .home = row.home,
+            .floating = row.floating,
+            .edge = row.edge,
+            .index = row.index,
+            .pane_key = pane_key,
+            .place = row.place,
+            .chrome = row.chrome,
+            .maximize = row.maximize,
+            .title = row.title,
+            .plan_index = index,
+            .parent_plan = row.parent_row,
+        });
+    }
+}
+
+fn resolveParents(rows: []StoredRow) void {
+    var index: usize = 0;
+    while (index < rows.len) : (index += 1) {
+        const parent_window = rows[index].parent_window;
+        const parent_plan = rows[index].parent_plan;
+        var found: ?usize = null;
+        if (parent_window) |parent| {
+            for (rows, 0..) |other, other_index| {
+                if (other.window != null and other.window.? == parent) {
+                    found = other_index;
+                    break;
+                }
+            }
+        } else if (parent_plan) |parent| {
+            for (rows, 0..) |other, other_index| {
+                if (other.plan_index != null and other.plan_index.? == parent) {
+                    found = other_index;
+                    break;
+                }
+            }
+        }
+        rows[index].parent = found;
+    }
+}
+
+fn writeStoredRow(writer: *std.Io.Writer, row: StoredRow) !void {
+    try writer.print("row {d} ", .{row.workspace});
+    if (row.output) |id| try writer.print("{d} ", .{id}) else try writer.writeAll("none ");
+    try writer.print("{d} {d} {d} ", .{
+        @intFromBool(row.pinned),
+        @intFromBool(row.collapsed),
+        @intFromBool(row.flyout),
+    });
+    if (row.home) |id| try writer.print("{d} ", .{id}) else try writer.writeAll("none ");
+    try writer.print("{d} {s} {d} ", .{ @intFromBool(row.floating), @tagName(row.edge), row.index });
+    if (row.pane_key == 0) try writer.writeAll("none ") else try writer.print("{d} ", .{row.pane_key});
+    if (row.parent) |index| try writer.print("{d} ", .{index}) else try writer.writeAll("none ");
+    if (row.place) |rect| {
+        try writer.print("{d} {d} {d} {d} ", .{ rect.x, rect.y, rect.width, rect.height });
+    } else {
+        try writer.writeAll("none ");
+    }
+    try writer.print("{s} {d} title ", .{ @tagName(row.chrome), @intFromBool(row.maximize) });
+    try writeLayoutTitle(writer, row.title);
+    try writer.writeByte('\n');
+}
+
+fn writeLayoutTitle(writer: *std.Io.Writer, title: []const u8) !void {
+    for (title) |byte| {
+        if (byte == '\n' or byte == '\r') try writer.writeByte(' ') else try writer.writeByte(byte);
+    }
+}
+
+fn parseLayout(gpa: std.mem.Allocator, text: []const u8) !LayoutPlan {
+    var plan = LayoutPlan{};
+    errdefer plan.deinit(gpa);
+    var start: usize = 0;
+    while (start < text.len) {
+        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[start..end], " \t\r");
+        start = if (end < text.len) end + 1 else text.len;
+        if (line.len == 0) continue;
+        try parseLayoutLine(gpa, &plan, line);
+    }
+    for (plan.rows.items, 0..) |row, index| {
+        if (row.parent_row) |parent| {
+            if (parent >= plan.rows.items.len or parent == index) return error.BadImage;
+        }
+    }
+    return plan;
+}
+
+fn parseLayoutLine(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !void {
+    if (std.mem.startsWith(u8, line, "row ")) return parseLayoutRow(gpa, plan, line);
+    var tokens: [8][]const u8 = undefined;
+    var n: usize = 0;
+    var parts = std.mem.tokenizeScalar(u8, line, ' ');
+    while (parts.next()) |part| {
+        if (n >= tokens.len) return error.BadImage;
+        tokens[n] = part;
+        n += 1;
+    }
+    if (n == 0) return;
+    if (std.mem.eql(u8, tokens[0], "rule")) {
+        if (n != 2) return error.BadImage;
+        plan.rule = parseRule(tokens[1]) orelse return error.BadImage;
+        plan.saw_rule = true;
+    } else if (std.mem.eql(u8, tokens[0], "toward")) {
+        if (n != 2) return error.BadImage;
+        plan.toward = parseToward(tokens[1]) orelse return error.BadImage;
+        plan.saw_toward = true;
+    } else if (std.mem.eql(u8, tokens[0], "focus")) {
+        if (n != 2) return error.BadImage;
+        plan.focus = try parseU32(tokens[1]);
+    } else if (std.mem.eql(u8, tokens[0], "workspace")) {
+        if (n != 2) return error.BadImage;
+        try rememberWorkspace(gpa, plan, try parseU32(tokens[1]));
+    } else if (std.mem.eql(u8, tokens[0], "split")) {
+        if (n != 7) return error.BadImage;
+        try appendLayoutNode(gpa, plan, .{
+            .key = try parseKey(tokens[1]),
+            .workspace = try parseU32(tokens[2]),
+            .parent_key = try parseU32(tokens[5]),
+            .slot = parseSlot(tokens[6]) orelse return error.BadImage,
+            .kind = .{ .split = .{
+                .axis = parseAxis(tokens[3]) orelse return error.BadImage,
+                .ratio = try parseU16(tokens[4]),
+            } },
+        });
+    } else if (std.mem.eql(u8, tokens[0], "pane")) {
+        if (n != 7) return error.BadImage;
+        try appendLayoutNode(gpa, plan, .{
+            .key = try parseKey(tokens[1]),
+            .workspace = try parseU32(tokens[2]),
+            .parent_key = try parseU32(tokens[3]),
+            .slot = parseSlot(tokens[4]) orelse return error.BadImage,
+            .kind = .{ .pane = .{
+                .collapsed = try parseBool01(tokens[5]),
+                .preferred = parseEdgeName(tokens[6]) orelse return error.BadImage,
+            } },
+        });
+    } else return error.BadImage;
+}
+
+fn parseLayoutRow(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !void {
+    const mark = " title ";
+    const at = std.mem.indexOf(u8, line, mark) orelse return error.BadImage;
+    const title = line[at + mark.len ..];
+    if (title.len == 0) return error.BadImage;
+    var tokens: [18][]const u8 = undefined;
+    var n: usize = 0;
+    var parts = std.mem.tokenizeScalar(u8, line[0..at], ' ');
+    while (parts.next()) |part| {
+        if (n >= tokens.len) return error.BadImage;
+        tokens[n] = part;
+        n += 1;
+    }
+    if (n < 15 or !std.mem.eql(u8, tokens[0], "row")) return error.BadImage;
+    var cursor: usize = 12;
+    var place: ?Rect = null;
+    if (std.mem.eql(u8, tokens[12], "none")) {
+        cursor = 13;
+    } else {
+        if (n < 18) return error.BadImage;
+        place = .{
+            .x = try parseI32(tokens[12]),
+            .y = try parseI32(tokens[13]),
+            .width = try parseU32(tokens[14]),
+            .height = try parseU32(tokens[15]),
+        };
+        cursor = 16;
+    }
+    if (cursor + 2 != n) return error.BadImage;
+    const chrome = parseEdgeName(tokens[cursor]) orelse return error.BadImage;
+    const maximize = try parseBool01(tokens[cursor + 1]);
+    const copy = try gpa.dupe(u8, title);
+    errdefer gpa.free(copy);
+    const pane_key: u32 = if (std.mem.eql(u8, tokens[10], "none")) 0 else try parseKey(tokens[10]);
+    const parent_row: ?usize = if (std.mem.eql(u8, tokens[11], "none")) null else try parseUsize(tokens[11]);
+    try plan.rows.append(gpa, .{
+        .title = copy,
+        .workspace = try parseU32(tokens[1]),
+        .output = try parseOptionalU32(tokens[2]),
+        .pinned = try parseBool01(tokens[3]),
+        .collapsed = try parseBool01(tokens[4]),
+        .flyout = try parseBool01(tokens[5]),
+        .home = try parseOptionalU32(tokens[6]),
+        .floating = try parseBool01(tokens[7]),
+        .edge = parseEdgeName(tokens[8]) orelse return error.BadImage,
+        .index = try parseUsize(tokens[9]),
+        .pane_key = pane_key,
+        .parent_row = parent_row,
+        .place = place,
+        .chrome = chrome,
+        .maximize = maximize,
+    });
+}
+
+fn rememberWorkspace(gpa: std.mem.Allocator, plan: *LayoutPlan, id: WorkspaceId) !void {
+    for (plan.desks.items) |have| if (have == id) return;
+    try plan.desks.append(gpa, id);
+}
+
+fn appendLayoutNode(gpa: std.mem.Allocator, plan: *LayoutPlan, node: LayoutNode) !void {
+    for (plan.nodes.items) |have| if (have.key == node.key) return error.BadImage;
+    if ((node.parent_key == 0) != (node.slot == .root)) return error.BadImage;
+    if (node.parent_key == 0) {
+        for (plan.nodes.items) |have| {
+            if (have.workspace == node.workspace and have.parent_key == 0) return error.BadImage;
+        }
+    }
+    try plan.nodes.append(gpa, node);
+}
+
+fn parseU32(text: []const u8) !u32 {
+    return std.fmt.parseInt(u32, text, 10) catch return error.BadImage;
+}
+
+fn parseU16(text: []const u8) !u16 {
+    return std.fmt.parseInt(u16, text, 10) catch return error.BadImage;
+}
+
+fn parseI32(text: []const u8) !i32 {
+    return std.fmt.parseInt(i32, text, 10) catch return error.BadImage;
+}
+
+fn parseUsize(text: []const u8) !usize {
+    return std.fmt.parseInt(usize, text, 10) catch return error.BadImage;
+}
+
+fn parseKey(text: []const u8) !u32 {
+    const key = try parseU32(text);
+    if (key == 0) return error.BadImage;
+    return key;
+}
+
+fn parseOptionalU32(text: []const u8) !?u32 {
+    if (std.mem.eql(u8, text, "none")) return null;
+    return try parseU32(text);
+}
+
+fn parseBool01(text: []const u8) !bool {
+    if (std.mem.eql(u8, text, "0")) return false;
+    if (std.mem.eql(u8, text, "1")) return true;
+    return error.BadImage;
+}
+
+fn parseEdgeName(text: []const u8) ?TabEdge {
+    if (std.mem.eql(u8, text, "top")) return .top;
+    if (std.mem.eql(u8, text, "bottom")) return .bottom;
+    if (std.mem.eql(u8, text, "left")) return .left;
+    if (std.mem.eql(u8, text, "right")) return .right;
+    return null;
+}
+
+fn parseRule(text: []const u8) ?NewWindowRule {
+    if (std.mem.eql(u8, text, "tab")) return .tab;
+    if (std.mem.eql(u8, text, "split")) return .split;
+    if (std.mem.eql(u8, text, "float")) return .float;
+    return null;
+}
+
+fn parseToward(text: []const u8) ?SplitToward {
+    if (std.mem.eql(u8, text, "left")) return .left;
+    if (std.mem.eql(u8, text, "right")) return .right;
+    if (std.mem.eql(u8, text, "above")) return .above;
+    if (std.mem.eql(u8, text, "below")) return .below;
+    return null;
+}
+
+fn parseAxis(text: []const u8) ?SplitAxis {
+    if (std.mem.eql(u8, text, "horizontal")) return .horizontal;
+    if (std.mem.eql(u8, text, "vertical")) return .vertical;
+    return null;
+}
+
+fn parseSlot(text: []const u8) ?LayoutSlot {
+    if (std.mem.eql(u8, text, "root")) return .root;
+    if (std.mem.eql(u8, text, "first")) return .first;
+    if (std.mem.eql(u8, text, "second")) return .second;
+    return null;
 }
 
 fn configRootFromEnv(gpa: std.mem.Allocator) ![]u8 {
@@ -4987,4 +5748,229 @@ test "the scene names the current workspace" {
     const text = allocating.written();
     const end = std.mem.findScalar(u8, text, '\n').?;
     try std.testing.expect(std.mem.endsWith(u8, text[0..end], " 28 2"));
+}
+
+fn readStore(path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20));
+}
+
+fn fileMissing(path: [*:0]const u8) bool {
+    const opened = std.os.linux.open(path, .{}, 0);
+    if (std.os.linux.errno(opened) != .SUCCESS) return true;
+    _ = std.os.linux.close(@intCast(opened));
+    return false;
+}
+
+fn fileMode(path: [*:0]const u8) !u16 {
+    const linux = std.os.linux;
+    var stx = std.mem.zeroes(linux.Statx);
+    const statted = linux.statx(linux.AT.FDCWD, path, 0, .{ .MODE = true }, &stx);
+    if (linux.errno(statted) != .SUCCESS) return error.BadImage;
+    return stx.mode & 0o777;
+}
+
+fn paneTotal(session: *const Session) usize {
+    var count: usize = 0;
+    for (session.nodes.items) |node| {
+        const item = node orelse continue;
+        if (item == .pane) count += 1;
+    }
+    return count;
+}
+
+test "a layout file restores the desk after a restart" {
+    const cli = @import("cli.zig");
+    const store = "/tmp/river-panels-layout-persist/layout";
+    const theme_store = "/tmp/river-panels-layout-persist/theme";
+    const undo_store = "/tmp/river-panels-layout-undo/layout";
+    const bad_store = "/tmp/river-panels-layout-bad/layout";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink(theme_store);
+    _ = std.os.linux.unlink(undo_store);
+    _ = std.os.linux.unlink(bad_store);
+
+    if (layoutStoreFromEnv(std.testing.allocator)) |path| {
+        defer std.testing.allocator.free(path);
+        try std.testing.expect(std.mem.endsWith(u8, path, "/river-panels/layout"));
+    } else |_| {}
+
+    var buf: [32]u8 = undefined;
+    try std.testing.expect((try cli.parseLine("layout save", &buf)).layout == .save_layout);
+    try std.testing.expect((try cli.parseLine("layout clear", &buf)).layout == .clear_layout);
+
+    var undo_session = try fresh();
+    defer undo_session.deinit();
+    try undo_session.loadLayout(undo_store);
+    try std.testing.expectEqual(@as(usize, 0), undo_session.windows.items.len);
+    try undo_session.noteOutput(1, 800, 600);
+    const before_undo_cmds = undo_session.undoDepth();
+    try undo_session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try undo_session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const tabbed = try readStore(undo_store);
+    defer std.testing.allocator.free(tabbed);
+    try undo_session.apply(.{ .split = .{ .toward = .right } });
+    const split_bytes = try readStore(undo_store);
+    defer std.testing.allocator.free(split_bytes);
+    try std.testing.expect(!std.mem.eql(u8, tabbed, split_bytes));
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(undo_store));
+    try std.testing.expect(std.mem.indexOf(u8, split_bytes, "undo") == null);
+    const depth_after_split = undo_session.undoDepth();
+    try undo_session.apply(.undo);
+    const after_undo = try readStore(undo_store);
+    defer std.testing.allocator.free(after_undo);
+    try std.testing.expectEqualStrings(split_bytes, after_undo);
+    try std.testing.expectEqual(depth_after_split - 1, undo_session.undoDepth());
+    try std.testing.expectEqual(@as(usize, 1), paneTotal(&undo_session));
+    try std.testing.expect(undo_session.findTitle("Firefox") != null);
+    try std.testing.expect(undo_session.findTitle("Terminal") != null);
+
+    try undo_session.apply(.clear_layout);
+    try std.testing.expect(fileMissing(undo_store));
+    try std.testing.expectEqual(depth_after_split - 1, undo_session.undoDepth());
+    try std.testing.expect(undo_session.findTitle("Firefox") != null);
+    try std.testing.expect(undo_session.findTitle("Terminal") != null);
+    try undo_session.apply(.undo);
+    try std.testing.expect(fileMissing(undo_store));
+    try std.testing.expect(undo_session.findTitle("Firefox") != null);
+    try std.testing.expect(undo_session.findTitle("Terminal") == null);
+    try undo_session.apply(.save_layout);
+    try std.testing.expectEqual(before_undo_cmds + 1, undo_session.undoDepth());
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(undo_store));
+    const saved_now = try readStore(undo_store);
+    defer std.testing.allocator.free(saved_now);
+    try std.testing.expect(std.mem.indexOf(u8, saved_now, "title Firefox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_now, "title Terminal") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_now, "undo") == null);
+
+    var session = try fresh();
+    defer session.deinit();
+    try session.loadTheme(theme_store);
+    try session.loadLayout(store);
+    try std.testing.expectEqual(@as(usize, 0), session.windows.items.len);
+    try session.apply(.{ .set_theme = .{ .bar = 0xFFABCDEF } });
+    const theme_before = try readStore(theme_store);
+    defer std.testing.allocator.free(theme_before);
+    try std.testing.expect(std.mem.indexOf(u8, theme_before, "ABCDEF") != null);
+
+    try session.noteOutput(1, 800, 600);
+    try session.noteOutput(2, 1280, 720);
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .pin = .{ .title = "Firefox" } });
+    try session.apply(.{ .place_tab = .{ .target = .{ .title = "Firefox" }, .edge = .left } });
+    try session.apply(.{ .move_to_output = .{ .target = .{ .title = "Firefox" }, .output = 2 } });
+    try session.apply(.{ .collapse = .{ .title = "Terminal" } });
+    try session.apply(.{ .flyout = .{ .title = "Terminal" } });
+    try session.apply(.{ .maximize = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "My Notes" } });
+    const notes_rect = Rect{ .x = 40, .y = 50, .width = 300, .height = 200 };
+    try session.apply(.{ .place = .{ .target = .{ .title = "My Notes" }, .rect = notes_rect } });
+    try session.apply(.{ .float_edge = .{ .target = .{ .title = "My Notes" }, .edge = .bottom } });
+    try session.apply(.{ .focus_workspace = 2 });
+    try session.apply(.{ .new_window = .{ .title = "Mail" } });
+    try session.apply(.{ .focus_workspace = 1 });
+    try session.apply(.{ .visit = .{ .title = "Mail" } });
+    try session.apply(.{ .new_window = .{ .title = "Logs" } });
+    try session.apply(.{ .set_new_window_rule = .split });
+
+    const theme_after = try readStore(theme_store);
+    defer std.testing.allocator.free(theme_after);
+    try std.testing.expectEqualStrings(theme_before, theme_after);
+
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(store));
+    try std.testing.expect(std.mem.indexOf(u8, filed, "rule split") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "toward right") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "horizontal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "5000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "title Firefox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "title Terminal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "title My Notes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "title Mail") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "title Logs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "40 50 300 200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "undo") == null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "ABCDEF") == null);
+    try std.testing.expect(std.mem.indexOf(u8, theme_after, "rule split") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, filed, "rule "));
+
+    var next = try fresh();
+    defer next.deinit();
+    try next.loadTheme(theme_store);
+    try std.testing.expectEqual(@as(u32, 0xFFABCDEF), next.theme.bar);
+    try std.testing.expectEqual(@as(usize, 0), next.windows.items.len);
+    try next.loadLayout(store);
+    try std.testing.expectEqual(@as(usize, 0), next.windows.items.len);
+    try std.testing.expectEqual(@as(u32, 0xFFABCDEF), next.theme.bar);
+    try std.testing.expectEqual(NewWindowRule.split, next.rule);
+    try std.testing.expectEqual(SplitToward.right, next.split_toward);
+    try std.testing.expect(next.workspaceIndex(2) != null);
+    try next.noteOutput(1, 800, 600);
+    try next.noteOutput(2, 1280, 720);
+
+    try next.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try next.apply(.{ .new_window = .{ .title = "My Notes" } });
+    try next.apply(.{ .new_window = .{ .title = "Mail" } });
+    try next.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try std.testing.expect(next.findTitle("Logs") == null);
+
+    const firefox = next.findTitle("Firefox").?;
+    const terminal = next.findTitle("Terminal").?;
+    const mail = next.findTitle("Mail").?;
+    const notes = next.findTitle("My Notes").?;
+    try std.testing.expect(next.isPinned(firefox));
+    try std.testing.expectEqual(@as(?OutputId, 2), next.at(firefox).?.output);
+    try std.testing.expect(next.isFlyout(terminal));
+    try std.testing.expectEqual(@as(?WorkspaceId, 2), next.at(mail).?.home);
+    try std.testing.expectEqual(@as(WorkspaceId, 1), next.at(mail).?.workspace);
+    try std.testing.expect(next.isVisiting(mail));
+    try std.testing.expect(next.at(notes).?.floating);
+    try std.testing.expect(next.at(notes).?.pane == null);
+    try std.testing.expectEqual(notes_rect, next.at(notes).?.place.?);
+    try std.testing.expectEqual(TabEdge.bottom, next.at(notes).?.chrome_edge);
+
+    const left = next.at(firefox).?.pane.?;
+    const right = next.at(terminal).?.pane.?;
+    try std.testing.expect(left != right);
+    try std.testing.expectEqual(firefox, next.nodes.items[left].?.pane.bars[edgeSlot(.left)].items[0]);
+    try std.testing.expectEqual(mail, next.nodes.items[left].?.pane.bars[edgeSlot(.left)].items[1]);
+    try std.testing.expectEqual(@as(usize, 2), next.nodes.items[left].?.pane.bars[edgeSlot(.left)].items.len);
+    try std.testing.expect(next.nodes.items[right].?.pane.collapsed);
+    const seam = next.parentSplit(left).?;
+    try std.testing.expectEqual(SplitAxis.horizontal, next.nodes.items[seam.id].?.split.axis);
+    try std.testing.expectEqual(@as(u16, 5000), next.nodes.items[seam.id].?.split.ratio_bps);
+    const ws = next.workspaceIndex(1).?;
+    try std.testing.expectEqual(firefox, next.workspaces.items[ws].maximized.?);
+
+    var on_two = try next.arrangeOutput(2, next.gpa);
+    defer on_two.deinit();
+    try std.testing.expect(on_two.placement(firefox) != null);
+    try std.testing.expect(on_two.placement(terminal) == null);
+
+    const panes = paneTotal(&next);
+    try next.apply(.{ .new_window = .{ .title = "Calculator" } });
+    try std.testing.expectEqual(panes + 1, paneTotal(&next));
+    try std.testing.expect(next.at(next.findTitle("Calculator").?).?.pane != null);
+    try std.testing.expect(!next.at(next.findTitle("Calculator").?).?.floating);
+    try std.testing.expect(next.findTitle("Logs") == null);
+    const rewritten = try readStore(store);
+    defer std.testing.allocator.free(rewritten);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "title Logs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "undo") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "ABCDEF") == null);
+
+    _ = std.os.linux.mkdir("/tmp/river-panels-layout-bad", 0o755);
+    try writeBytes(bad_store, "nope\n");
+    var broken = try fresh();
+    defer broken.deinit();
+    try broken.loadLayout(bad_store);
+    try std.testing.expectEqual(@as(usize, 0), broken.windows.items.len);
+    try std.testing.expectEqual(NewWindowRule.tab, broken.rule);
+    try broken.noteOutput(1, 800, 600);
+    try broken.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try broken.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try std.testing.expectEqual(@as(usize, 1), paneTotal(&broken));
+    try std.testing.expectEqual(broken.findTitle("Firefox").?, broken.nodes.items[broken.at(broken.findTitle("Terminal").?).?.pane.?].?.pane.bars[edgeSlot(.top)].items[0]);
 }

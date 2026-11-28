@@ -237,10 +237,10 @@ fn printListing(session: *const layout.Session, listing: cli.ListRequest, io: st
 fn grantFailed(reply: []const u8) bool {
     const line = std.mem.trim(u8, reply, " \t\r\n");
     const names = [_][]const u8{
-        "NoGrant",      "NoInput",      "Duplicate", "OwnWindow",
-        "Relative",     "BadSubject",   "UnknownGrant", "SelfManage",
-        "NoAsk",        "NoFocusedWindow", "Pinned", "bad",
-        "BadCommand",   "BadFlag",      "MissingFlag",
+        "NoGrant",    "NoInput",         "Duplicate",    "OwnWindow",
+        "Relative",   "BadSubject",      "UnknownGrant", "SelfManage",
+        "NoAsk",      "NoFocusedWindow", "Pinned",       "bad",
+        "BadCommand", "BadFlag",         "MissingFlag",
     };
     for (names) |name| if (std.mem.eql(u8, line, name)) return true;
     return false;
@@ -292,7 +292,7 @@ fn runSession(init: std.process.Init, args: []const []const u8) !void {
     };
     defer init.gpa.free(text);
 
-    const out = try session_mod.run(init.gpa, text);
+    const out = try session_mod.runStored(init.gpa, text);
     defer init.gpa.free(out);
     try std.Io.File.stdout().writeStreamingAll(init.io, out);
 }
@@ -341,6 +341,8 @@ fn writeUsage(io: std.Io) !void {
         \\workspace previous
         \\list [--json]
         \\undo
+        \\layout save
+        \\layout clear
         \\
     );
 }

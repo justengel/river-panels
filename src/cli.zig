@@ -151,8 +151,14 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         if (toks.len != 1) return error.BadCommand;
         return .{ .layout = .undo };
     }
+    if (eql(toks[0], "layout")) {
+        if (toks.len != 2) return error.BadCommand;
+        if (eql(toks[1], "save")) return .{ .layout = .save_layout };
+        if (eql(toks[1], "clear")) return .{ .layout = .clear_layout };
+        return error.BadCommand;
+    }
     if (eql(toks[0], "list")) {
-        try only(toks[1..], &.{ "json" });
+        try only(toks[1..], &.{"json"});
         return .{ .list = .{ .json = boolean(toks[1..], "json") } };
     }
     if (eql(toks[0], "theme")) {
@@ -218,7 +224,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             const node: ?layout.NodeId = if (try flag(toks[2..], "node")) |text| try number(text) else null;
             return .{ .layout = .{ .set_ratio = .{ .node = node, .ratio_bps = @intCast(percent * 100) } } };
         }
-        try only(toks[1..], &.{ "direction" });
+        try only(toks[1..], &.{"direction"});
         const dir = try required(toks[1..], "direction");
         return .{ .layout = .{ .split = .{ .toward = splitDir(dir) orelse return error.BadFlag } } };
     }
@@ -231,11 +237,11 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return .{ .layout = .{ .place_tab = .{ .target = try targetOf(rest), .edge = edge } } };
         }
         if (eql(toks[1], "label")) {
-            try only(rest, &.{ "mode" });
+            try only(rest, &.{"mode"});
             return .{ .layout = .{ .change_label_mode = labelMode(try required(rest, "mode")) orelse return error.BadFlag } };
         }
         if (eql(toks[1], "names")) {
-            try only(rest, &.{ "orientation" });
+            try only(rest, &.{"orientation"});
             const mode = nameOrientation(try required(rest, "orientation")) orelse return error.BadFlag;
             return .{ .layout = .{ .change_name_orientation = mode } };
         }
@@ -253,7 +259,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return .{ .grant = .{ .add = .{ .holder = holder, .allow = allow, .subject = subject } } };
         }
         if (eql(toks[1], "revoke")) {
-            try only(toks[2..], &.{ "id" });
+            try only(toks[2..], &.{"id"});
             return .{ .grant = .{ .revoke = try number(try required(toks[2..], "id")) } };
         }
         if (eql(toks[1], "confirm")) {
@@ -277,15 +283,15 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return .{ .grant = .watch };
         }
         if (eql(toks[1], "see")) {
-            try only(toks[2..], &.{ "subject" });
+            try only(toks[2..], &.{"subject"});
             return .{ .grant = .{ .see = try flag(toks[2..], "subject") } };
         }
         if (eql(toks[1], "capture")) {
-            try only(toks[2..], &.{ "subject" });
+            try only(toks[2..], &.{"subject"});
             return .{ .grant = .{ .capture = try required(toks[2..], "subject") } };
         }
         if (eql(toks[1], "type")) {
-            try only(toks[2..], &.{ "subject" });
+            try only(toks[2..], &.{"subject"});
             return .{ .grant = .{ .type_into = try required(toks[2..], "subject") } };
         }
         return error.BadCommand;
@@ -293,16 +299,16 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     if (eql(toks[0], "visit")) {
         if (toks.len >= 2 and eql(toks[1], "end")) {
             const rest = toks[2..];
-            try only(rest, &.{ "name" });
+            try only(rest, &.{"name"});
             return .{ .layout = .{ .visit_end = try targetOf(rest) } };
         }
-        try only(toks[1..], &.{ "name" });
+        try only(toks[1..], &.{"name"});
         return .{ .layout = .{ .visit = try targetOf(toks[1..]) } };
     }
     if (eql(toks[0], "session")) {
         if (toks.len < 2) return error.BadCommand;
         if (eql(toks[1], "password")) {
-            try only(toks[2..], &.{ "password" });
+            try only(toks[2..], &.{"password"});
             const phrase = try required(toks[2..], "password");
             if (phrase.len == 0) return error.BadFlag;
             return .{ .layout = .{ .set_passphrase = phrase } };
@@ -312,7 +318,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             return .{ .layout = .lock_screen };
         }
         if (eql(toks[1], "unlock")) {
-            try only(toks[2..], &.{ "password" });
+            try only(toks[2..], &.{"password"});
             return .{ .layout = .{ .unlock = try required(toks[2..], "password") } };
         }
         if (eql(toks[1], "share")) {
@@ -341,7 +347,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     if (eql(toks[0], "output")) {
         if (toks.len < 2) return error.BadCommand;
         if (eql(toks[1], "list")) {
-            try only(toks[2..], &.{ "json" });
+            try only(toks[2..], &.{"json"});
             return .{ .list = .{ .outputs = true, .json = boolean(toks[2..], "json") } };
         }
         if (eql(toks[1], "scale")) {
@@ -358,11 +364,11 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
     if (eql(toks[0], "workspace")) {
         if (toks.len < 2) return error.BadCommand;
         if (eql(toks[1], "list")) {
-            try only(toks[2..], &.{ "json" });
+            try only(toks[2..], &.{"json"});
             return .{ .list = .{ .workspaces = true, .json = boolean(toks[2..], "json") } };
         }
         if (eql(toks[1], "use")) {
-            try only(toks[2..], &.{ "id" });
+            try only(toks[2..], &.{"id"});
             return .{ .layout = .{ .focus_workspace = try number(try required(toks[2..], "id")) } };
         }
         if (eql(toks[1], "next")) {
@@ -405,7 +411,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         return .{ .layout = .{ .cycle_panel = .previous } };
     }
     if (eql(verb, "focus")) {
-        try only(rest, &.{ "name" });
+        try only(rest, &.{"name"});
         return .{ .layout = .{ .focus = .{ .title = try required(rest, "name") } } };
     }
     if (eql(verb, "restore")) {
@@ -454,7 +460,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
 }
 
 fn plainTarget(rest: []const []const u8) !layout.Target {
-    try only(rest, &.{ "name" });
+    try only(rest, &.{"name"});
     return targetOf(rest);
 }
 

@@ -2727,6 +2727,10 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
         defer gpa.free(stored);
         conn.adapter.session.loadTheme(stored) catch {};
     } else |_| {}
+    if (layout.layoutStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        conn.adapter.session.loadLayout(stored) catch {};
+    } else |_| {}
     if (layout.lockStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
         conn.adapter.session.loadLock(stored) catch {};

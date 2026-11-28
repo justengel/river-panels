@@ -17,8 +17,18 @@ const chrome = @import("chrome.zig");
 const grants = @import("grants.zig");
 
 pub fn run(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    return runLines(gpa, text, false);
+}
+
+/// Session start. The theme loads, then the layout, before the first window.
+pub fn runStored(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    return runLines(gpa, text, true);
+}
+
+fn runLines(gpa: std.mem.Allocator, text: []const u8, stored: bool) ![]u8 {
     var adapter = try river.Adapter.init(gpa);
     defer adapter.deinit();
+    if (stored) loadSessionStores(&adapter.session, gpa);
 
     var allocating: std.Io.Writer.Allocating = .init(gpa);
     defer allocating.deinit();
@@ -33,6 +43,17 @@ pub fn run(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
         try handle(&adapter, line, &allocating.writer, &bindings_sent, gpa);
     }
     return try allocating.toOwnedSlice();
+}
+
+fn loadSessionStores(session: *layout.Session, gpa: std.mem.Allocator) void {
+    if (layout.themeStoreFromEnv(gpa)) |path| {
+        defer gpa.free(path);
+        session.loadTheme(path) catch {};
+    } else |_| {}
+    if (layout.layoutStoreFromEnv(gpa)) |path| {
+        defer gpa.free(path);
+        session.loadLayout(path) catch {};
+    } else |_| {}
 }
 
 fn handle(

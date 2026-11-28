@@ -155,7 +155,7 @@ The shell draws the focused workspace. A window on another workspace is not give
 
 ## The session
 
-`river-panels session` is the process River starts. River's init runs it, usually `river -c "river-panels session"`. The program reads a `river-window-management-v1` connection, admits the windows, and writes the proposals and the shell geometry this repo already computes. Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up apply the bindings from the shell.
+`river-panels session` is the process River starts. After the theme loads and before the first window is admitted, it reads `$XDG_CONFIG_HOME/river-panels/layout`, or `$HOME/.config/river-panels/layout` when that variable is unset, and puts a later window back by its title. River's init runs it, usually `river -c "river-panels session"`. The program reads a `river-window-management-v1` connection, admits the windows, and writes the proposals and the shell geometry this repo already computes. Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up apply the bindings from the shell.
 
 The connection here is a fixture, one event per line. `examples/session.fixture` is two windows on an 800 by 600 output.
 
