@@ -591,6 +591,34 @@ pub const Conn = struct {
         var slot = self.outputs.items[index];
         var changed = false;
         switch (opcode) {
+            0 => {
+                // river_output_v1.removed. The object is gone; destroy it after
+                // the windows have moved and its shell surfaces are dropped.
+                const id = slot.id;
+                try self.adapter.session.removeOutput(id);
+                self.forgetOutputChrome(id);
+                self.destroyObject(id) catch {};
+                _ = self.outputs.orderedRemove(index);
+                if (self.adapter.output_id == null or self.adapter.output_id.? == id) {
+                    if (lowestOutput(&self.adapter.session)) |info| {
+                        self.adapter.output_id = info.id;
+                        self.adapter.origin_x = info.x;
+                        self.adapter.origin_y = info.y;
+                        self.adapter.output = .{
+                            .x = 0,
+                            .y = 0,
+                            .width = info.logicalWidth(),
+                            .height = info.logicalHeight(),
+                        };
+                    } else {
+                        self.adapter.output_id = null;
+                        self.adapter.output = null;
+                        self.adapter.origin_x = 0;
+                        self.adapter.origin_y = 0;
+                    }
+                }
+                return;
+            },
             1 => {
                 const global = try takeU32(rest);
                 slot.wl_global = global;
@@ -2832,6 +2860,49 @@ pub const Conn = struct {
         end(&self.out, at);
     }
 
+    fn forgetOutputChrome(self: *Conn, id: u32) void {
+        var index: usize = 0;
+        while (index < self.bars.items.len) {
+            if (self.bars.items[index].output != id) {
+                index += 1;
+                continue;
+            }
+            const gone = self.bars.items[index];
+            self.destroyObject(gone.node) catch {};
+            self.destroyObject(gone.shell) catch {};
+            self.destroyObject(gone.surface) catch {};
+            self.bars.items[index].slots.deinit(self.gpa);
+            self.gpa.free(gone.pixels);
+            _ = self.bars.orderedRemove(index);
+        }
+        index = 0;
+        while (index < self.drops.items.len) {
+            if (self.drops.items[index].output != id) {
+                index += 1;
+                continue;
+            }
+            const gone = self.drops.items[index];
+            self.destroyObject(gone.node) catch {};
+            self.destroyObject(gone.shell) catch {};
+            self.destroyObject(gone.surface) catch {};
+            self.gpa.free(gone.pixels);
+            _ = self.drops.orderedRemove(index);
+        }
+        index = 0;
+        while (index < self.covers.items.len) {
+            if (self.covers.items[index].output != id) {
+                index += 1;
+                continue;
+            }
+            const gone = self.covers.items[index];
+            self.destroyObject(gone.node) catch {};
+            self.destroyObject(gone.shell) catch {};
+            self.destroyObject(gone.surface) catch {};
+            self.gpa.free(gone.pixels);
+            _ = self.covers.orderedRemove(index);
+        }
+    }
+
     fn paintGrant(self: *Conn) !void {
         if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
         const output = self.adapter.output orelse {
@@ -3887,6 +3958,17 @@ fn nextMessage(bytes: []const u8, index: usize) ?struct { view: View, next: usiz
         },
         .next = index + size,
     };
+}
+
+fn lowestOutput(session: *const layout.Session) ?layout.OutputInfo {
+    if (session.outputLen() == 0) return null;
+    var best = session.outputInfo(0);
+    var index: usize = 1;
+    while (index < session.outputLen()) : (index += 1) {
+        const info = session.outputInfo(index);
+        if (info.id < best.id) best = info;
+    }
+    return best;
 }
 
 fn server(out: *std.ArrayList(u8), gpa: std.mem.Allocator, object: u32, opcode: u16) !usize {
@@ -8625,6 +8707,73 @@ test "an empty pane paints drop here and a window clears it" {
     end(&bytes, quiet);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(usize, 0), conn.drops.items.len);
+}
+
+test "a removed output drops its bars" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const second = try server(&bytes, std.testing.allocator, 4, op_output_event);
+    try putU32(&bytes, std.testing.allocator, 21);
+    end(&bytes, second);
+    const position = try server(&bytes, std.testing.allocator, 21, 2);
+    try putI32(&bytes, std.testing.allocator, 800);
+    try putI32(&bytes, std.testing.allocator, 0);
+    end(&bytes, position);
+    const dimensions = try server(&bytes, std.testing.allocator, 21, 3);
+    try putI32(&bytes, std.testing.allocator, 1280);
+    try putI32(&bytes, std.testing.allocator, 720);
+    end(&bytes, dimensions);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    try conn.adapter.apply(.{ .move_to_output = .{ .target = .{ .title = "Terminal" }, .output = 21 } });
+    bytes.clearRetainingCapacity();
+    const drawn = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, drawn);
+    try conn.push(bytes.items);
+    try conn.adapter.session.shareOutput(21);
+    try std.testing.expect(conn.bars.items.len >= 2);
+
+    bytes.clearRetainingCapacity();
+    const removed = try server(&bytes, std.testing.allocator, 21, 0);
+    end(&bytes, removed);
+    try conn.push(bytes.items);
+
+    try std.testing.expectEqual(@as(usize, 1), conn.adapter.session.outputLen());
+    try std.testing.expectEqual(@as(u32, 20), conn.adapter.session.outputInfo(0).id);
+    try std.testing.expect(conn.adapter.session.share_output == null);
+    try std.testing.expectEqual(@as(usize, 1), conn.outputs.items.len);
+    try std.testing.expectEqual(@as(u32, 20), conn.outputs.items[0].id);
+    for (conn.bars.items) |bar| try std.testing.expect(bar.output != 21);
+    for (conn.drops.items) |drop| try std.testing.expect(drop.output != 21);
+    for (conn.covers.items) |cover| try std.testing.expect(cover.output != 21);
+    var destroyed = false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == 21 and item.view.opcode == 0) destroyed = true;
+        index = item.next;
+    }
+    try std.testing.expect(destroyed);
+    var arranged = try conn.adapter.session.arrangeOutput(20, std.testing.allocator);
+    defer arranged.deinit();
+    try std.testing.expectEqual(@as(usize, 2), arranged.placements.len);
+    try std.testing.expectError(error.UnknownOutput, conn.adapter.session.arrangeOutput(21, std.testing.allocator));
+
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    for (conn.bars.items) |bar| try std.testing.expect(bar.output != 21);
+    try std.testing.expect(conn.bars.items.len >= 1);
 }
 
 fn sentBinding(conn: *const Conn, from: usize, keysym: u32, modifiers: u32) bool {

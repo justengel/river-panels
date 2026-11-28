@@ -1004,6 +1004,7 @@ pub const Session = struct {
         const snap = try self.snapshot();
         self.applyLive(cmd) catch |err| {
             self.restoreFrom(snap);
+            self.settleOutputs() catch {};
             return err;
         };
         self.undo_stack.appendAssumeCapacity(snap);
@@ -1080,6 +1081,167 @@ pub const Session = struct {
         return std.fmt.allocPrint(gpa, "{d} {s}\n", .{ id, name });
     }
 
+    /// The compositor dropped this output. Windows move to the lowest remaining
+    /// output. This is not an undo step, and undo does not bring the output back.
+    pub fn removeOutput(self: *Session, id: OutputId) !void {
+        const index = self.outputIndex(id) orelse return;
+        const was_primary = self.primaryOutputId() == id;
+        var moving: std.ArrayList(WindowId) = .empty;
+        defer moving.deinit(self.gpa);
+        for (self.windows.items) |window| {
+            const on = if (window.output) |out| out == id else was_primary;
+            if (on) try moving.append(self.gpa, window.id);
+        }
+        if (self.outputs.items[index].name.len > 0) self.gpa.free(self.outputs.items[index].name);
+        _ = self.outputs.orderedRemove(index);
+        if (self.share_output == id) self.share_output = null;
+        try self.rehome(moving.items, self.lowestOutputId());
+    }
+
+    fn lowestOutputId(self: *const Session) ?OutputId {
+        var best: ?OutputId = null;
+        for (self.outputs.items) |output| {
+            if (best == null or output.id < best.?) best = output.id;
+        }
+        return best;
+    }
+
+    fn outputBounds(self: *const Session, id: OutputId) Rect {
+        const index = self.outputIndex(id) orelse return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+        const info = self.outputs.items[index];
+        return .{ .x = 0, .y = 0, .width = info.logicalWidth(), .height = info.logicalHeight() };
+    }
+
+    /// Parked windows use output id 0. The next real output adopts them.
+    fn adoptParked(self: *Session) void {
+        const dest = self.lowestOutputId() orelse return;
+        const bounds = self.outputBounds(dest);
+        for (self.windows.items) |*window| {
+            if (window.output != 0) continue;
+            window.output = dest;
+            if ((window.floating or window.parent != null) and window.place != null) {
+                window.place = fitRect(window.place.?, bounds);
+            }
+        }
+    }
+
+    fn settleOutputs(self: *Session) !void {
+        if (self.share_output) |shared| {
+            if (self.outputIndex(shared) == null) self.share_output = null;
+        }
+        if (self.outputs.items.len == 0) {
+            for (self.windows.items) |*window| window.output = 0;
+            return;
+        }
+        var missing: std.ArrayList(OutputId) = .empty;
+        defer missing.deinit(self.gpa);
+        for (self.windows.items) |window| {
+            const id = window.output orelse continue;
+            if (id == 0 or self.outputIndex(id) != null) continue;
+            var seen = false;
+            for (missing.items) |have| if (have == id) {
+                seen = true;
+                break;
+            };
+            if (!seen) try missing.append(self.gpa, id);
+        }
+        for (missing.items) |id| {
+            var moving: std.ArrayList(WindowId) = .empty;
+            defer moving.deinit(self.gpa);
+            for (self.windows.items) |window| {
+                if (window.output == id) try moving.append(self.gpa, window.id);
+            }
+            try self.rehome(moving.items, self.lowestOutputId());
+        }
+        self.adoptParked();
+    }
+
+    fn rehome(self: *Session, ids: []const WindowId, dest: ?OutputId) !void {
+        if (dest == null) {
+            for (ids) |id| self.atMut(id).output = 0;
+            return;
+        }
+        const dest_id = dest.?;
+        const bounds = self.outputBounds(dest_id);
+        var tiled: std.ArrayList(WindowId) = .empty;
+        defer tiled.deinit(self.gpa);
+        for (ids) |id| {
+            const window = self.at(id) orelse continue;
+            if (window.floating or window.parent != null) {
+                const next = self.atMut(id);
+                next.output = dest_id;
+                if (next.place) |rect| next.place = fitRect(rect, bounds);
+            } else {
+                try tiled.append(self.gpa, id);
+            }
+        }
+        for (self.workspaces.items, 0..) |_, ws_index| {
+            var mine: std.ArrayList(WindowId) = .empty;
+            defer mine.deinit(self.gpa);
+            for (tiled.items) |id| {
+                const window = self.at(id) orelse continue;
+                const index = self.workspaceIndex(window.workspace) orelse continue;
+                if (index == ws_index) try mine.append(self.gpa, id);
+            }
+            if (mine.items.len == 0) continue;
+            if (self.paneOnOutput(ws_index, dest_id)) |pane| {
+                for (mine.items) |id| try self.retile(id, pane, dest_id);
+            } else {
+                for (mine.items) |id| {
+                    const window = self.at(id) orelse continue;
+                    if (window.pane) |old| self.removeTab(old, id);
+                    const next = self.atMut(id);
+                    next.pane = null;
+                    next.floating = false;
+                    next.output = dest_id;
+                }
+                const ws = &self.workspaces.items[ws_index];
+                if (ws.root == null) {
+                    const pane = try self.allocNode(.{ .pane = .{} });
+                    ws.root = pane;
+                    ws.focused_pane = pane;
+                    for (mine.items) |id| try self.addTab(pane, id, .top);
+                } else if (self.firstPane(ws.root.?)) |anchor| {
+                    const spawned = try self.splitPane(anchor, .right, 5000);
+                    for (mine.items) |id| try self.addTab(spawned, id, .top);
+                }
+            }
+        }
+    }
+
+    fn retile(self: *Session, id: WindowId, pane: NodeId, dest: OutputId) !void {
+        const window = self.at(id) orelse return;
+        if (window.pane == pane) {
+            self.atMut(id).output = dest;
+            return;
+        }
+        const edge = self.windowEdge(window) orelse .top;
+        if (window.pane) |old| self.removeTab(old, id);
+        const next = self.atMut(id);
+        next.pane = null;
+        next.floating = false;
+        next.output = dest;
+        try self.addTab(pane, id, edge);
+    }
+
+    fn paneOnOutput(self: *const Session, ws_index: usize, output_id: OutputId) ?NodeId {
+        const ws = self.workspaces.items[ws_index];
+        if (ws.focused_pane) |pane| {
+            const node = self.nodes.items[pane];
+            if (node != null and node.? == .pane and self.nodeShows(pane, output_id)) return pane;
+        }
+        const root = ws.root orelse return null;
+        return self.firstOnOutput(root, output_id);
+    }
+
+    fn firstOnOutput(self: *const Session, id: NodeId, output_id: OutputId) ?NodeId {
+        const node = self.nodes.items[id] orelse return null;
+        return switch (node) {
+            .pane => if (self.nodeShows(id, output_id)) id else null,
+            .split => |split| self.firstOnOutput(split.first, output_id) orelse self.firstOnOutput(split.second, output_id),
+        };
+    }
+
     fn rememberOutput(self: *Session, id: OutputId, x: i32, y: i32, width: u32, height: u32, place: bool) !void {
         if (self.outputIndex(id)) |index| {
             if (place) {
@@ -1088,6 +1250,7 @@ pub const Session = struct {
             }
             self.outputs.items[index].width = width;
             self.outputs.items[index].height = height;
+            self.adoptParked();
             return;
         }
         try self.outputs.append(self.gpa, .{
@@ -1097,6 +1260,7 @@ pub const Session = struct {
             .width = width,
             .height = height,
         });
+        self.adoptParked();
     }
 
     fn outputIndex(self: *const Session, id: OutputId) ?usize {
@@ -1906,6 +2070,7 @@ pub const Session = struct {
     fn undo(self: *Session) !void {
         const snap = self.undo_stack.pop() orelse return error.NothingToUndo;
         self.restoreFrom(snap);
+        try self.settleOutputs();
         refreshPlan(self);
         try self.saveTheme();
     }
@@ -5593,6 +5758,24 @@ fn clampRect(rect: Rect, output: Rect) Rect {
     return .{ .x = rect.x, .y = rect.y, .width = width, .height = height };
 }
 
+fn fitRect(rect: Rect, bounds: Rect) Rect {
+    const width = @min(rect.width, bounds.width);
+    const height = @min(rect.height, bounds.height);
+    var x = rect.x;
+    var y = rect.y;
+    if (x < bounds.x) x = bounds.x;
+    if (y < bounds.y) y = bounds.y;
+    if (bounds.width > 0) {
+        const limit = bounds.x + @as(i32, @intCast(bounds.width - width));
+        if (x > limit) x = limit;
+    }
+    if (bounds.height > 0) {
+        const limit = bounds.y + @as(i32, @intCast(bounds.height - height));
+        if (y > limit) y = limit;
+    }
+    return .{ .x = x, .y = y, .width = width, .height = height };
+}
+
 const screen = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
 
 fn fresh() !Session {
@@ -7219,4 +7402,159 @@ test "an empty pane is not a window and is not saved" {
     try std.testing.expectEqual(@as(usize, 0), collapsed.tabs.len);
     try std.testing.expectEqual(@as(u32, 0), collapsed.content.width);
     try std.testing.expectEqual(@as(u32, 0), collapsed.content.height);
+}
+
+test "a removed output moves its windows and undo does not restore it" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.noteOutputAt(1, 0, 0, 800, 600);
+    try session.noteOutputAt(2, 800, 0, 400, 300);
+    try session.noteOutputName(1, "eDP-1");
+    try session.noteOutputName(2, "DP-1");
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .move_to_output = .{ .target = .{ .title = "Terminal" }, .output = 2 } });
+    try session.apply(.{ .new_window = .{ .title = "Notes" } });
+    try session.apply(.{ .move_to_output = .{ .target = .{ .title = "Notes" }, .output = 2 } });
+    try session.apply(.{ .place = .{
+        .target = .{ .title = "Notes" },
+        .rect = .{ .x = -40, .y = 700, .width = 900, .height = 500 },
+    } });
+    try session.shareOutput(2);
+    const depth = session.undoDepth();
+
+    try session.removeOutput(2);
+
+    try std.testing.expectEqual(depth, session.undoDepth());
+    try std.testing.expectEqual(@as(usize, 1), session.outputLen());
+    try std.testing.expect(session.outputIndex(2) == null);
+    try std.testing.expectEqual(@as(OutputId, 1), session.outputInfo(0).id);
+    try std.testing.expect(session.share_output == null);
+    const firefox = session.at(session.findTitle("Firefox").?).?;
+    const terminal = session.at(session.findTitle("Terminal").?).?;
+    const notes = session.at(session.findTitle("Notes").?).?;
+    try std.testing.expect(firefox.pane != null);
+    try std.testing.expectEqual(firefox.pane, terminal.pane);
+    try std.testing.expect(!terminal.floating);
+    try std.testing.expectEqual(@as(?OutputId, 1), terminal.output);
+    try std.testing.expect(notes.floating);
+    try std.testing.expect(notes.pane == null);
+    try std.testing.expectEqual(@as(?OutputId, 1), notes.output);
+    const place = notes.place.?;
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 100, .width = 800, .height = 500 }, place);
+    try std.testing.expectEqual(@as(usize, 1), paneTotal(&session));
+
+    try session.apply(.undo);
+    try std.testing.expect(session.outputIndex(2) == null);
+    try std.testing.expectEqual(@as(usize, 1), session.outputLen());
+    try std.testing.expect(session.share_output == null);
+    for (session.windows.items) |window| try std.testing.expect(window.output != 2);
+
+    var kept = try fresh();
+    defer kept.deinit();
+    try kept.noteOutput(1, 800, 600);
+    try kept.noteOutput(2, 1280, 720);
+    try kept.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try kept.shareOutput(1);
+    try kept.removeOutput(2);
+    try std.testing.expectEqual(@as(?OutputId, 1), kept.share_output);
+    try std.testing.expect(kept.outputIndex(2) == null);
+
+    var low = try fresh();
+    defer low.deinit();
+    try low.noteOutput(5, 900, 700);
+    try low.noteOutput(2, 640, 480);
+    try low.apply(.{ .new_window = .{ .title = "Only" } });
+    try low.apply(.{ .move_to_output = .{ .target = .{ .title = "Only" }, .output = 5 } });
+    try low.removeOutput(5);
+    try std.testing.expectEqual(@as(?OutputId, 2), low.at(low.findTitle("Only").?).?.output);
+    try std.testing.expect(low.outputIndex(5) == null);
+    try std.testing.expect(low.workspaces.items[0].root != null);
+
+    var high = try fresh();
+    defer high.deinit();
+    try high.noteOutput(2, 640, 480);
+    try high.noteOutput(5, 900, 700);
+    try high.apply(.{ .new_window = .{ .title = "Only" } });
+    try high.apply(.{ .move_to_output = .{ .target = .{ .title = "Only" }, .output = 2 } });
+    try high.removeOutput(2);
+    try std.testing.expectEqual(@as(?OutputId, 5), high.at(high.findTitle("Only").?).?.output);
+    try std.testing.expectEqual(@as(usize, 1), high.outputLen());
+
+    var born = try fresh();
+    defer born.deinit();
+    try born.noteOutput(1, 800, 600);
+    try born.noteOutput(2, 1280, 720);
+    try born.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try born.apply(.{ .split = .{ .toward = .right } });
+    try born.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try born.apply(.{ .move_to_output = .{ .target = .{ .title = "Firefox" }, .output = 2 } });
+    try born.apply(.{ .move_to_output = .{ .target = .{ .title = "Terminal" }, .output = 2 } });
+    try born.removeOutput(2);
+    try std.testing.expectEqual(@as(usize, 1), paneTotal(&born));
+    const left = born.at(born.findTitle("Firefox").?).?;
+    const right = born.at(born.findTitle("Terminal").?).?;
+    try std.testing.expectEqual(left.pane, right.pane);
+    try std.testing.expect(left.pane != null);
+    try std.testing.expectEqual(born.workspaces.items[0].root, left.pane);
+    try std.testing.expect(!left.floating);
+    try std.testing.expect(!right.floating);
+    try std.testing.expectEqual(@as(?OutputId, 1), left.output);
+    try std.testing.expectEqual(@as(?OutputId, 1), right.output);
+
+    var third = try fresh();
+    defer third.deinit();
+    try third.noteOutput(1, 800, 600);
+    try third.noteOutput(2, 640, 480);
+    try third.noteOutput(5, 900, 700);
+    try third.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try third.apply(.{ .new_window = .{ .title = "Mail" } });
+    try third.apply(.{ .move_to_output = .{ .target = .{ .title = "Firefox" }, .output = 2 } });
+    try third.apply(.{ .move_to_output = .{ .target = .{ .title = "Mail" }, .output = 5 } });
+    try third.removeOutput(5);
+    const stayed = third.at(third.findTitle("Firefox").?).?;
+    const moved = third.at(third.findTitle("Mail").?).?;
+    try std.testing.expectEqual(@as(?OutputId, 2), stayed.output);
+    try std.testing.expectEqual(@as(?OutputId, 1), moved.output);
+    try std.testing.expect(stayed.pane != null and moved.pane != null and stayed.pane != moved.pane);
+    try std.testing.expect(!moved.floating);
+    var on_one = try third.arrangeOutput(1, std.testing.allocator);
+    defer on_one.deinit();
+    var on_two = try third.arrangeOutput(2, std.testing.allocator);
+    defer on_two.deinit();
+    try std.testing.expect(on_one.placement(third.findTitle("Mail").?) != null);
+    try std.testing.expect(on_one.placement(third.findTitle("Firefox").?) == null);
+    try std.testing.expect(on_two.placement(third.findTitle("Firefox").?) != null);
+    try std.testing.expect(on_two.placement(third.findTitle("Mail").?) == null);
+
+    var none = try fresh();
+    defer none.deinit();
+    try none.noteOutput(1, 800, 600);
+    try none.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try none.apply(.{ .new_window = .{ .title = "Notes" } });
+    try none.apply(.{ .place = .{
+        .target = .{ .title = "Notes" },
+        .rect = .{ .x = 40, .y = 50, .width = 200, .height = 100 },
+    } });
+    try none.shareOutput(1);
+    try none.removeOutput(1);
+    try std.testing.expectEqual(@as(usize, 0), none.outputLen());
+    try std.testing.expect(none.share_output == null);
+    try std.testing.expectEqual(@as(?OutputId, 0), none.at(none.findTitle("Firefox").?).?.output);
+    const parked = none.at(none.findTitle("Notes").?).?;
+    try std.testing.expect(parked.floating);
+    try std.testing.expectEqual(@as(?OutputId, 0), parked.output);
+    var arranged = try none.arrange(screen, std.testing.allocator);
+    arranged.deinit();
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try none.writeLayout(screen, &text.writer);
+    try none.apply(.undo);
+    try std.testing.expectEqual(@as(usize, 0), none.outputLen());
+    try std.testing.expect(none.share_output == null);
+    try std.testing.expectEqual(@as(?OutputId, 0), none.at(none.findTitle("Firefox").?).?.output);
+    try none.noteOutput(4, 1024, 768);
+    try std.testing.expectEqual(@as(?OutputId, 4), none.at(none.findTitle("Firefox").?).?.output);
+    try std.testing.expectEqual(@as(?OutputId, 4), none.at(none.findTitle("Notes").?).?.output);
 }
