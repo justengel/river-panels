@@ -33,6 +33,8 @@ pub const Action = union(enum) {
     startup: layout.Startup,
     /// Replace, show, or restore the four session keys. Not an undo step.
     bind: layout.BindCommand,
+    /// A still of one output. Not saved and not an undo step.
+    screenshot: layout.Screenshot,
 };
 
 pub const Invocation = struct {
@@ -364,6 +366,16 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
                 return .{ .share = .{ .window = name } };
             }
             return error.MissingFlag;
+        }
+        if (eql(toks[1], "screenshot")) {
+            if (toks.len < 3) return error.BadCommand;
+            try only(toks[2..], &.{ "output", "file" });
+            const file = try required(toks[2..], "file");
+            if (file.len == 0) return error.BadFlag;
+            return .{ .screenshot = .{
+                .output = try number(try required(toks[2..], "output")),
+                .path = file,
+            } };
         }
         if (eql(toks[1], "startup")) {
             if (toks.len < 3) return error.BadCommand;
@@ -709,7 +721,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
             defer allocating.deinit();
             try grants.apply(session, screen, cmd, &allocating.writer, -1);
         },
-        .startup, .bind => {},
+        .startup, .bind, .screenshot => {},
     }
 }
 

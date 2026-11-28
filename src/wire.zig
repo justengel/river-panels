@@ -1568,6 +1568,16 @@ pub const Conn = struct {
                     try self.rebindSeat();
                 }
             },
+            .screenshot => |shot| {
+                var ignored: u8 = 0;
+                layout.takeScreenshot(&self.adapter.session, shot, &ignored, layout.runGrim) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                try writeAll(fd, "ok\n");
+            },
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(self.gpa);
                 defer allocating.deinit();

@@ -179,6 +179,14 @@ fn handle(
                     try writer.print("{s}\n", .{@errorName(err)});
                 };
             },
+            .screenshot => |shot| {
+                var ignored: u8 = 0;
+                layout.takeScreenshot(&adapter.session, shot, &ignored, layout.runGrim) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                    return;
+                };
+                try writer.writeAll("ok\n");
+            },
         }
     } else return error.BadFixture;
 }

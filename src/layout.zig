@@ -4188,6 +4188,124 @@ pub fn applyStartup(gpa: std.mem.Allocator, path: []const u8, cmd: Startup, writ
     }
 }
 
+/// A still of one output. Not an undo step and not a saved setting.
+pub const Screenshot = struct {
+    output: OutputId,
+    path: []const u8,
+};
+
+/// Run `grim -o NAME PATH` for the wl_output name share-pick already uses.
+/// `run` is the process starter. Tests pass a stub. A locked desk, an unknown
+/// output, an output with no name, or an empty path never calls it.
+pub fn takeScreenshot(session: *const Session, shot: Screenshot, ctx: *anyopaque, run: *const fn (*anyopaque, []const []const u8) anyerror!void) !void {
+    if (session.locked) return error.Locked;
+    if (shot.path.len == 0) return error.BadFlag;
+    const index = session.outputIndex(shot.output) orelse return error.UnknownOutput;
+    const name = session.outputs.items[index].name;
+    if (name.len == 0) return error.UnnamedOutput;
+    const argv = [_][]const u8{ "grim", "-o", name, shot.path };
+    try run(ctx, &argv);
+}
+
+/// Start grim and wait. A missing program or a nonzero status is `Screenshot`.
+pub fn runGrim(_: *anyopaque, argv: []const []const u8) !void {
+    if (@import("builtin").os.tag != .linux) return error.Screenshot;
+    if (argv.len != 4) return error.Screenshot;
+    const linux = std.os.linux;
+    var previous = std.mem.zeroes(linux.Sigaction);
+    var next = std.mem.zeroes(linux.Sigaction);
+    next.handler = .{ .handler = linux.SIG.DFL };
+    _ = linux.sigaction(linux.SIG.CHLD, &next, &previous);
+    const forked = linux.fork();
+    if (linux.errno(forked) != .SUCCESS) {
+        _ = linux.sigaction(linux.SIG.CHLD, &previous, null);
+        return error.Screenshot;
+    }
+    if (forked == 0) grimChild(argv);
+    var status: i32 = 0;
+    const waited = linux.waitpid(@intCast(forked), &status, 0);
+    _ = linux.sigaction(linux.SIG.CHLD, &previous, null);
+    if (linux.errno(waited) != .SUCCESS) return error.Screenshot;
+    const bits: u32 = @bitCast(status);
+    if (!linux.W.IFEXITED(bits) or linux.W.EXITSTATUS(bits) != 0) return error.Screenshot;
+}
+
+fn grimChild(argv: []const []const u8) noreturn {
+    const linux = std.os.linux;
+    var args: [4][512]u8 = undefined;
+    var ptrs: [4:null]?[*:0]const u8 = undefined;
+    for (argv, 0..) |arg, index| {
+        if (arg.len == 0 or arg.len >= args[index].len) linux.exit(127);
+        @memcpy(args[index][0..arg.len], arg);
+        args[index][arg.len] = 0;
+        ptrs[index] = args[index][0..arg.len :0];
+    }
+    var env_buf: [1 << 16]u8 = undefined;
+    var envp: [256]?[*:0]const u8 = undefined;
+    const env_len = readEnviron(&env_buf);
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < env_len and count + 1 < envp.len) {
+        const end = std.mem.indexOfScalarPos(u8, env_buf[0..env_len], at, 0) orelse env_len;
+        if (end == env_len or end == at) break;
+        envp[count] = @ptrCast(env_buf[at..end :0].ptr);
+        count += 1;
+        at = end + 1;
+    }
+    envp[count] = null;
+    const env = envp[0..count :null];
+    if (std.mem.indexOfScalar(u8, argv[0], '/') != null) {
+        _ = linux.execve(ptrs[0].?, &ptrs, env.ptr);
+    } else if (pathOf(env_buf[0..env_len])) |dirs| {
+        var start: usize = 0;
+        var full: [1024]u8 = undefined;
+        while (start <= dirs.len) {
+            const end = std.mem.findScalarPos(u8, dirs, start, ':') orelse dirs.len;
+            const dir = dirs[start..end];
+            if (dir.len != 0 and dir.len + 1 + argv[0].len < full.len) {
+                @memcpy(full[0..dir.len], dir);
+                full[dir.len] = '/';
+                @memcpy(full[dir.len + 1 .. dir.len + 1 + argv[0].len], argv[0]);
+                full[dir.len + 1 + argv[0].len] = 0;
+                _ = linux.execve(full[0 .. dir.len + 1 + argv[0].len :0], &ptrs, env.ptr);
+            }
+            if (end == dirs.len) break;
+            start = end + 1;
+        }
+    }
+    _ = linux.execve("/usr/bin/grim", &ptrs, env.ptr);
+    _ = linux.execve("/bin/grim", &ptrs, env.ptr);
+    linux.exit(127);
+}
+
+fn readEnviron(buf: []u8) usize {
+    const linux = std.os.linux;
+    const opened = linux.open("/proc/self/environ", .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) return 0;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = linux.read(fd, buf[got..].ptr, buf.len - got);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        got += n;
+    }
+    if (got == buf.len) return 0;
+    return got;
+}
+
+fn pathOf(env: []const u8) ?[]const u8 {
+    var at: usize = 0;
+    while (at < env.len) {
+        const end = std.mem.indexOfScalarPos(u8, env, at, 0) orelse env.len;
+        const entry = env[at..end];
+        if (std.mem.startsWith(u8, entry, "PATH=")) return entry["PATH=".len..];
+        if (end == env.len) break;
+        at = end + 1;
+    }
+    return null;
+}
+
 pub fn runStartup(gpa: std.mem.Allocator, cmd: Startup, writer: *std.Io.Writer) !void {
     const path = try startupStoreFromEnv(gpa);
     defer gpa.free(path);
@@ -6733,4 +6851,91 @@ test "bind set replaces one key and undo leaves the file" {
     const reset_bytes = try readStore(store);
     defer std.testing.allocator.free(reset_bytes);
     try std.testing.expectEqualStrings(default_binds, reset_bytes);
+}
+
+const ShotLog = struct {
+    gpa: std.mem.Allocator,
+    calls: usize = 0,
+    fail: bool = false,
+    args: [4][]u8 = .{ &.{}, &.{}, &.{}, &.{} },
+    count: usize = 0,
+
+    fn deinit(self: *ShotLog) void {
+        for (self.args[0..self.count]) |arg| self.gpa.free(arg);
+    }
+
+    fn onShot(ctx: *anyopaque, argv: []const []const u8) anyerror!void {
+        const self: *ShotLog = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.fail) return error.Screenshot;
+        for (self.args[0..self.count]) |arg| self.gpa.free(arg);
+        self.count = 0;
+        if (argv.len != 4) return error.Screenshot;
+        for (argv, 0..) |arg, index| {
+            self.args[index] = try self.gpa.dupe(u8, arg);
+            self.count += 1;
+        }
+    }
+};
+
+test "a screenshot runs grim for the output name and undo does not" {
+    const cli = @import("cli.zig");
+    var buf: [160]u8 = undefined;
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session screenshot --output 2 --file \"\"", &buf));
+    try std.testing.expectError(error.MissingFlag, cli.parseLine("session screenshot --output 2", &buf));
+    try std.testing.expectError(error.MissingFlag, cli.parseLine("session screenshot --file /tmp/river-panels-shot.png", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session screenshot --output no --file /tmp/river-panels-shot.png", &buf));
+    try std.testing.expectError(error.BadCommand, cli.parseLine("session screenshot", &buf));
+    const spaced = try cli.parseLine("session screenshot --file \"/tmp/river panels.png\" --output 1", &buf);
+    try std.testing.expectEqual(@as(OutputId, 1), spaced.screenshot.output);
+    try std.testing.expectEqualStrings("/tmp/river panels.png", spaced.screenshot.path);
+
+    const shot = try cli.parseLine("session screenshot --output 2 --file /tmp/river-panels-shot.png", &buf);
+    try std.testing.expectEqual(@as(OutputId, 2), shot.screenshot.output);
+    try std.testing.expectEqualStrings("/tmp/river-panels-shot.png", shot.screenshot.path);
+
+    var session = try fresh();
+    defer session.deinit();
+    _ = std.os.linux.unlink("/tmp/river-panels-shot.png");
+    try session.noteOutput(1, 800, 600);
+    try session.noteOutput(2, 1280, 720);
+    try session.noteOutputName(1, "eDP-1");
+    try session.noteOutputName(2, "DP-1");
+    try session.noteOutput(3, 640, 480);
+    var log = ShotLog{ .gpa = std.testing.allocator };
+    defer log.deinit();
+
+    const depth = session.undoDepth();
+    try takeScreenshot(&session, shot.screenshot, &log, ShotLog.onShot);
+    try std.testing.expectEqual(depth, session.undoDepth());
+    try std.testing.expectEqual(@as(usize, 1), log.calls);
+    try std.testing.expectEqualStrings("grim", log.args[0]);
+    try std.testing.expectEqualStrings("-o", log.args[1]);
+    try std.testing.expectEqualStrings("DP-1", log.args[2]);
+    try std.testing.expectEqualStrings("/tmp/river-panels-shot.png", log.args[3]);
+    try std.testing.expect(session.share_output == null);
+    try std.testing.expect(fileMissing("/tmp/river-panels-shot.png"));
+
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.undo);
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    try std.testing.expectEqual(@as(usize, 1), log.calls);
+    try std.testing.expectEqual(depth, session.undoDepth());
+
+    try std.testing.expectError(error.UnknownOutput, takeScreenshot(&session, .{ .output = 9, .path = "/tmp/river-panels-shot.png" }, &log, ShotLog.onShot));
+    try std.testing.expectEqual(@as(usize, 1), log.calls);
+    try std.testing.expectError(error.UnnamedOutput, takeScreenshot(&session, .{ .output = 3, .path = "/tmp/river-panels-shot.png" }, &log, ShotLog.onShot));
+    try std.testing.expectEqual(@as(usize, 1), log.calls);
+    try std.testing.expectError(error.BadFlag, takeScreenshot(&session, .{ .output = 2, .path = "" }, &log, ShotLog.onShot));
+    try std.testing.expectEqual(@as(usize, 1), log.calls);
+
+    session.locked = true;
+    try std.testing.expectError(error.Locked, takeScreenshot(&session, shot.screenshot, &log, ShotLog.onShot));
+    try std.testing.expectEqual(@as(usize, 1), log.calls);
+    session.locked = false;
+
+    log.fail = true;
+    try std.testing.expectError(error.Screenshot, takeScreenshot(&session, shot.screenshot, &log, ShotLog.onShot));
+    try std.testing.expectEqual(@as(usize, 2), log.calls);
+    try std.testing.expect(fileMissing("/tmp/river-panels-shot.png"));
 }
