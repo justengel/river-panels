@@ -3862,6 +3862,160 @@ pub fn layoutStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/layout", .{root});
 }
 
+/// One startup command. This is not an undo step, and `layout clear` does not touch it.
+pub const Startup = union(enum) {
+    /// The rest of the command line, already trimmed.
+    add: []const u8,
+    list,
+    /// 1-based index.
+    remove: u32,
+};
+
+/// `$XDG_CONFIG_HOME/river-panels/startup`, or `$HOME/.config/river-panels/startup`.
+pub fn startupStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/startup", .{root});
+}
+
+/// Apply one startup command to the owner file. A missing file is an empty list.
+pub fn applyStartup(gpa: std.mem.Allocator, path: []const u8, cmd: Startup, writer: *std.Io.Writer) !void {
+    switch (cmd) {
+        .add => |raw| {
+            const command = std.mem.trim(u8, raw, " \t\r");
+            if (command.len == 0 or std.mem.indexOfAny(u8, command, "\r\n") != null) return error.BadFlag;
+            const lines = try readStartupLines(gpa, path);
+            defer freeStartupLines(gpa, lines);
+            var next: std.ArrayList([]const u8) = .empty;
+            defer next.deinit(gpa);
+            try next.appendSlice(gpa, lines);
+            try next.append(gpa, command);
+            try writeStartupLines(gpa, path, next.items);
+        },
+        .remove => |index| {
+            const lines = try readStartupLines(gpa, path);
+            defer freeStartupLines(gpa, lines);
+            if (index == 0 or @as(usize, index) > lines.len) return error.BadIndex;
+            var next: std.ArrayList([]const u8) = .empty;
+            defer next.deinit(gpa);
+            for (lines, 1..) |line, at| {
+                if (at == @as(usize, index)) continue;
+                try next.append(gpa, line);
+            }
+            try writeStartupLines(gpa, path, next.items);
+        },
+        .list => {
+            const lines = try readStartupLines(gpa, path);
+            defer freeStartupLines(gpa, lines);
+            for (lines, 1..) |line, index| try writer.print("{d} {s}\n", .{ index, line });
+        },
+    }
+}
+
+pub fn runStartup(gpa: std.mem.Allocator, cmd: Startup, writer: *std.Io.Writer) !void {
+    const path = try startupStoreFromEnv(gpa);
+    defer gpa.free(path);
+    try applyStartup(gpa, path, cmd, writer);
+}
+
+/// Start each saved command. `spawn` is called in file order. A failure does not stop the rest.
+/// A missing file starts nothing.
+pub fn launchStartup(gpa: std.mem.Allocator, path: []const u8, ctx: *anyopaque, spawn: *const fn (*anyopaque, []const u8) anyerror!void) void {
+    const lines = readStartupLines(gpa, path) catch return;
+    defer freeStartupLines(gpa, lines);
+    for (lines) |line| spawn(ctx, line) catch {};
+}
+
+/// Start one command in its own process and do not wait for it.
+pub fn spawnStartupLine(_: *anyopaque, line: []const u8) anyerror!void {
+    if (@import("builtin").os.tag != .linux) return error.Spawn;
+    if (line.len == 0 or line.len >= 4096) return error.Spawn;
+    var cmd: [4096]u8 = undefined;
+    @memcpy(cmd[0..line.len], line);
+    cmd[line.len] = 0;
+    const linux = std.os.linux;
+    var act = std.mem.zeroes(linux.Sigaction);
+    act.handler = .{ .handler = linux.SIG.IGN };
+    act.flags = linux.SA.NOCLDWAIT;
+    _ = linux.sigaction(linux.SIG.CHLD, &act, null);
+    const forked = linux.fork();
+    if (linux.errno(forked) != .SUCCESS) return error.Spawn;
+    if (forked != 0) return;
+    var storage: [1 << 17]u8 = undefined;
+    var envp: [512]?[*:0]const u8 = undefined;
+    const opened = linux.open("/proc/self/environ", .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) linux.exit(127);
+    const fd: linux.fd_t = @intCast(opened);
+    var got: usize = 0;
+    while (got < storage.len) {
+        const n = linux.read(fd, storage[got..].ptr, storage.len - got);
+        if (linux.errno(n) != .SUCCESS) {
+            _ = linux.close(fd);
+            linux.exit(127);
+        }
+        if (n == 0) break;
+        got += n;
+    }
+    _ = linux.close(fd);
+    if (got == storage.len) linux.exit(127);
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < got) {
+        if (count + 1 >= envp.len) linux.exit(127);
+        const end = std.mem.indexOfScalarPos(u8, storage[0..got], at, 0) orelse got;
+        if (end == got or end == at) break;
+        envp[count] = @ptrCast(storage[at..end :0].ptr);
+        count += 1;
+        at = end + 1;
+    }
+    envp[count] = null;
+    const argv = [_:null]?[*:0]const u8{
+        "/bin/sh",
+        "-c",
+        cmd[0..line.len :0],
+    };
+    _ = linux.execve("/bin/sh", &argv, envp[0..count :null].ptr);
+    linux.exit(127);
+}
+
+fn readStartupLines(gpa: std.mem.Allocator, path: []const u8) ![][]u8 {
+    const bytes = readWhole(gpa, path) catch |err| switch (err) {
+        error.MissingImage => return try gpa.alloc([]u8, 0),
+        else => |left| return left,
+    };
+    defer gpa.free(bytes);
+    var lines: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (lines.items) |line| gpa.free(line);
+        lines.deinit(gpa);
+    }
+    var start: usize = 0;
+    while (start < bytes.len) {
+        const end = std.mem.findScalarPos(u8, bytes, start, '\n') orelse bytes.len;
+        const line = std.mem.trim(u8, bytes[start..end], " \t\r");
+        start = if (end < bytes.len) end + 1 else bytes.len;
+        if (line.len == 0) continue;
+        try lines.append(gpa, try gpa.dupe(u8, line));
+    }
+    return try lines.toOwnedSlice(gpa);
+}
+
+fn freeStartupLines(gpa: std.mem.Allocator, lines: [][]u8) void {
+    for (lines) |line| gpa.free(line);
+    gpa.free(lines);
+}
+
+fn writeStartupLines(gpa: std.mem.Allocator, path: []const u8, lines: []const []const u8) !void {
+    try mkdirParents(path);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    for (lines) |line| {
+        try bytes.appendSlice(gpa, line);
+        try bytes.append(gpa, '\n');
+    }
+    try writePrivate(path, bytes.items);
+}
+
 fn layoutPersists(cmd: Command) bool {
     return switch (cmd) {
         .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace => true,
@@ -5973,4 +6127,109 @@ test "a layout file restores the desk after a restart" {
     try broken.apply(.{ .new_window = .{ .title = "Terminal" } });
     try std.testing.expectEqual(@as(usize, 1), paneTotal(&broken));
     try std.testing.expectEqual(broken.findTitle("Firefox").?, broken.nodes.items[broken.at(broken.findTitle("Terminal").?).?.pane.?].?.pane.bars[edgeSlot(.top)].items[0]);
+}
+
+const StartupRec = struct {
+    gpa: std.mem.Allocator,
+    lines: std.ArrayList([]u8) = .empty,
+
+    fn run(ctx: *anyopaque, line: []const u8) anyerror!void {
+        const self: *StartupRec = @ptrCast(@alignCast(ctx));
+        const copy = try self.gpa.dupe(u8, line);
+        self.lines.append(self.gpa, copy) catch |err| {
+            self.gpa.free(copy);
+            return err;
+        };
+        if (self.lines.items.len == 1) return error.Spawn;
+    }
+
+    fn deinit(self: *StartupRec) void {
+        for (self.lines.items) |line| self.gpa.free(line);
+        self.lines.deinit(self.gpa);
+    }
+};
+
+test "a startup list is started in order and layout clear leaves it" {
+    const cli = @import("cli.zig");
+    const store = "/tmp/river-panels-startup/startup";
+    const layout_store = "/tmp/river-panels-startup/layout";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink(layout_store);
+
+    if (startupStoreFromEnv(std.testing.allocator)) |path| {
+        defer std.testing.allocator.free(path);
+        try std.testing.expect(std.mem.endsWith(u8, path, "/river-panels/startup"));
+    } else |_| {}
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("firefox", (try cli.parseLine("session startup --add firefox", &buf)).startup.add);
+    try std.testing.expectEqualStrings("foot --title Terminal", (try cli.parseLine("session startup --add foot --title Terminal", &buf)).startup.add);
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session startup --add", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session startup --add   ", &buf));
+    try std.testing.expect((try cli.parseLine("session startup --list", &buf)).startup == .list);
+    try std.testing.expectEqual(@as(u32, 2), (try cli.parseLine("session startup --remove 2", &buf)).startup.remove);
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session startup --remove 0", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session startup --remove no", &buf));
+    try std.testing.expectError(error.BadCommand, cli.parseLine("session startup", &buf));
+
+    var empty: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer empty.deinit();
+    try applyStartup(std.testing.allocator, store, .list, &empty.writer);
+    try std.testing.expectEqualStrings("", empty.written());
+    try std.testing.expect(fileMissing(store));
+
+    var ignored: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ignored.deinit();
+    try applyStartup(std.testing.allocator, store, .{ .add = "firefox" }, &ignored.writer);
+    try applyStartup(std.testing.allocator, store, .{ .add = "foot --title Terminal" }, &ignored.writer);
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(store));
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expectEqualStrings("firefox\nfoot --title Terminal\n", filed);
+
+    var listed: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer listed.deinit();
+    try applyStartup(std.testing.allocator, store, .list, &listed.writer);
+    try std.testing.expectEqualStrings("1 firefox\n2 foot --title Terminal\n", listed.written());
+
+    var rec = StartupRec{ .gpa = std.testing.allocator };
+    defer rec.deinit();
+    launchStartup(std.testing.allocator, store, &rec, StartupRec.run);
+    try std.testing.expectEqual(@as(usize, 2), rec.lines.items.len);
+    try std.testing.expectEqualStrings("firefox", rec.lines.items[0]);
+    try std.testing.expectEqualStrings("foot --title Terminal", rec.lines.items[1]);
+
+    var session = try fresh();
+    defer session.deinit();
+    try session.loadLayout(layout_store);
+    try session.noteOutput(1, 800, 600);
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    const depth = session.undoDepth();
+    try applyStartup(std.testing.allocator, store, .{ .add = "extra" }, &ignored.writer);
+    try std.testing.expectEqual(depth, session.undoDepth());
+    const kept = try readStore(store);
+    defer std.testing.allocator.free(kept);
+    try session.apply(.undo);
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    const after_undo = try readStore(store);
+    defer std.testing.allocator.free(after_undo);
+    try std.testing.expectEqualStrings(kept, after_undo);
+
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.clear_layout);
+    try std.testing.expect(fileMissing(layout_store));
+    try std.testing.expect(session.findTitle("Firefox") != null);
+    const after_clear = try readStore(store);
+    defer std.testing.allocator.free(after_clear);
+    try std.testing.expectEqualStrings(kept, after_clear);
+
+    try std.testing.expectError(error.BadIndex, applyStartup(std.testing.allocator, store, .{ .remove = 9 }, &ignored.writer));
+    const still = try readStore(store);
+    defer std.testing.allocator.free(still);
+    try std.testing.expectEqualStrings(kept, still);
+    try applyStartup(std.testing.allocator, store, .{ .remove = 1 }, &ignored.writer);
+    var after_remove: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer after_remove.deinit();
+    try applyStartup(std.testing.allocator, store, .list, &after_remove.writer);
+    try std.testing.expectEqualStrings("1 foot --title Terminal\n2 extra\n", after_remove.written());
 }

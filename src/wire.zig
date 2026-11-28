@@ -1532,6 +1532,21 @@ pub const Conn = struct {
                 defer self.gpa.free(reply);
                 try writeAll(fd, reply);
             },
+            .startup => |cmd| {
+                var allocating: std.Io.Writer.Allocating = .init(self.gpa);
+                defer allocating.deinit();
+                layout.runStartup(self.gpa, cmd, &allocating.writer) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                if (cmd == .list) {
+                    try writeAll(fd, allocating.written());
+                } else {
+                    try writeAll(fd, "ok\n");
+                }
+            },
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(self.gpa);
                 defer allocating.deinit();
@@ -2747,6 +2762,11 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
 
     var buf: [4096]u8 = undefined;
     var polls: [34]linux.pollfd = undefined;
+    if (layout.startupStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        var ignored: u8 = 0;
+        layout.launchStartup(gpa, stored, &ignored, layout.spawnStartupLine);
+    } else |_| {}
     while (true) {
         polls[0] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
         var nfds: usize = 1;

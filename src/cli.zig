@@ -29,6 +29,8 @@ pub const Action = union(enum) {
     theme_background: layout.BackgroundRequest,
     /// Offer one whole output. Not saved and not an undo step.
     share: Share,
+    /// Commands started with the session. Not an undo step.
+    startup: layout.Startup,
 };
 
 pub const Invocation = struct {
@@ -41,6 +43,11 @@ pub const Invocation = struct {
 };
 
 pub fn parseLine(line: []const u8, buf: []u8) error{ BadCommand, MissingFlag, BadFlag }!Action {
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    if (startupAdd(trimmed)) |command| {
+        if (command.len == 0 or std.mem.indexOfAny(u8, command, "\r\n") != null) return error.BadFlag;
+        return .{ .startup = .{ .add = command } };
+    }
     var tokens: [24][]const u8 = undefined;
     const n = try tokenize(std.mem.trim(u8, line, " \t\r"), buf, &tokens);
     if (n == 0) return error.BadCommand;
@@ -106,6 +113,20 @@ pub fn runShare(session: *layout.Session, cmd: Share, gpa: std.mem.Allocator) ![
         .stop => try session.shareStop(),
     }
     return gpa.dupe(u8, "ok\n");
+}
+
+/// The remainder after `session startup --add`, or null when the line is a different command.
+fn startupAdd(line: []const u8) ?[]const u8 {
+    const words = [_][]const u8{ "session", "startup", "--add" };
+    var i: usize = 0;
+    for (words) |word| {
+        while (i < line.len and line[i] == ' ') i += 1;
+        if (!std.mem.startsWith(u8, line[i..], word)) return null;
+        i += word.len;
+        if (i < line.len and line[i] != ' ') return null;
+    }
+    while (i < line.len and line[i] == ' ') i += 1;
+    return line[i..];
 }
 
 fn tokenize(text: []const u8, buf: []u8, out: *[24][]const u8) error{BadCommand}!usize {
@@ -341,6 +362,21 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
                 return .{ .share = .{ .window = name } };
             }
             return error.MissingFlag;
+        }
+        if (eql(toks[1], "startup")) {
+            if (toks.len < 3) return error.BadCommand;
+            if (eql(toks[2], "--list")) {
+                if (toks.len != 3) return error.BadCommand;
+                return .{ .startup = .list };
+            }
+            if (eql(toks[2], "--remove")) {
+                if (toks.len < 4) return error.MissingFlag;
+                if (toks.len != 4) return error.BadCommand;
+                const index = try number(toks[3]);
+                if (index == 0) return error.BadFlag;
+                return .{ .startup = .{ .remove = index } };
+            }
+            return error.BadCommand;
         }
         return error.BadCommand;
     }
@@ -613,6 +649,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
             defer allocating.deinit();
             try grants.apply(session, screen, cmd, &allocating.writer, -1);
         },
+        .startup => {},
     }
 }
 

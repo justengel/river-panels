@@ -117,6 +117,16 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(init.io, text);
             return;
         },
+        .startup => |cmd| {
+            var allocating: std.Io.Writer.Allocating = .init(init.gpa);
+            defer allocating.deinit();
+            layout.runStartup(init.gpa, cmd, &allocating.writer) catch |err| {
+                try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            try std.Io.File.stdout().writeStreamingAll(init.io, allocating.written());
+            return;
+        },
         .list => |spec| {
             listing.workspaces = spec.workspaces;
             listing.outputs = spec.outputs;
@@ -178,6 +188,14 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
                 var allocating: std.Io.Writer.Allocating = .init(gpa);
                 defer allocating.deinit();
                 grants.apply(session, layout.default_output, cmd, &allocating.writer, -1) catch |err| {
+                    try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                    return err;
+                };
+            },
+            .startup => |cmd| {
+                var allocating: std.Io.Writer.Allocating = .init(gpa);
+                defer allocating.deinit();
+                layout.runStartup(gpa, cmd, &allocating.writer) catch |err| {
                     try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
                     return err;
                 };
@@ -343,6 +361,9 @@ fn writeUsage(io: std.Io) !void {
         \\undo
         \\layout save
         \\layout clear
+        \\session startup --add COMMAND
+        \\session startup --list
+        \\session startup --remove N
         \\
     );
 }
@@ -373,6 +394,7 @@ test "sample script keeps the pinned window and builds both workspaces" {
                 defer allocating.deinit();
                 try grants.apply(&session, layout.default_output, cmd, &allocating.writer, -1);
             },
+            .startup => {},
             .layout => |cmd| session.apply(cmd) catch |err| switch (err) {
                 error.Pinned => {
                     refused += 1;

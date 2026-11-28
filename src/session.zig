@@ -162,6 +162,9 @@ fn handle(
                 defer gpa.free(text);
                 try writer.writeAll(text);
             },
+            .startup => |cmd| layout.runStartup(gpa, cmd, writer) catch |err| {
+                try writer.print("{s}\n", .{@errorName(err)});
+            },
         }
     } else return error.BadFixture;
 }
