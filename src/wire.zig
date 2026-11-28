@@ -671,13 +671,10 @@ pub const Conn = struct {
 
     fn slotAt(self: *const Conn, point: ?Point) ?Hit {
         const at = point orelse return null;
+        const radius = self.adapter.session.theme.radius;
         for (self.bars.items) |*bar| {
             for (bar.slots.items) |tab| {
-                const right = tab.x + @as(i32, @intCast(tab.width));
-                const bottom = tab.y + @as(i32, @intCast(tab.height));
-                if (at.x < tab.x or at.y < tab.y) continue;
-                if (at.x >= right or at.y >= bottom) continue;
-                if (tab.name_len == 0) return null;
+                if (!insideSlot(tab, at, radius)) continue;
                 var hit = Hit{ .pane = bar.pane };
                 hit.name_len = tab.name_len;
                 @memcpy(hit.name[0..tab.name_len], tab.name[0..tab.name_len]);
@@ -1783,7 +1780,7 @@ pub const Conn = struct {
         const point = self.pointerGlobal() orelse return null;
         for (self.bars.items) |*bar| {
             for (bar.slots.items) |tab| {
-                if (!insideSlot(tab, point)) continue;
+                if (!insideSlot(tab, point, self.adapter.session.theme.radius)) continue;
                 return .{ .surface = bar.surface, .x = tab.x, .y = tab.y };
             }
         }
@@ -2493,20 +2490,50 @@ pub const Conn = struct {
         const created = try begin(&self.out, self.gpa, self.compositor, op_create_region);
         try putU32(&self.out, self.gpa, region);
         end(&self.out, created);
+        const radius = self.adapter.session.theme.radius;
         for (slot.slots.items) |tab| {
             if (tab.width == 0 or tab.height == 0) continue;
-            const add = try begin(&self.out, self.gpa, region, op_region_add);
-            try putI32(&self.out, self.gpa, tab.x - slot.x);
-            try putI32(&self.out, self.gpa, tab.y - slot.y);
-            try putI32(&self.out, self.gpa, @intCast(tab.width));
-            try putI32(&self.out, self.gpa, @intCast(tab.height));
-            end(&self.out, add);
+            try self.addPaintedRegion(region, tab.x - slot.x, tab.y - slot.y, tab.width, tab.height, radius);
         }
         const set = try begin(&self.out, self.gpa, slot.surface, op_set_input_region);
         try putU32(&self.out, self.gpa, region);
         end(&self.out, set);
         const drop = try begin(&self.out, self.gpa, region, 0);
         end(&self.out, drop);
+    }
+
+    fn addPaintedRegion(self: *Conn, region: u32, x: i32, y: i32, width: u32, height: u32, radius: u32) !void {
+        if (drawnRadius(width, height, radius) == 0) {
+            try self.addRegionRect(region, x, y, @intCast(width), @intCast(height));
+            return;
+        }
+        var row: u32 = 0;
+        while (row < height) {
+            var left: u32 = 0;
+            while (left < width and outsideCorner(left, row, width, height, radius)) left += 1;
+            if (left >= width) {
+                row += 1;
+                continue;
+            }
+            var right: u32 = left;
+            while (right < width and !outsideCorner(right, row, width, height, radius)) right += 1;
+            var end_row = row + 1;
+            while (end_row < height and sameSpan(left, right, end_row, width, height, radius)) end_row += 1;
+            const span: i32 = @intCast(right - left);
+            const tall: i32 = @intCast(end_row - row);
+            try self.addRegionRect(region, x + @as(i32, @intCast(left)), y + @as(i32, @intCast(row)), span, tall);
+            row = end_row;
+        }
+    }
+
+    fn addRegionRect(self: *Conn, region: u32, x: i32, y: i32, width: i32, height: i32) !void {
+        if (width <= 0 or height <= 0) return;
+        const add = try begin(&self.out, self.gpa, region, op_region_add);
+        try putI32(&self.out, self.gpa, x);
+        try putI32(&self.out, self.gpa, y);
+        try putI32(&self.out, self.gpa, width);
+        try putI32(&self.out, self.gpa, height);
+        end(&self.out, add);
     }
 
     fn destroyObject(self: *Conn, id: u32) !void {
@@ -2964,7 +2991,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
     const pixels = try gpa.alloc(u32, count);
     @memset(pixels, theme.bar);
     for (spec.slots.items) |slot| {
-        const under = if (hover) |point| insideSlot(slot, point) else false;
+        const under = if (hover) |point| insideSlot(slot, point, theme.radius) else false;
         const color: u32 = if (slot.selected) theme.selected else if (under) hoverInk(theme) else theme.unselected;
         const local_x = slot.x - spec.x;
         const local_y = slot.y - spec.y;
@@ -3221,13 +3248,28 @@ fn hoverInk(theme: layout.Theme) u32 {
     return theme.hover orelse theme.unselected;
 }
 
-fn insideSlot(tab: Slot, point: Point) bool {
-    if (tab.name_len == 0) return false;
+fn sameSpan(left: u32, right: u32, row: u32, width: u32, height: u32, radius: u32) bool {
+    var x: u32 = 0;
+    while (x < left) : (x += 1) {
+        if (!outsideCorner(x, row, width, height, radius)) return false;
+    }
+    x = left;
+    while (x < right) : (x += 1) {
+        if (outsideCorner(x, row, width, height, radius)) return false;
+    }
+    if (right < width and !outsideCorner(right, row, width, height, radius)) return false;
+    return true;
+}
+
+fn insideSlot(tab: Slot, point: Point, radius: u32) bool {
+    if (tab.name_len == 0 or tab.width == 0 or tab.height == 0) return false;
     const right = tab.x + @as(i32, @intCast(tab.width));
     const bottom = tab.y + @as(i32, @intCast(tab.height));
     if (point.x < tab.x or point.y < tab.y) return false;
     if (point.x >= right or point.y >= bottom) return false;
-    return true;
+    const local_x: u32 = @intCast(point.x - tab.x);
+    const local_y: u32 = @intCast(point.y - tab.y);
+    return !outsideCorner(local_x, local_y, tab.width, tab.height, radius);
 }
 
 fn sameHover(left: ?HoverAt, right: ?HoverAt) bool {
@@ -4956,6 +4998,102 @@ test "the pointer hit region is the tab slots" {
     try std.testing.expect(!cursorShapes(&conn, 19));
     try std.testing.expect(!cursorShapes(&conn, 27));
     try std.testing.expect(!cursorShapes(&conn, 31));
+}
+
+test "a painted slot keeps the default arrow and the pointer" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    const shape_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 6);
+    try putString(&bytes, std.testing.allocator, "wp_cursor_shape_manager_v1");
+    try putU32(&bytes, std.testing.allocator, 1);
+    end(&bytes, shape_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    var buf: [256]u8 = undefined;
+    const curved = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00 --gap 10 --radius 8", &buf);
+    switch (curved) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    // Gap 10 splits 800px into 395, 10, 395. Radius 8 leaves (0, 0) as the bar.
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(8, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(20, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(425, 14).?);
+    try std.testing.expect(regionHits(&conn, shell.surface, 8, 0));
+    try std.testing.expect(regionHits(&conn, shell.surface, 20, 14));
+    try std.testing.expect(regionHits(&conn, shell.surface, 425, 14));
+    try std.testing.expect(!regionHits(&conn, shell.surface, 0, 0));
+    try std.testing.expect(!regionHits(&conn, shell.surface, 400, 8));
+    try std.testing.expect(!regionHas(&conn, shell.surface, 0, 0, 800, 28));
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const terminal = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(terminal).?);
+    try std.testing.expectEqual(@as(usize, 0), shapeCount(&conn, shape_default));
+
+    // The corner is not a slot. The press does not focus, and the arrow is not set.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 0, 0);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), shapeCount(&conn, shape_default));
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+
+    // Entering the painted slot sets the default arrow, not a resize cursor.
+    bytes.clearRetainingCapacity();
+    try pointerLeave(&bytes, pointer, shell.surface);
+    try pointerEnter(&bytes, pointer, shell.surface, 20, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(sawShape(&conn, shape_default, 1));
+    try std.testing.expectEqual(@as(usize, 0), shapeCount(&conn, 19));
+    try std.testing.expectEqual(@as(usize, 0), shapeCount(&conn, 27));
+    try std.testing.expectEqual(@as(usize, 0), shapeCount(&conn, 31));
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+
+    // The gap and the other corner miss, so focus stays. The other painted slot focuses.
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 400, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try pointerMotion(&bytes, pointer, 0, 0);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 425, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
 }
 
 test "dragging a tab onto another bar tabs the windows" {
@@ -7341,6 +7479,82 @@ fn cursorShapes(conn: *const Conn, shape: u32) bool {
         if (item.view.opcode == 1 and item.view.body.len == 8) {
             const value = std.mem.readInt(u32, item.view.body[4..8], .little);
             if (value == shape and value <= 36) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn latestRegion(conn: *const Conn, surface: u32) u32 {
+    var region: u32 = 0;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == surface and item.view.opcode == op_set_input_region and item.view.body.len >= 4) {
+            region = std.mem.readInt(u32, item.view.body[0..4], .little);
+        }
+        index = item.next;
+    }
+    return region;
+}
+
+fn regionHits(conn: *const Conn, surface: u32, x: i32, y: i32) bool {
+    const region = latestRegion(conn, surface);
+    if (region == 0) return false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == region and item.view.opcode == op_region_add and item.view.body.len >= 16) {
+            const rx = std.mem.readInt(i32, item.view.body[0..4], .little);
+            const ry = std.mem.readInt(i32, item.view.body[4..8], .little);
+            const rw = std.mem.readInt(i32, item.view.body[8..12], .little);
+            const rh = std.mem.readInt(i32, item.view.body[12..16], .little);
+            if (rw > 0 and rh > 0 and x >= rx and y >= ry and x < rx + rw and y < ry + rh) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn regionHas(conn: *const Conn, surface: u32, x: i32, y: i32, width: i32, height: i32) bool {
+    const region = latestRegion(conn, surface);
+    if (region == 0) return false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == region and item.view.opcode == op_region_add and item.view.body.len >= 16) {
+            const rx = std.mem.readInt(i32, item.view.body[0..4], .little);
+            const ry = std.mem.readInt(i32, item.view.body[4..8], .little);
+            const rw = std.mem.readInt(i32, item.view.body[8..12], .little);
+            const rh = std.mem.readInt(i32, item.view.body[12..16], .little);
+            if (rx == x and ry == y and rw == width and rh == height) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn shapeCount(conn: *const Conn, shape: u32) usize {
+    const device = conn.cursor_device;
+    if (device == 0) return 0;
+    var count: usize = 0;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == device and item.view.opcode == op_set_shape and item.view.body.len >= 8) {
+            const value = std.mem.readInt(u32, item.view.body[4..8], .little);
+            if (value == shape) count += 1;
+        }
+        index = item.next;
+    }
+    return count;
+}
+
+fn sawShape(conn: *const Conn, shape: u32, serial: u32) bool {
+    const device = conn.cursor_device;
+    if (device == 0) return false;
+    var index: usize = 0;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == device and item.view.opcode == op_set_shape and item.view.body.len >= 8) {
+            const sent = std.mem.readInt(u32, item.view.body[0..4], .little);
+            const value = std.mem.readInt(u32, item.view.body[4..8], .little);
+            if (sent == serial and value == shape) return true;
         }
         index = item.next;
     }
