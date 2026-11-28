@@ -7186,3 +7186,37 @@ test "idle lock waits on an injected clock and undo leaves it" {
     defer std.testing.allocator.free(off);
     try std.testing.expectEqualStrings("0\n", off);
 }
+
+test "an empty pane is not a window and is not saved" {
+    const store = "/tmp/river-panels-drop/layout";
+    _ = std.os.linux.unlink(store);
+    var session = try fresh();
+    defer session.deinit();
+    try session.loadLayout(store);
+    try session.noteOutput(1, 800, 600);
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    const windows = session.windows.items.len;
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try std.testing.expectEqual(windows, session.windows.items.len);
+    try session.apply(.save_layout);
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "drop here") == null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "Firefox") != null);
+
+    const output = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+    var open = try session.arrange(output, std.testing.allocator);
+    defer open.deinit();
+    const pane = session.workspaces.items[session.focused_workspace].focused_pane.?;
+    const empty = open.frame(pane).?;
+    try std.testing.expectEqual(@as(usize, 0), empty.tabs.len);
+    try std.testing.expect(empty.content.width > 0 and empty.content.height > 0);
+
+    session.paneMut(pane).collapsed = true;
+    var closed = try session.arrange(output, std.testing.allocator);
+    defer closed.deinit();
+    const collapsed = closed.frame(pane).?;
+    try std.testing.expectEqual(@as(usize, 0), collapsed.tabs.len);
+    try std.testing.expectEqual(@as(u32, 0), collapsed.content.width);
+    try std.testing.expectEqual(@as(u32, 0), collapsed.content.height);
+}

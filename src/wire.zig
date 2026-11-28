@@ -116,6 +116,14 @@ const BarSpec = struct {
     slots: std.ArrayList(Slot) = .empty,
     output: u32 = 0,
 };
+const ContentSpec = struct {
+    pane: u32 = 0,
+    output: u32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+};
 const Cover = struct {
     output: u32,
     surface: u32,
@@ -146,6 +154,20 @@ const Bar = struct {
     node: u32,
     pixels: []u32,
     slots: std.ArrayList(Slot) = .empty,
+    placed: bool = false,
+    seen: bool = false,
+};
+const Drop = struct {
+    pane: u32,
+    output: u32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    surface: u32,
+    shell: u32,
+    node: u32,
+    pixels: []u32,
     placed: bool = false,
     seen: bool = false,
 };
@@ -322,6 +344,7 @@ pub const Conn = struct {
     compositor: u32 = 0,
     shm: u32 = 0,
     bars: std.ArrayList(Bar) = .empty,
+    drops: std.ArrayList(Drop) = .empty,
     covers: std.ArrayList(Cover) = .empty,
     grips: std.ArrayList(Grip) = .empty,
     desk: ?Desk = null,
@@ -341,6 +364,8 @@ pub const Conn = struct {
             self.gpa.free(bar.pixels);
         }
         self.bars.deinit(self.gpa);
+        for (self.drops.items) |drop| self.gpa.free(drop.pixels);
+        self.drops.deinit(self.gpa);
         for (self.covers.items) |cover| self.gpa.free(cover.pixels);
         self.covers.deinit(self.gpa);
         for (self.grips.items) |grip| self.gpa.free(grip.pixels);
@@ -1853,12 +1878,12 @@ pub const Conn = struct {
         }
     }
 
-    fn loadSpecs(self: *Conn, specs: *std.ArrayList(BarSpec)) !void {
+    fn loadSpecs(self: *Conn, specs: *std.ArrayList(BarSpec), contents: *std.ArrayList(ContentSpec)) !void {
         if (self.adapter.session.outputLen() == 0) {
             const output = self.adapter.output orelse return;
             const text = try chrome.writeShell(&self.adapter.session, output, self.adapter.origin_x, self.adapter.origin_y, self.gpa);
             defer self.gpa.free(text);
-            try parseBars(self.gpa, text, specs);
+            try parseBars(self.gpa, text, specs, contents);
         } else {
             var index: usize = 0;
             while (index < self.adapter.session.outputLen()) : (index += 1) {
@@ -1866,8 +1891,10 @@ pub const Conn = struct {
                 const text = try chrome.writeOutputShell(&self.adapter.session, info.id, self.gpa);
                 defer self.gpa.free(text);
                 const before = specs.items.len;
-                try parseBars(self.gpa, text, specs);
+                const before_content = contents.items.len;
+                try parseBars(self.gpa, text, specs, contents);
                 for (specs.items[before..]) |*spec| spec.output = info.id;
+                for (contents.items[before_content..]) |*content| content.output = info.id;
             }
         }
         self.stampIds(specs);
@@ -1914,7 +1941,9 @@ pub const Conn = struct {
             for (specs.items) |*spec| spec.slots.deinit(self.gpa);
             specs.deinit(self.gpa);
         }
-        try self.loadSpecs(&specs);
+        var ignored: std.ArrayList(ContentSpec) = .empty;
+        defer ignored.deinit(self.gpa);
+        try self.loadSpecs(&specs, &ignored);
         for (specs.items) |*spec| {
             if (spec.width == 0 or spec.height == 0) continue;
             const slot = self.existingBar(spec) orelse continue;
@@ -1937,7 +1966,9 @@ pub const Conn = struct {
             for (specs.items) |*spec| spec.slots.deinit(self.gpa);
             specs.deinit(self.gpa);
         }
-        try self.loadSpecs(&specs);
+        var contents: std.ArrayList(ContentSpec) = .empty;
+        defer contents.deinit(self.gpa);
+        try self.loadSpecs(&specs, &contents);
         for (self.bars.items) |*bar| bar.seen = false;
         // River's reorder hash is the sequence of node pointers. A shell created
         // just after another is destroyed can reuse that allocation, and if it
@@ -2005,9 +2036,147 @@ pub const Conn = struct {
             end(&self.out, raised);
         }
         try self.paintDesk();
+        try self.paintDrops(specs.items, contents.items);
         try self.paintGrant();
         try self.raiseList();
         try self.paintCovers();
+    }
+
+    fn paintDrops(self: *Conn, specs: []const BarSpec, contents: []const ContentSpec) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        for (self.drops.items) |*drop| drop.seen = false;
+        for (contents) |content| {
+            if (content.width == 0 or content.height == 0) continue;
+            if (!paneEmpty(specs, content.pane, content.output)) continue;
+            const drop = self.dropFor(&content) catch continue;
+            const moved = drop.x != content.x or drop.y != content.y or !drop.placed;
+            drop.x = content.x;
+            drop.y = content.y;
+            drop.seen = true;
+            if (moved) {
+                const at = begin(&self.out, self.gpa, drop.node, op_set_position) catch continue;
+                putI32(&self.out, self.gpa, content.x) catch continue;
+                putI32(&self.out, self.gpa, content.y) catch continue;
+                end(&self.out, at);
+                drop.placed = true;
+            }
+            const painted = paintDropLabel(self.gpa, content.width, content.height, self.adapter.session.theme, self.activeFace()) catch continue;
+            const same = drop.width == content.width and drop.height == content.height and std.mem.eql(u32, drop.pixels, painted);
+            if (same) {
+                self.gpa.free(painted);
+                continue;
+            }
+            self.commitDrop(drop, content.width, content.height, painted) catch {
+                self.gpa.free(painted);
+                continue;
+            };
+        }
+        var index: usize = 0;
+        while (index < self.drops.items.len) {
+            if (self.drops.items[index].seen) {
+                index += 1;
+                continue;
+            }
+            const gone = self.drops.items[index];
+            self.destroyObject(gone.node) catch {};
+            self.destroyObject(gone.shell) catch {};
+            self.destroyObject(gone.surface) catch {};
+            self.gpa.free(gone.pixels);
+            _ = self.drops.orderedRemove(index);
+        }
+        for (self.drops.items) |drop| {
+            const raised = begin(&self.out, self.gpa, drop.node, op_place_top) catch continue;
+            end(&self.out, raised);
+        }
+    }
+
+    fn dropFor(self: *Conn, content: *const ContentSpec) !*Drop {
+        for (self.drops.items) |*drop| {
+            if (drop.output == content.output and drop.pane == content.pane) return drop;
+        }
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        const region = self.allocId();
+        const made = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, made);
+        const set = try begin(&self.out, self.gpa, surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, set);
+        const clear = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, clear);
+        try self.drops.append(self.gpa, .{
+            .pane = content.pane,
+            .output = content.output,
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        });
+        return &self.drops.items[self.drops.items.len - 1];
+    }
+
+    fn commitDrop(self: *Conn, drop: *Drop, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-drop", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, drop.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, drop.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const synced = try begin(&self.out, self.gpa, drop.shell, op_shell_sync);
+        end(&self.out, synced);
+        const committed = try begin(&self.out, self.gpa, drop.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(drop.pixels);
+        drop.pixels = painted;
+        drop.width = width;
+        drop.height = height;
     }
 
     fn paintCovers(self: *Conn) !void {
@@ -3096,7 +3265,33 @@ fn writeWithFd(socket: linux.fd_t, bytes: []const u8, file: i32) !void {
     if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.Socket;
 }
 
-fn parseBars(gpa: std.mem.Allocator, text: []const u8, specs: *std.ArrayList(BarSpec)) !void {
+fn paneEmpty(specs: []const BarSpec, pane: u32, output: u32) bool {
+    var saw = false;
+    for (specs) |spec| {
+        if (spec.pane != pane or spec.output != output) continue;
+        saw = true;
+        if (spec.slots.items.len != 0) return false;
+    }
+    return saw;
+}
+
+fn paintDropLabel(gpa: std.mem.Allocator, width: u32, height: u32, theme: layout.Theme, face: ?*const layout.Face) ![]u32 {
+    const count = try std.math.mul(u32, width, height);
+    const pixels = try gpa.alloc(u32, count);
+    @memset(pixels, 0);
+    const word = "drop here";
+    const box = glyphBox(theme.label_size);
+    if (box.w == 0 or box.h == 0 or word.len == 0) return pixels;
+    const step = box.w + 1;
+    const word_w = @as(u32, @intCast(word.len - 1)) * step + box.w;
+    const word_h = box.h;
+    const x: i32 = if (word_w >= width) 0 else @intCast((width - word_w) / 2);
+    const y: i32 = if (word_h >= height) 0 else @intCast((height - word_h) / 2);
+    try paintWord(gpa, pixels, width, height, word, x, y, theme.glyph, box, face);
+    return pixels;
+}
+
+fn parseBars(gpa: std.mem.Allocator, text: []const u8, specs: *std.ArrayList(BarSpec), contents: *std.ArrayList(ContentSpec)) !void {
     var cursor: usize = 0;
     while (cursor < text.len) {
         const end_at = std.mem.findScalarPos(u8, text, cursor, '\n') orelse text.len;
@@ -3131,6 +3326,14 @@ fn parseBars(gpa: std.mem.Allocator, text: []const u8, specs: *std.ArrayList(Bar
             const title = std.mem.trim(u8, rest, " ");
             slot.name_len = copyWord(title, &slot.name);
             try specs.items[specs.items.len - 1].slots.append(gpa, slot);
+        } else if (std.mem.eql(u8, word, "content")) {
+            try contents.append(gpa, .{
+                .pane = try idOf(nextToken(&rest)),
+                .x = try signed(nextToken(&rest)),
+                .y = try signed(nextToken(&rest)),
+                .width = try idOf(nextToken(&rest)),
+                .height = try idOf(nextToken(&rest)),
+            });
         }
     }
 }
@@ -8364,6 +8567,64 @@ test "pointer and keyboard activity reset the idle lock" {
     try std.testing.expect(sawSeat(conn.out.items[mark..], op_clear_focus, 0));
     try std.testing.expect(!sawWindowFocus(conn.out.items[mark..]));
     try std.testing.expect(lockCover(&conn, 800) != null);
+}
+
+test "an empty pane paints drop here and a window clears it" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), conn.drops.items.len);
+    try std.testing.expectEqual(@as(usize, 0), bufferCount(&conn, 800, 572, 800 * 4));
+
+    try conn.adapter.apply(.{ .split = .{ .toward = .right } });
+    try conn.adapter.apply(.{ .set_theme = .{ .glyph = 0xFF0000FF, .glyph_selected = 0xFFFFFF00 } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    try std.testing.expectEqual(@as(usize, 1), conn.drops.items.len);
+    const drop = &conn.drops.items[0];
+    try std.testing.expectEqual(@as(u32, 400), drop.width);
+    try std.testing.expectEqual(@as(u32, 572), drop.height);
+    try std.testing.expect(positioned(&conn, drop.node, 400, 28));
+    try std.testing.expectEqual(@as(u32, 0), drop.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), drop.pixels[282 * drop.width + 173]);
+    try std.testing.expectEqual(@as(u32, 0), drop.pixels[282 * drop.width + 172]);
+    for (drop.pixels) |pixel| try std.testing.expect(pixel != 0xFFFFFF00);
+
+    const shell = try chrome.writeShell(&conn.adapter.session, conn.adapter.output.?, 0, 0, std.testing.allocator);
+    defer std.testing.allocator.free(shell);
+    try std.testing.expect(std.mem.indexOf(u8, shell, "drop here") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shell, "tab 2") == null);
+
+    const before = conn.adapter.session.windows.items.len;
+    try conn.adapter.apply(.{ .new_window = .{ .title = "Terminal 2" } });
+    try std.testing.expectEqual(before + 1, conn.adapter.session.windows.items.len);
+    bytes.clearRetainingCapacity();
+    const filled = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, filled);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), conn.drops.items.len);
+
+    try conn.adapter.apply(.undo);
+    const pane = conn.adapter.session.workspaces.items[conn.adapter.session.focused_workspace].focused_pane.?;
+    if (conn.adapter.session.nodes.items[pane]) |*node| node.pane.collapsed = true;
+    bytes.clearRetainingCapacity();
+    const quiet = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, quiet);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), conn.drops.items.len);
 }
 
 fn sentBinding(conn: *const Conn, from: usize, keysym: u32, modifiers: u32) bool {
