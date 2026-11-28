@@ -706,6 +706,12 @@ pub const Session = struct {
     /// Characters typed on the lock cover. Not the undo stack and not the file.
     lock_entry: [256]u8 = @splat(0),
     lock_len: usize = 0,
+    /// Quiet seconds before the desk locks. Zero leaves idle lock off.
+    idle_seconds: u32 = 0,
+    /// Monotonic seconds supplied by the caller. Tests move this instead of sleeping.
+    idle_now: i64 = 0,
+    /// Last pointer, keyboard, or unlock, on that same clock.
+    idle_mark: ?i64 = null,
     /// The output offered to a portal. Not saved and not an undo step.
     share_output: ?OutputId = null,
     undo_stack: std.ArrayList(Snapshot) = .empty,
@@ -1192,7 +1198,10 @@ pub const Session = struct {
                     self.clearLockEntry();
                     return;
                 };
-                if (passphraseMatches(hash, phrase)) self.locked = false;
+                if (passphraseMatches(hash, phrase)) {
+                    self.locked = false;
+                    self.idle_mark = self.idle_now;
+                }
                 self.clearLockEntry();
             },
             0x20...0x7e => {
@@ -1207,6 +1216,42 @@ pub const Session = struct {
     fn clearLockEntry(self: *Session) void {
         @memset(self.lock_entry[0..self.lock_len], 0);
         self.lock_len = 0;
+    }
+
+    /// Move the idle clock to `now` without counting this call as pointer or keyboard activity.
+    pub fn setIdleClock(self: *Session, now: i64) void {
+        self.idle_now = now;
+        if (self.idle_mark == null) {
+            self.idle_mark = now;
+            return;
+        }
+        if (self.locked or self.idle_seconds == 0 or self.pass_hash == null) return;
+        const elapsed = now - self.idle_mark.?;
+        if (elapsed < @as(i64, self.idle_seconds)) return;
+        self.cmdLock() catch return;
+    }
+
+    /// Stamp the clock before dispatching a wakeup, so activity uses this instant.
+    pub fn rememberIdle(self: *Session, now: i64) void {
+        self.idle_now = now;
+        if (self.idle_mark == null) self.idle_mark = now;
+    }
+
+    /// Pointer or keyboard activity. The idle timer starts again from the current clock.
+    pub fn noteActivity(self: *Session) void {
+        self.idle_mark = self.idle_now;
+    }
+
+    /// Milliseconds until the next idle lock, or -1 when the timer is not running.
+    pub fn idlePollTimeout(self: *const Session) i32 {
+        if (self.locked or self.idle_seconds == 0 or self.pass_hash == null) return -1;
+        const mark = self.idle_mark orelse return -1;
+        const elapsed = self.idle_now - mark;
+        if (elapsed < 0) return -1;
+        if (elapsed >= @as(i64, self.idle_seconds)) return 0;
+        const left: u32 = self.idle_seconds - @as(u32, @intCast(elapsed));
+        const ms = std.math.mul(u32, left, 1000) catch return std.math.maxInt(i32);
+        return std.math.cast(i32, ms) orelse std.math.maxInt(i32);
     }
 
     /// Remember where the passphrase hash lives and load it. A missing file
@@ -1248,6 +1293,7 @@ pub const Session = struct {
         const hash = self.pass_hash orelse return error.NoPassphrase;
         if (!passphraseMatches(hash, phrase)) return error.BadPassword;
         self.locked = false;
+        self.idle_mark = self.idle_now;
         self.clearLockEntry();
     }
 
@@ -4022,6 +4068,44 @@ pub fn bindsStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
     const root = try configRootFromEnv(gpa);
     defer gpa.free(root);
     return std.fmt.allocPrint(gpa, "{s}/binds", .{root});
+}
+
+/// `$XDG_CONFIG_HOME/river-panels/idle`, or `$HOME/.config/river-panels/idle`.
+pub fn idleStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/idle", .{root});
+}
+
+pub const IdleCommand = union(enum) {
+    seconds: u32,
+    show,
+};
+
+/// A missing or unreadable file keeps the current delay. The default is 0.
+pub fn loadIdle(session: *Session, path: []const u8) void {
+    const bytes = readWhole(session.gpa, path) catch return;
+    defer session.gpa.free(bytes);
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    const seconds = std.fmt.parseInt(u32, trimmed, 10) catch return;
+    session.idle_seconds = seconds;
+}
+
+pub fn applyIdle(session: *Session, path: []const u8, cmd: IdleCommand, writer: *std.Io.Writer) !void {
+    switch (cmd) {
+        .show => try writer.print("{d}\n", .{session.idle_seconds}),
+        .seconds => |seconds| {
+            try saveIdle(path, seconds);
+            session.idle_seconds = seconds;
+        },
+    }
+}
+
+fn saveIdle(path: []const u8, seconds: u32) !void {
+    try mkdirParents(path);
+    var buf: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}\n", .{seconds}) catch return error.BadFlag;
+    try writePrivate(path, text);
 }
 
 /// A missing file or a file that is not four binds leaves the current keys.
@@ -6983,4 +7067,122 @@ test "a screenshot runs grim for the output name and undo does not" {
     try std.testing.expectError(error.Screenshot, takeScreenshot(&session, shot.screenshot, &log, ShotLog.onShot));
     try std.testing.expectEqual(@as(usize, 2), log.calls);
     try std.testing.expect(fileMissing("/tmp/river-panels-shot.png"));
+}
+
+test "idle lock waits on an injected clock and undo leaves it" {
+    const cli = @import("cli.zig");
+    const store = "/tmp/river-panels-idle/idle";
+    const lock_store = "/tmp/river-panels-idle/lock";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink(lock_store);
+
+    if (idleStoreFromEnv(std.testing.allocator)) |path| {
+        defer std.testing.allocator.free(path);
+        try std.testing.expect(std.mem.endsWith(u8, path, "/river-panels/idle"));
+    } else |_| {}
+
+    var buf: [80]u8 = undefined;
+    const set = try cli.parseLine("session idle --seconds 30", &buf);
+    try std.testing.expectEqual(@as(u32, 30), set.idle.seconds);
+    const zero = try cli.parseLine("session idle --seconds 0", &buf);
+    try std.testing.expectEqual(@as(u32, 0), zero.idle.seconds);
+    const shown = try cli.parseLine("session idle --show", &buf);
+    try std.testing.expect(shown.idle == .show);
+    try std.testing.expectError(error.MissingFlag, cli.parseLine("session idle --seconds", &buf));
+    try std.testing.expectError(error.BadCommand, cli.parseLine("session idle", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session idle --seconds -1", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("session idle --seconds 1 --show", &buf));
+
+    var session = try fresh();
+    defer session.deinit();
+    var empty: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer empty.deinit();
+    try applyIdle(&session, store, .show, &empty.writer);
+    try std.testing.expectEqualStrings("0\n", empty.written());
+    try std.testing.expect(fileMissing(store));
+    try std.testing.expectEqual(@as(i32, -1), session.idlePollTimeout());
+
+    const depth = session.undoDepth();
+    try applyIdle(&session, store, .{ .seconds = 30 }, &empty.writer);
+    try std.testing.expectEqual(depth, session.undoDepth());
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(store));
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expectEqualStrings("30\n", filed);
+
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try applyIdle(&session, store, .show, &text.writer);
+    try std.testing.expectEqualStrings("30\n", text.written());
+
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.undo);
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    const after_undo = try readStore(store);
+    defer std.testing.allocator.free(after_undo);
+    try std.testing.expectEqualStrings("30\n", after_undo);
+    text.clearRetainingCapacity();
+    try applyIdle(&session, store, .show, &text.writer);
+    try std.testing.expectEqualStrings("30\n", text.written());
+
+    var restored = try fresh();
+    defer restored.deinit();
+    loadIdle(&restored, store);
+    text.clearRetainingCapacity();
+    try applyIdle(&restored, store, .show, &text.writer);
+    try std.testing.expectEqualStrings("30\n", text.written());
+
+    try writeBytes("/tmp/river-panels-idle-bad", "nope\n");
+    loadIdle(&restored, "/tmp/river-panels-idle-bad");
+    text.clearRetainingCapacity();
+    try applyIdle(&restored, store, .show, &text.writer);
+    try std.testing.expectEqualStrings("30\n", text.written());
+
+    var quiet = try fresh();
+    defer quiet.deinit();
+    try quiet.loadLock(lock_store);
+    try applyIdle(&quiet, store, .{ .seconds = 10 }, &text.writer);
+    quiet.setIdleClock(1000);
+    quiet.setIdleClock(2000);
+    try std.testing.expect(!quiet.isLocked());
+    try std.testing.expectEqual(@as(i32, -1), quiet.idlePollTimeout());
+
+    var armed = try fresh();
+    defer armed.deinit();
+    try armed.loadLock(lock_store);
+    try armed.apply(.{ .set_passphrase = "river-panels-secret" });
+    try applyIdle(&armed, store, .{ .seconds = 10 }, &text.writer);
+    armed.setIdleClock(3000);
+    try std.testing.expectEqual(@as(i32, 10000), armed.idlePollTimeout());
+    armed.setIdleClock(3009);
+    try std.testing.expect(!armed.isLocked());
+    try std.testing.expectEqual(@as(i32, 1000), armed.idlePollTimeout());
+    armed.noteActivity();
+    armed.setIdleClock(3018);
+    try std.testing.expect(!armed.isLocked());
+    armed.setIdleClock(3019);
+    try std.testing.expect(armed.isLocked());
+    try std.testing.expectEqual(@as(i32, -1), armed.idlePollTimeout());
+    armed.typeLock('a');
+    armed.setIdleClock(4000);
+    try std.testing.expect(armed.isLocked());
+    try std.testing.expectEqual(@as(usize, 1), armed.lockDots());
+
+    try armed.apply(.{ .unlock = "river-panels-secret" });
+    try std.testing.expect(!armed.isLocked());
+    try std.testing.expectEqual(@as(usize, 0), armed.lockDots());
+    armed.setIdleClock(4009);
+    try std.testing.expect(!armed.isLocked());
+    armed.setIdleClock(4010);
+    try std.testing.expect(armed.isLocked());
+
+    try armed.apply(.{ .unlock = "river-panels-secret" });
+    try applyIdle(&armed, store, .{ .seconds = 0 }, &text.writer);
+    armed.setIdleClock(5000);
+    armed.setIdleClock(9000);
+    try std.testing.expect(!armed.isLocked());
+    try std.testing.expectEqual(@as(i32, -1), armed.idlePollTimeout());
+    const off = try readStore(store);
+    defer std.testing.allocator.free(off);
+    try std.testing.expectEqualStrings("0\n", off);
 }

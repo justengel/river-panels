@@ -436,6 +436,7 @@ pub const Conn = struct {
     }
 
     fn onKeyboard(self: *Conn, opcode: u16, rest: *[]const u8) !void {
+        self.adapter.session.noteActivity();
         switch (opcode) {
             4 => {
                 if (rest.len < 8) return;
@@ -645,6 +646,7 @@ pub const Conn = struct {
     }
 
     fn onPointer(self: *Conn, opcode: u16, rest: *[]const u8) !void {
+        self.adapter.session.noteActivity();
         switch (opcode) {
             0 => {
                 self.pointer_serial = try takeU32(rest);
@@ -1487,6 +1489,7 @@ pub const Conn = struct {
 
     fn onKey(self: *Conn, object: u32, opcode: u16) !void {
         const slot = self.keyOf(object) orelse return;
+        self.adapter.session.noteActivity();
         switch (opcode) {
             0 => chrome.press(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
                 error.NoFocusedWindow, error.Unbound, error.Locked => {},
@@ -1610,6 +1613,27 @@ pub const Conn = struct {
                     return;
                 };
                 try writeAll(fd, "ok\n");
+            },
+            .idle => |cmd| {
+                const path = layout.idleStoreFromEnv(self.gpa) catch {
+                    try writeAll(fd, "bad\n");
+                    return;
+                };
+                defer self.gpa.free(path);
+                layout.loadIdle(&self.adapter.session, path);
+                var allocating: std.Io.Writer.Allocating = .init(self.gpa);
+                defer allocating.deinit();
+                layout.applyIdle(&self.adapter.session, path, cmd, &allocating.writer) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                if (cmd == .show) {
+                    try writeAll(fd, allocating.written());
+                } else {
+                    try writeAll(fd, "ok\n");
+                }
             },
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(self.gpa);
@@ -2802,6 +2826,12 @@ pub fn socketPath(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     return std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, display });
 }
 
+fn monotonicSeconds() ?i64 {
+    var ts: std.os.linux.timespec = undefined;
+    if (std.os.linux.errno(std.os.linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return null;
+    return ts.sec;
+}
+
 pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const u8) !void {
     const path = try socketPath(gpa, display, runtime);
     defer gpa.free(path);
@@ -2829,6 +2859,10 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
         defer gpa.free(stored);
         layout.loadBinds(&conn.adapter.session, stored);
     } else |_| {}
+    if (layout.idleStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        layout.loadIdle(&conn.adapter.session, stored);
+    } else |_| {}
     if (layout.layoutStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
         conn.adapter.session.loadLayout(stored) catch {};
@@ -2855,6 +2889,14 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
         layout.launchStartup(gpa, stored, &ignored, layout.spawnStartupLine);
     } else |_| {}
     while (true) {
+        if (monotonicSeconds()) |now| {
+            const was_locked = conn.adapter.session.isLocked();
+            conn.adapter.session.setIdleClock(now);
+            if (!was_locked and conn.adapter.session.isLocked() and conn.manager != 0) {
+                const at = try begin(&conn.out, conn.gpa, conn.manager, op_manage_dirty);
+                end(&conn.out, at);
+            }
+        }
         polls[0] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
         var nfds: usize = 1;
         if (listener) |control_fd| {
@@ -2872,10 +2914,12 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
             };
             nfds += 1;
         }
-        const polled = linux.poll(&polls, @intCast(nfds), -1);
+        const timeout = conn.adapter.session.idlePollTimeout();
+        const polled = linux.poll(&polls, @intCast(nfds), timeout);
         if (linux.errno(polled) != .SUCCESS) return error.Socket;
         if ((polls[0].revents & linux.POLL.HUP) != 0 and (polls[0].revents & linux.POLL.IN) == 0) return;
         if ((polls[0].revents & linux.POLL.IN) != 0) {
+            if (monotonicSeconds()) |now| conn.adapter.session.rememberIdle(now);
             const n = linux.read(fd, &buf, buf.len);
             if (linux.errno(n) != .SUCCESS) return error.Socket;
             if (n == 0) return;
@@ -8258,6 +8302,68 @@ test "a rebound key is sent to the seat and a release does not repeat it" {
     end(&bytes, release);
     try conn.push(bytes.items);
     try std.testing.expectEqual(firefox, conn.adapter.session.focusedId().?);
+}
+
+test "pointer and keyboard activity reset the idle lock" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    _ = std.os.linux.unlink("/tmp/river-panels-idle-wire/idle");
+    _ = std.os.linux.unlink("/tmp/river-panels-idle-wire/lock");
+    try conn.adapter.session.loadLock("/tmp/river-panels-idle-wire/lock");
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    try conn.adapter.apply(.{ .set_passphrase = "river-panels-secret" });
+    var ignored: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ignored.deinit();
+    try layout.applyIdle(&conn.adapter.session, "/tmp/river-panels-idle-wire/idle", .{ .seconds = 10 }, &ignored.writer);
+    conn.adapter.session.setIdleClock(1000);
+    conn.adapter.session.setIdleClock(1009);
+    try std.testing.expect(!conn.adapter.session.isLocked());
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 4, 4);
+    try conn.push(bytes.items);
+    conn.adapter.session.setIdleClock(1018);
+    try std.testing.expect(!conn.adapter.session.isLocked());
+    conn.adapter.session.setIdleClock(1019);
+    try std.testing.expect(conn.adapter.session.isLocked());
+
+    try conn.adapter.apply(.{ .unlock = "river-panels-secret" });
+    conn.adapter.session.setIdleClock(1028);
+    bytes.clearRetainingCapacity();
+    try keyboardKey(&bytes, conn.keyboard, 30, 1);
+    try conn.push(bytes.items);
+    conn.adapter.session.setIdleClock(1037);
+    try std.testing.expect(!conn.adapter.session.isLocked());
+    conn.adapter.session.setIdleClock(1038);
+    try std.testing.expect(conn.adapter.session.isLocked());
+
+    const mark = conn.out.items.len;
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, again);
+    const drawn = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, drawn);
+    try conn.push(bytes.items);
+    try std.testing.expect(sawSeat(conn.out.items[mark..], op_clear_focus, 0));
+    try std.testing.expect(!sawWindowFocus(conn.out.items[mark..]));
+    try std.testing.expect(lockCover(&conn, 800) != null);
 }
 
 fn sentBinding(conn: *const Conn, from: usize, keysym: u32, modifiers: u32) bool {

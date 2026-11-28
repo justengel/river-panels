@@ -152,6 +152,22 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(init.io, "ok\n");
             return;
         },
+        .idle => |cmd| {
+            const path = layout.idleStoreFromEnv(init.gpa) catch |err| {
+                try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            defer init.gpa.free(path);
+            layout.loadIdle(&session, path);
+            var allocating: std.Io.Writer.Allocating = .init(init.gpa);
+            defer allocating.deinit();
+            layout.applyIdle(&session, path, cmd, &allocating.writer) catch |err| {
+                try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            try std.Io.File.stdout().writeStreamingAll(init.io, allocating.written());
+            return;
+        },
         .list => |spec| {
             listing.workspaces = spec.workspaces;
             listing.outputs = spec.outputs;
@@ -242,6 +258,20 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
             .screenshot => |shot| {
                 var ignored: u8 = 0;
                 layout.takeScreenshot(session, shot, &ignored, layout.runGrim) catch |err| {
+                    try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                    return err;
+                };
+            },
+            .idle => |cmd| {
+                const path = layout.idleStoreFromEnv(gpa) catch |err| {
+                    try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                    return err;
+                };
+                defer gpa.free(path);
+                layout.loadIdle(session, path);
+                var allocating: std.Io.Writer.Allocating = .init(gpa);
+                defer allocating.deinit();
+                layout.applyIdle(session, path, cmd, &allocating.writer) catch |err| {
                     try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
                     return err;
                 };
@@ -412,6 +442,8 @@ fn writeUsage(io: std.Io) !void {
         \\session startup --list
         \\session startup --remove N
         \\session screenshot --output ID --file PATH
+        \\session idle --seconds N
+        \\session idle --show
         \\bind set --action panel-next|panel-previous|workspace-next|workspace-previous --key NAME [--mod1] [--shift] [--ctrl] [--logo]
         \\bind list
         \\bind reset
@@ -445,7 +477,7 @@ test "sample script keeps the pinned window and builds both workspaces" {
                 defer allocating.deinit();
                 try grants.apply(&session, layout.default_output, cmd, &allocating.writer, -1);
             },
-            .startup, .bind, .screenshot => {},
+            .startup, .bind, .screenshot, .idle => {},
             .layout => |cmd| session.apply(cmd) catch |err| switch (err) {
                 error.Pinned => {
                     refused += 1;

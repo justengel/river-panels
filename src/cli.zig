@@ -35,6 +35,8 @@ pub const Action = union(enum) {
     bind: layout.BindCommand,
     /// A still of one output. Not saved and not an undo step.
     screenshot: layout.Screenshot,
+    /// Quiet seconds before the desk locks. Not an undo step.
+    idle: layout.IdleCommand,
 };
 
 pub const Invocation = struct {
@@ -376,6 +378,17 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
                 .output = try number(try required(toks[2..], "output")),
                 .path = file,
             } };
+        }
+        if (eql(toks[1], "idle")) {
+            if (toks.len < 3) return error.BadCommand;
+            if (eql(toks[2], "--show")) {
+                if (toks.len != 3) return error.BadFlag;
+                return .{ .idle = .show };
+            }
+            if (!eql(toks[2], "--seconds")) return error.BadFlag;
+            if (toks.len < 4) return error.MissingFlag;
+            if (toks.len != 4) return error.BadFlag;
+            return .{ .idle = .{ .seconds = try number(toks[3]) } };
         }
         if (eql(toks[1], "startup")) {
             if (toks.len < 3) return error.BadCommand;
@@ -721,7 +734,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
             defer allocating.deinit();
             try grants.apply(session, screen, cmd, &allocating.writer, -1);
         },
-        .startup, .bind, .screenshot => {},
+        .startup, .bind, .screenshot, .idle => {},
     }
 }
 

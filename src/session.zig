@@ -54,6 +54,10 @@ fn loadSessionStores(session: *layout.Session, gpa: std.mem.Allocator) void {
         defer gpa.free(path);
         layout.loadBinds(session, path);
     } else |_| {}
+    if (layout.idleStoreFromEnv(gpa)) |path| {
+        defer gpa.free(path);
+        layout.loadIdle(session, path);
+    } else |_| {}
     if (layout.layoutStoreFromEnv(gpa)) |path| {
         defer gpa.free(path);
         session.loadLayout(path) catch {};
@@ -123,6 +127,7 @@ fn handle(
         const modifiers = try integer(u32, next(&rest));
         const phase = next(&rest);
         if (rest.len != 0) return error.BadFixture;
+        adapter.session.noteActivity();
         if (std.mem.eql(u8, phase, "press")) {
             if (adapter.session.isLocked()) {
                 adapter.session.typeLock(keysym);
@@ -188,6 +193,21 @@ fn handle(
                     return;
                 };
                 try writer.writeAll("ok\n");
+            },
+            .idle => |cmd| {
+                const path = layout.idleStoreFromEnv(gpa) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                    return;
+                };
+                defer gpa.free(path);
+                layout.loadIdle(&adapter.session, path);
+                var allocating: std.Io.Writer.Allocating = .init(gpa);
+                defer allocating.deinit();
+                layout.applyIdle(&adapter.session, path, cmd, &allocating.writer) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                    return;
+                };
+                try writer.writeAll(allocating.written());
             },
         }
     } else return error.BadFixture;
