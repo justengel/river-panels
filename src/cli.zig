@@ -473,6 +473,15 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
             .workspace = try number(try required(rest, "workspace")),
         } } };
     }
+    if (eql(verb, "icon")) {
+        try only(rest, &.{ "image", "name" });
+        const image = try required(rest, "image");
+        if (image.len == 0) return error.BadFlag;
+        return .{ .layout = .{ .set_icon_image = .{
+            .target = try targetOf(rest),
+            .path = if (eql(image, "none")) null else image,
+        } } };
+    }
     if (eql(verb, "float")) {
         try only(rest, &.{ "name", "x", "y", "width", "height" });
         const x = try flag(rest, "x");

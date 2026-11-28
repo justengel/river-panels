@@ -264,6 +264,11 @@ pub const Command = union(enum) {
         target: Target,
         icon: []const u8,
     },
+    /// PNG path for the icon label. Null clears it back to the small mark.
+    set_icon_image: struct {
+        target: Target,
+        path: ?[]const u8,
+    },
     split: struct {
         toward: SplitToward,
         ratio_bps: u16 = 5000,
@@ -478,6 +483,8 @@ const Window = struct {
     id: WindowId,
     title: []u8,
     icon: []u8,
+    /// PNG path painted when the pane's label mode is icon. Null keeps the small mark.
+    icon_image: ?[]u8 = null,
     /// River's app_id. Null when the window stands alone.
     app_id: ?[]u8 = null,
     pinned: bool,
@@ -592,6 +599,7 @@ const LayoutRow = struct {
     place: ?Rect = null,
     chrome: TabEdge = .top,
     maximize: bool = false,
+    icon: ?[]u8 = null,
     used: bool = false,
     placed: ?WindowId = null,
 };
@@ -609,7 +617,10 @@ const LayoutPlan = struct {
     rows: std.ArrayList(LayoutRow) = .empty,
 
     fn deinit(self: *LayoutPlan, gpa: std.mem.Allocator) void {
-        for (self.rows.items) |row| gpa.free(row.title);
+        for (self.rows.items) |row| {
+            gpa.free(row.title);
+            if (row.icon) |path| gpa.free(path);
+        }
         self.rows.deinit(gpa);
         self.nodes.deinit(gpa);
         self.desks.deinit(gpa);
@@ -631,6 +642,7 @@ const StoredRow = struct {
     place: ?Rect,
     chrome: TabEdge,
     maximize: bool,
+    icon: ?[]const u8 = null,
     title: []const u8,
     window: ?WindowId = null,
     plan_index: ?usize = null,
@@ -1232,6 +1244,18 @@ pub const Session = struct {
         return placed.rect;
     }
 
+    /// The PNG path for this title, when one is set. A missing title is null.
+    pub fn iconImagePath(self: *const Session, title: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        const focused = self.focusedWindow();
+        for (self.windows.items) |window| {
+            if (!std.mem.eql(u8, window.title, title)) continue;
+            if (focused != null and window.id == focused.?) return window.icon_image;
+            found = window.icon_image;
+        }
+        return found;
+    }
+
     pub fn windowTitle(self: *const Session, id: WindowId) ?[]const u8 {
         const window = self.at(id) orelse return null;
         return window.title;
@@ -1817,6 +1841,7 @@ pub const Session = struct {
             },
             .retitle => |spec| _ = try self.resolve(spec.target),
             .set_icon => |spec| _ = try self.resolve(spec.target),
+            .set_icon_image => |spec| _ = try self.resolve(spec.target),
             .split => |spec| {
                 if (spec.target) |target| {
                     const id = try self.resolve(target);
@@ -1904,6 +1929,7 @@ pub const Session = struct {
             .focus_workspace => |id| try self.cmdFocusWorkspace(id),
             .retitle => |spec| try self.cmdRetitle(try self.resolve(spec.target), spec.title),
             .set_icon => |spec| try self.cmdIcon(try self.resolve(spec.target), spec.icon),
+            .set_icon_image => |spec| try self.cmdIconImage(try self.resolve(spec.target), spec.path),
             .split => |spec| try self.cmdSplit(spec),
             .set_ratio => |spec| self.setRatio(try self.ratioNode(spec.node), spec.ratio_bps),
             .set_theme => |edit| {
@@ -2043,6 +2069,17 @@ pub const Session = struct {
         const old = window.icon;
         window.icon = copy;
         self.gpa.free(old);
+    }
+
+    fn cmdIconImage(self: *Session, id: WindowId, path: ?[]const u8) !void {
+        const copy = if (path) |file| blk: {
+            const picture = try readPng(self.gpa, file);
+            self.gpa.free(picture.pixels);
+            break :blk try self.gpa.dupe(u8, file);
+        } else null;
+        const window = self.atMut(id);
+        if (window.icon_image) |old| self.gpa.free(old);
+        window.icon_image = copy;
     }
 
     fn cmdSplit(self: *Session, spec: @FieldType(Command, "split")) !void {
@@ -2509,6 +2546,7 @@ pub const Session = struct {
         const window = self.windows.orderedRemove(index);
         self.gpa.free(window.title);
         self.gpa.free(window.icon);
+        if (window.icon_image) |path| self.gpa.free(path);
     }
 
     fn focusWindow(self: *Session, id: WindowId) void {
@@ -3123,12 +3161,15 @@ pub const Session = struct {
             errdefer self.gpa.free(title);
             const icon = try self.gpa.dupe(u8, window.icon);
             errdefer self.gpa.free(icon);
+            const icon_image: ?[]u8 = if (window.icon_image) |path| try self.gpa.dupe(u8, path) else null;
+            errdefer if (icon_image) |path| self.gpa.free(path);
             const app_copy: ?[]u8 = if (window.app_id) |app| try self.gpa.dupe(u8, app) else null;
             errdefer if (app_copy) |app| self.gpa.free(app);
             try windows.append(self.gpa, .{
                 .id = window.id,
                 .title = title,
                 .icon = icon,
+                .icon_image = icon_image,
                 .app_id = app_copy,
                 .pinned = window.pinned,
                 .collapsed = window.collapsed,
@@ -3270,6 +3311,7 @@ pub const Session = struct {
         for (list.items) |window| {
             self.gpa.free(window.title);
             self.gpa.free(window.icon);
+            if (window.icon_image) |path| self.gpa.free(path);
             if (window.app_id) |app| self.gpa.free(app);
         }
         list.deinit(self.gpa);
@@ -3586,6 +3628,14 @@ pub fn ratioAlong(axis: SplitAxis, bounds: Rect, x: i32, y: i32) u16 {
 }
 
 const png_signature = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+
+/// Read one PNG. A missing file is `MissingImage`. Anything else is `BadImage`.
+pub fn readPng(gpa: std.mem.Allocator, path: []const u8) !Wallpaper {
+    const bytes = try readWhole(gpa, path);
+    defer gpa.free(bytes);
+    if (bytes.len < png_signature.len or !std.mem.eql(u8, bytes[0..png_signature.len], &png_signature)) return error.BadImage;
+    return parsePng(gpa, bytes);
+}
 
 fn parsePicture(gpa: std.mem.Allocator, bytes: []const u8) !Wallpaper {
     if (bytes.len >= png_signature.len and std.mem.eql(u8, bytes[0..png_signature.len], &png_signature)) {
@@ -4018,7 +4068,7 @@ fn writeStartupLines(gpa: std.mem.Allocator, path: []const u8, lines: []const []
 
 fn layoutPersists(cmd: Command) bool {
     return switch (cmd) {
-        .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace => true,
+        .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .set_icon_image, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace => true,
         else => false,
     };
 }
@@ -4240,6 +4290,12 @@ fn placeSaved(self: *Session, id: WindowId, title: []const u8, parent: ?WindowId
     self.atMut(id).home = row.home;
     self.atMut(id).flyout = row.flyout;
     self.atMut(id).chrome_edge = row.chrome;
+    if (row.icon) |path| {
+        const copy = try self.gpa.dupe(u8, path);
+        const window = self.atMut(id);
+        if (window.icon_image) |old| self.gpa.free(old);
+        window.icon_image = copy;
+    }
     if (row.maximize) {
         const ws_index = self.workspaceIndex(self.at(id).?.workspace).?;
         self.workspaces.items[ws_index].maximized = id;
@@ -4368,6 +4424,7 @@ fn storedFromWindow(self: *const Session, window: Window, pane_key: u32, edge: T
         .place = window.place,
         .chrome = window.chrome_edge,
         .maximize = maximized,
+        .icon = window.icon_image,
         .title = window.title,
         .window = window.id,
         .plan_index = plan_index,
@@ -4399,6 +4456,7 @@ fn appendUnusedRows(self: *const Session, rows: *std.ArrayList(StoredRow), key_o
             .place = row.place,
             .chrome = row.chrome,
             .maximize = row.maximize,
+            .icon = row.icon,
             .title = row.title,
             .plan_index = index,
             .parent_plan = row.parent_row,
@@ -4448,7 +4506,14 @@ fn writeStoredRow(writer: *std.Io.Writer, row: StoredRow) !void {
     } else {
         try writer.writeAll("none ");
     }
-    try writer.print("{s} {d} title ", .{ @tagName(row.chrome), @intFromBool(row.maximize) });
+    try writer.print("{s} {d}", .{ @tagName(row.chrome), @intFromBool(row.maximize) });
+    if (row.icon) |path| {
+        try writer.writeAll(" icon ");
+        try writeLayoutTitle(writer, path);
+    } else {
+        try writer.writeAll(" icon none");
+    }
+    try writer.writeAll(" title ");
     try writeLayoutTitle(writer, row.title);
     try writer.writeByte('\n');
 }
@@ -4535,9 +4600,17 @@ fn parseLayoutRow(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !
     const at = std.mem.indexOf(u8, line, mark) orelse return error.BadImage;
     const title = line[at + mark.len ..];
     if (title.len == 0) return error.BadImage;
+    var head = line[0..at];
+    var icon_text: ?[]const u8 = null;
+    const icon_mark = " icon ";
+    if (std.mem.lastIndexOf(u8, head, icon_mark)) |icon_at| {
+        const path = head[icon_at + icon_mark.len ..];
+        head = head[0..icon_at];
+        if (path.len != 0 and !std.mem.eql(u8, path, "none")) icon_text = path;
+    }
     var tokens: [18][]const u8 = undefined;
     var n: usize = 0;
-    var parts = std.mem.tokenizeScalar(u8, line[0..at], ' ');
+    var parts = std.mem.tokenizeScalar(u8, head, ' ');
     while (parts.next()) |part| {
         if (n >= tokens.len) return error.BadImage;
         tokens[n] = part;
@@ -4563,10 +4636,13 @@ fn parseLayoutRow(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !
     const maximize = try parseBool01(tokens[cursor + 1]);
     const copy = try gpa.dupe(u8, title);
     errdefer gpa.free(copy);
+    const icon_copy: ?[]u8 = if (icon_text) |path| try gpa.dupe(u8, path) else null;
+    errdefer if (icon_copy) |path| gpa.free(path);
     const pane_key: u32 = if (std.mem.eql(u8, tokens[10], "none")) 0 else try parseKey(tokens[10]);
     const parent_row: ?usize = if (std.mem.eql(u8, tokens[11], "none")) null else try parseUsize(tokens[11]);
     try plan.rows.append(gpa, .{
         .title = copy,
+        .icon = icon_copy,
         .workspace = try parseU32(tokens[1]),
         .output = try parseOptionalU32(tokens[2]),
         .pinned = try parseBool01(tokens[3]),
@@ -6232,4 +6308,92 @@ test "a startup list is started in order and layout clear leaves it" {
     defer after_remove.deinit();
     try applyStartup(std.testing.allocator, store, .list, &after_remove.writer);
     try std.testing.expectEqualStrings("1 foot --title Terminal\n2 extra\n", after_remove.written());
+}
+
+test "a png icon is saved, restored, and undone" {
+    const cli = @import("cli.zig");
+    const store = "/tmp/river-panels-icon/layout";
+    _ = std.os.linux.unlink(store);
+    const picture = "examples/tiny-icon.png";
+
+    var buf: [128]u8 = undefined;
+    const focused = try cli.parseLine("panel icon --image examples/tiny-icon.png", &buf);
+    try std.testing.expectEqualStrings(picture, focused.layout.set_icon_image.path.?);
+    try std.testing.expect(focused.layout.set_icon_image.target == .focused);
+    const named = try cli.parseLine("panel icon --image examples/tiny-icon.png --name Firefox", &buf);
+    try std.testing.expectEqualStrings("Firefox", named.layout.set_icon_image.target.title);
+    const cleared = try cli.parseLine("panel icon --image none --name Firefox", &buf);
+    try std.testing.expect(cleared.layout.set_icon_image.path == null);
+    try std.testing.expectError(error.MissingFlag, cli.parseLine("panel icon", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("panel icon --image", &buf));
+
+    var session = try fresh();
+    defer session.deinit();
+    try session.loadLayout(store);
+    try session.noteOutput(1, 800, 600);
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const firefox = titled(&session, "Firefox");
+    const terminal = titled(&session, "Terminal");
+    try std.testing.expect(session.at(firefox).?.icon_image == null);
+    try std.testing.expectEqualStrings("Firefox", session.at(firefox).?.icon);
+
+    const before = session.undoDepth();
+    try std.testing.expectError(error.MissingImage, session.apply(.{ .set_icon_image = .{
+        .target = .{ .title = "Firefox" },
+        .path = "/tmp/river-panels-no-such-icon.png",
+    } }));
+    try writeBytes("/tmp/river-panels-bad-icon.png", "not a png");
+    try std.testing.expectError(error.BadImage, session.apply(.{ .set_icon_image = .{
+        .target = .{ .title = "Firefox" },
+        .path = "/tmp/river-panels-bad-icon.png",
+    } }));
+    try writeBytes("/tmp/river-panels-icon.ppm", "P6\n1 1\n255\n\xff\x00\x00");
+    try std.testing.expectError(error.BadImage, session.apply(.{ .set_icon_image = .{
+        .target = .{ .title = "Firefox" },
+        .path = "/tmp/river-panels-icon.ppm",
+    } }));
+    try std.testing.expectEqual(before, session.undoDepth());
+    try std.testing.expect(session.at(firefox).?.icon_image == null);
+
+    var line: [80]u8 = undefined;
+    const on_focused = try cli.parseLine("panel icon --image examples/tiny-icon.png", &line);
+    try session.apply(on_focused.layout);
+    try std.testing.expectEqualStrings(picture, session.at(terminal).?.icon_image.?);
+    try std.testing.expect(session.at(firefox).?.icon_image == null);
+
+    try session.apply(.{ .set_icon_image = .{ .target = .{ .title = "Firefox" }, .path = picture } });
+    try std.testing.expectEqualStrings(picture, session.at(firefox).?.icon_image.?);
+    try std.testing.expectEqualStrings("Firefox", session.at(firefox).?.icon);
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "icon examples/tiny-icon.png title Firefox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filed, "icon examples/tiny-icon.png title Terminal") != null);
+
+    try std.testing.expectError(error.MissingImage, session.apply(.{ .set_icon_image = .{
+        .target = .{ .title = "Firefox" },
+        .path = "/tmp/river-panels-no-such-icon.png",
+    } }));
+    try std.testing.expectError(error.BadImage, session.apply(.{ .set_icon_image = .{
+        .target = .{ .title = "Firefox" },
+        .path = "/tmp/river-panels-bad-icon.png",
+    } }));
+    try std.testing.expectEqualStrings(picture, session.at(firefox).?.icon_image.?);
+
+    var restored = try fresh();
+    defer restored.deinit();
+    try restored.loadLayout(store);
+    try restored.noteOutput(1, 800, 600);
+    try restored.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try restored.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try std.testing.expectEqualStrings(picture, restored.at(titled(&restored, "Firefox")).?.icon_image.?);
+    try std.testing.expectEqualStrings(picture, restored.at(titled(&restored, "Terminal")).?.icon_image.?);
+
+    const depth = session.undoDepth();
+    try session.apply(.{ .set_icon_image = .{ .target = .{ .title = "Firefox" }, .path = null } });
+    try std.testing.expect(session.at(firefox).?.icon_image == null);
+    try std.testing.expectEqualStrings(picture, session.at(terminal).?.icon_image.?);
+    try session.apply(.undo);
+    try std.testing.expectEqual(depth, session.undoDepth());
+    try std.testing.expectEqualStrings(picture, session.at(firefox).?.icon_image.?);
 }

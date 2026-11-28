@@ -328,6 +328,7 @@ fn writeUsage(io: std.Io) !void {
         \\panel restore
         \\panel focus --name NAME
         \\panel float [--name NAME] [--x N --y N --width N --height N]
+        \\panel icon --image PATH|none [--name NAME]
         \\panel move --workspace ID [--name NAME]
         \\panel move --pane focused [--name NAME]
         \\split --direction up|down|left|right

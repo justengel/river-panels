@@ -1814,7 +1814,7 @@ pub const Conn = struct {
             if (spec.width == 0 or spec.height == 0) continue;
             const slot = self.existingBar(spec) orelse continue;
             if (slot.surface != surface) continue;
-            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme, self.activeFace());
+            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme, self.activeFace(), &self.adapter.session);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
@@ -1858,7 +1858,7 @@ pub const Conn = struct {
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
             if (is_new) try born.append(self.gpa, slot.node);
-            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme, self.activeFace());
+            const painted = try paintSlots(self.gpa, spec, self.pointerGlobal(), self.adapter.session.theme, self.activeFace(), &self.adapter.session);
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
@@ -3010,7 +3010,7 @@ fn copyWord(word: []const u8, dest: []u8) u8 {
     return @intCast(len);
 }
 
-fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme: layout.Theme, face: ?*const layout.Face) ![]u32 {
+fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme: layout.Theme, face: ?*const layout.Face, session: *const layout.Session) ![]u32 {
     const count = try std.math.mul(u32, spec.width, spec.height);
     const pixels = try gpa.alloc(u32, count);
     @memset(pixels, theme.bar);
@@ -3021,7 +3021,21 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
         const local_y = slot.y - spec.y;
         fillRect(pixels, spec, local_x, local_y, slot.width, slot.height, color);
         if (std.mem.eql(u8, spec.label[0..spec.label_len], "icon")) {
-            fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
+            const title = slot.name[0..slot.name_len];
+            if (session.iconImagePath(title)) |path| {
+                if (layout.readPng(gpa, path)) |picture| {
+                    defer gpa.free(picture.pixels);
+                    if (theme.label_size == 0) {
+                        fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
+                    } else {
+                        paintIconPicture(pixels, spec, local_x, local_y, slot.width, slot.height, picture, theme.label_size);
+                    }
+                } else |_| {
+                    fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
+                }
+            } else {
+                fillRect(pixels, spec, local_x, local_y, 8, 8, color_icon);
+            }
         } else {
             const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
             try paintTitle(gpa, pixels, spec, slot, ink, theme, face);
@@ -3030,6 +3044,22 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
         coverCorners(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.bar);
     }
     return pixels;
+}
+
+fn paintIconPicture(pixels: []u32, spec: *const BarSpec, local_x: i32, local_y: i32, slot_w: u32, slot_h: u32, picture: layout.Wallpaper, side: u32) void {
+    if (side == 0 or picture.width == 0 or picture.height == 0) return;
+    const origin_x = local_x + glyphInset(slot_w, side);
+    const origin_y = local_y + glyphInset(slot_h, side);
+    var row: u32 = 0;
+    while (row < side) : (row += 1) {
+        var col: u32 = 0;
+        while (col < side) : (col += 1) {
+            const sx = (col * picture.width) / side;
+            const sy = (row * picture.height) / side;
+            if (sx >= picture.width or sy >= picture.height) continue;
+            stamp(pixels, spec, origin_x + @as(i32, @intCast(col)), origin_y + @as(i32, @intCast(row)), picture.pixels[sy * picture.width + sx]);
+        }
+    }
 }
 
 fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme, face: ?*const layout.Face) !void {
@@ -7894,4 +7924,47 @@ test "share-pick prints the offered output name" {
     try std.testing.expectEqualStrings("20 DP-1\n", back);
 
     try std.testing.expectError(error.Socket, sharePick(std.testing.allocator, "/tmp/river-panels-share-absent"));
+}
+
+test "an icon label scales a png into a label-size square" {
+    var session = try layout.Session.init(std.testing.allocator);
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .change_label_mode = .icon });
+
+    var spec = BarSpec{ .width = 800, .height = 28 };
+    defer spec.slots.deinit(std.testing.allocator);
+    spec.label_len = copyWord("icon", &spec.label);
+    try spec.slots.append(std.testing.allocator, .{
+        .x = 0,
+        .y = 0,
+        .width = 800,
+        .height = 28,
+        .selected = true,
+    });
+    spec.slots.items[0].name_len = copyWord("Firefox", &spec.slots.items[0].name);
+
+    const plain = try paintSlots(std.testing.allocator, &spec, null, session.theme, null, &session);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqual(color_icon, plain[0]);
+
+    try session.apply(.{ .set_icon_image = .{ .target = .focused, .path = "examples/tiny-icon.png" } });
+    const painted = try paintSlots(std.testing.allocator, &spec, null, session.theme, null, &session);
+    defer std.testing.allocator.free(painted);
+    const side = session.theme.label_size;
+    const origin_x: u32 = (800 - side) / 2;
+    const origin_y: u32 = (28 - side) / 2;
+    try std.testing.expectEqual(@as(u32, 7), side);
+    try std.testing.expectEqual(@as(u32, 396), origin_x);
+    try std.testing.expectEqual(@as(u32, 10), origin_y);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8000), painted[origin_y * 800 + origin_x]);
+    try std.testing.expectEqual(@as(u32, 0xFF0080FF), painted[origin_y * 800 + origin_x + 4]);
+    try std.testing.expectEqual(session.theme.selected, painted[origin_y * 800 + origin_x - 1]);
+    try std.testing.expectEqual(session.theme.selected, painted[0]);
+
+    try session.apply(.{ .set_icon_image = .{ .target = .focused, .path = null } });
+    const cleared = try paintSlots(std.testing.allocator, &spec, null, session.theme, null, &session);
+    defer std.testing.allocator.free(cleared);
+    try std.testing.expectEqual(color_icon, cleared[0]);
+    try std.testing.expectEqual(session.theme.selected, cleared[origin_y * 800 + origin_x]);
 }
