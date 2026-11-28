@@ -31,6 +31,8 @@ pub const Action = union(enum) {
     share: Share,
     /// Commands started with the session. Not an undo step.
     startup: layout.Startup,
+    /// Replace, show, or restore the four session keys. Not an undo step.
+    bind: layout.BindCommand,
 };
 
 pub const Invocation = struct {
@@ -417,6 +419,7 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         }
         return error.BadCommand;
     }
+    if (eql(toks[0], "bind")) return parseBind(toks);
     if (!eql(toks[0], "panel") or toks.len < 2) return error.BadCommand;
     const verb = toks[1];
     const rest = toks[2..];
@@ -640,6 +643,54 @@ fn intOf(comptime T: type, text: []const u8) error{BadFlag}!T {
     return std.fmt.parseInt(T, text, 10) catch error.BadFlag;
 }
 
+fn parseBind(toks: []const []const u8) !Action {
+    if (toks.len < 2) return error.BadCommand;
+    if (eql(toks[1], "list")) {
+        if (toks.len != 2) return error.BadCommand;
+        return .{ .bind = .list };
+    }
+    if (eql(toks[1], "reset")) {
+        if (toks.len != 2) return error.BadCommand;
+        return .{ .bind = .reset };
+    }
+    if (!eql(toks[1], "set")) return error.BadCommand;
+    var action: ?layout.BindAction = null;
+    var key: ?u32 = null;
+    var modifiers: u32 = 0;
+    var index: usize = 2;
+    while (index < toks.len) : (index += 1) {
+        const tok = toks[index];
+        if (eql(tok, "--shift")) {
+            if (modifiers & 1 != 0) return error.BadFlag;
+            modifiers |= 1;
+        } else if (eql(tok, "--ctrl")) {
+            if (modifiers & 4 != 0) return error.BadFlag;
+            modifiers |= 4;
+        } else if (eql(tok, "--mod1")) {
+            if (modifiers & 8 != 0) return error.BadFlag;
+            modifiers |= 8;
+        } else if (eql(tok, "--logo")) {
+            if (modifiers & 64 != 0) return error.BadFlag;
+            modifiers |= 64;
+        } else if (eql(tok, "--action")) {
+            if (action != null) return error.BadFlag;
+            index += 1;
+            if (index >= toks.len) return error.BadFlag;
+            action = layout.bindActionOf(toks[index]) orelse return error.BadFlag;
+        } else if (eql(tok, "--key")) {
+            if (key != null) return error.BadFlag;
+            index += 1;
+            if (index >= toks.len) return error.BadFlag;
+            key = layout.keysymOf(toks[index]) orelse return error.BadFlag;
+        } else return error.BadFlag;
+    }
+    return .{ .bind = .{ .set = .{
+        .action = action orelse return error.MissingFlag,
+        .keysym = key orelse return error.MissingFlag,
+        .modifiers = modifiers,
+    } } };
+}
+
 const screen = layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
 
 fn applyLine(session: *layout.Session, line: []const u8) !void {
@@ -658,7 +709,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
             defer allocating.deinit();
             try grants.apply(session, screen, cmd, &allocating.writer, -1);
         },
-        .startup => {},
+        .startup, .bind => {},
     }
 }
 

@@ -50,6 +50,10 @@ fn loadSessionStores(session: *layout.Session, gpa: std.mem.Allocator) void {
         defer gpa.free(path);
         session.loadTheme(path) catch {};
     } else |_| {}
+    if (layout.bindsStoreFromEnv(gpa)) |path| {
+        defer gpa.free(path);
+        layout.loadBinds(session, path);
+    } else |_| {}
     if (layout.layoutStoreFromEnv(gpa)) |path| {
         defer gpa.free(path);
         session.loadLayout(path) catch {};
@@ -106,7 +110,7 @@ fn handle(
         if (rest.len != 0) return error.BadFixture;
         const manage = std.mem.eql(u8, word, "manage");
         if (manage and !bindings_sent.*) {
-            const bindings = try chrome.bindingText(gpa);
+            const bindings = try chrome.bindingText(gpa, adapter.session.binds);
             defer gpa.free(bindings);
             try writer.writeAll(bindings);
             bindings_sent.* = true;
@@ -125,7 +129,7 @@ fn handle(
                 else => |left| return left,
             };
         } else if (std.mem.eql(u8, phase, "release")) {
-            try chrome.release(keysym, modifiers);
+            try chrome.release(&adapter.session, keysym, modifiers);
         } else return error.BadFixture;
     } else if (std.mem.eql(u8, word, "close")) {
         const id = try integer(river.Id, next(&rest));
@@ -164,6 +168,16 @@ fn handle(
             },
             .startup => |cmd| layout.runStartup(gpa, cmd, writer) catch |err| {
                 try writer.print("{s}\n", .{@errorName(err)});
+            },
+            .bind => |cmd| {
+                const path = layout.bindsStoreFromEnv(gpa) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                    return;
+                };
+                defer gpa.free(path);
+                layout.applyBinds(&adapter.session, path, cmd, writer) catch |err| {
+                    try writer.print("{s}\n", .{@errorName(err)});
+                };
             },
         }
     } else return error.BadFixture;

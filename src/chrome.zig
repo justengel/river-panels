@@ -30,35 +30,26 @@ pub const Mod = struct {
     pub const alt: u32 = 8;
 };
 
-const Binding = struct {
-    keysym: u32,
-    modifiers: u32,
-    action: []const u8,
-    kind: union(enum) {
-        layout: layout.Command,
-        confirm,
-    },
+const Action = enum {
+    panel_next,
+    panel_previous,
+    workspace_next,
+    workspace_previous,
+    confirm,
 };
 
-const bindings = [_]Binding{
-    .{ .keysym = Keysym.tab, .modifiers = Mod.alt, .action = "panel next", .kind = .{ .layout = .{ .cycle_panel = .next } } },
-    .{ .keysym = Keysym.tab, .modifiers = Mod.alt | Mod.shift, .action = "panel previous", .kind = .{ .layout = .{ .cycle_panel = .previous } } },
-    .{ .keysym = Keysym.down, .modifiers = Mod.alt, .action = "workspace next", .kind = .{ .layout = .{ .cycle_workspace = .next } } },
-    .{ .keysym = Keysym.up, .modifiers = Mod.alt, .action = "workspace previous", .kind = .{ .layout = .{ .cycle_workspace = .previous } } },
-    .{ .keysym = Keysym.ret, .modifiers = Mod.alt, .action = "grant confirm", .kind = .confirm },
-};
-
-pub const binding_count: usize = bindings.len;
-
-pub fn bindingSpec(index: usize) struct { keysym: u32, modifiers: u32 } {
-    return .{ .keysym = bindings[index].keysym, .modifiers = bindings[index].modifiers };
-}
-
-pub fn bindingText(gpa: std.mem.Allocator) ![]u8 {
+pub fn bindingText(gpa: std.mem.Allocator, binds: layout.Binds) ![]u8 {
     var allocating: std.Io.Writer.Allocating = .init(gpa);
     defer allocating.deinit();
-    for (bindings) |binding| {
-        try allocating.writer.print("binding {d} {d} {s}\n", .{ binding.keysym, binding.modifiers, binding.action });
+    const rows = [_]struct { u32, u32, []const u8 }{
+        .{ binds.panel_next.keysym, binds.panel_next.modifiers, "panel next" },
+        .{ binds.panel_previous.keysym, binds.panel_previous.modifiers, "panel previous" },
+        .{ binds.workspace_next.keysym, binds.workspace_next.modifiers, "workspace next" },
+        .{ binds.workspace_previous.keysym, binds.workspace_previous.modifiers, "workspace previous" },
+        .{ Keysym.ret, Mod.alt, "grant confirm" },
+    };
+    for (rows) |row| {
+        try allocating.writer.print("binding {d} {d} {s}\n", .{ row[0], row[1], row[2] });
     }
     return try allocating.toOwnedSlice();
 }
@@ -66,22 +57,31 @@ pub fn bindingText(gpa: std.mem.Allocator) ![]u8 {
 /// A press applies the bound command. The protocol also sends a release
 /// of the same key; that does not cycle again.
 pub fn press(session: *layout.Session, keysym: u32, modifiers: u32) !void {
-    const binding = find(keysym, modifiers) orelse return error.Unbound;
-    switch (binding.kind) {
-        .layout => |cmd| try session.apply(cmd),
+    switch (resolve(session, keysym, modifiers) orelse return error.Unbound) {
+        .panel_next => try session.apply(.{ .cycle_panel = .next }),
+        .panel_previous => try session.apply(.{ .cycle_panel = .previous }),
+        .workspace_next => try session.apply(.{ .cycle_workspace = .next }),
+        .workspace_previous => try session.apply(.{ .cycle_workspace = .previous }),
         .confirm => try grants.confirm(session),
     }
 }
 
-pub fn release(keysym: u32, modifiers: u32) !void {
-    if (find(keysym, modifiers) == null) return error.Unbound;
+pub fn release(session: *const layout.Session, keysym: u32, modifiers: u32) !void {
+    if (resolve(session, keysym, modifiers) == null) return error.Unbound;
 }
 
-fn find(keysym: u32, modifiers: u32) ?Binding {
-    for (bindings) |binding| {
-        if (binding.keysym == keysym and binding.modifiers == modifiers) return binding;
-    }
+fn resolve(session: *const layout.Session, keysym: u32, modifiers: u32) ?Action {
+    const binds = session.binds;
+    if (same(binds.panel_next, keysym, modifiers)) return .panel_next;
+    if (same(binds.panel_previous, keysym, modifiers)) return .panel_previous;
+    if (same(binds.workspace_next, keysym, modifiers)) return .workspace_next;
+    if (same(binds.workspace_previous, keysym, modifiers)) return .workspace_previous;
+    if (keysym == Keysym.ret and modifiers == Mod.alt) return .confirm;
     return null;
+}
+
+fn same(key: layout.KeyBind, keysym: u32, modifiers: u32) bool {
+    return key.keysym == keysym and key.modifiers == modifiers;
 }
 
 /// One `shell` line per bar, then its `tab` slots, then one `content` line
@@ -238,7 +238,7 @@ fn shellOf(session: *const layout.Session, origin_x: i32, origin_y: i32) ![]u8 {
 }
 
 test "bindings are the four session keys" {
-    const text = try bindingText(std.testing.allocator);
+    const text = try bindingText(std.testing.allocator, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\binding 65289 8 panel next
@@ -437,7 +437,7 @@ test "Alt+Tab and Shift+Alt+Tab cycle panels" {
         \\
     , next);
 
-    try release(Keysym.tab, Mod.alt);
+    try release(&session, Keysym.tab, Mod.alt);
     const held = try shellOf(&session, 0, 0);
     defer std.testing.allocator.free(held);
     try std.testing.expectEqualStrings(next, held);
@@ -517,6 +517,6 @@ test "an unbound key is not a command" {
     defer session.deinit();
     try session.apply(.{ .new_window = .{ .title = "Firefox" } });
     try std.testing.expectError(error.Unbound, press(&session, 0xff1b, Mod.alt));
-    try std.testing.expectError(error.Unbound, release(0xff1b, Mod.alt));
+    try std.testing.expectError(error.Unbound, release(&session, 0xff1b, Mod.alt));
     try std.testing.expectEqual(session.findTitle("Firefox"), session.focusedId());
 }

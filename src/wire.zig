@@ -1459,7 +1459,7 @@ pub const Conn = struct {
                 error.NoFocusedWindow, error.Unbound, error.Locked => {},
                 else => |left| return left,
             },
-            1 => chrome.release(slot.keysym, slot.modifiers) catch |err| switch (err) {
+            1 => chrome.release(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
                 error.Unbound => {},
                 else => |left| return left,
             },
@@ -1547,6 +1547,27 @@ pub const Conn = struct {
                     try writeAll(fd, "ok\n");
                 }
             },
+            .bind => |cmd| {
+                const path = layout.bindsStoreFromEnv(self.gpa) catch {
+                    try writeAll(fd, "bad\n");
+                    return;
+                };
+                defer self.gpa.free(path);
+                var allocating: std.Io.Writer.Allocating = .init(self.gpa);
+                defer allocating.deinit();
+                layout.applyBinds(&self.adapter.session, path, cmd, &allocating.writer) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                if (cmd == .list) {
+                    try writeAll(fd, allocating.written());
+                } else {
+                    try writeAll(fd, "ok\n");
+                    try self.rebindSeat();
+                }
+            },
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(self.gpa);
                 defer allocating.deinit();
@@ -1583,8 +1604,15 @@ pub const Conn = struct {
 
     fn ensureBindings(self: *Conn) !void {
         if (self.bindings_sent or self.xkb == 0 or self.seat == 0) return;
-        for (0..chrome.binding_count) |index| {
-            const spec = chrome.bindingSpec(index);
+        const binds = self.adapter.session.binds;
+        const specs = [_]layout.KeyBind{
+            binds.panel_next,
+            binds.panel_previous,
+            binds.workspace_next,
+            binds.workspace_previous,
+            .{ .keysym = chrome.Keysym.ret, .modifiers = chrome.Mod.alt },
+        };
+        for (specs) |spec| {
             const id = self.allocId();
             try self.keys.append(self.gpa, .{ .id = id, .keysym = spec.keysym, .modifiers = spec.modifiers });
             const at = try begin(&self.out, self.gpa, self.xkb, op_get_xkb);
@@ -1597,6 +1625,16 @@ pub const Conn = struct {
             end(&self.out, enable);
         }
         self.bindings_sent = true;
+    }
+
+    pub fn rebindSeat(self: *Conn) !void {
+        if (self.xkb == 0 or self.seat == 0 or !self.bindings_sent) return;
+        const old = try self.gpa.dupe(KeySlot, self.keys.items);
+        defer self.gpa.free(old);
+        for (old) |slot| try self.destroyObject(slot.id);
+        self.keys.clearRetainingCapacity();
+        self.bindings_sent = false;
+        try self.ensureBindings();
     }
 
     fn emitProposal(self: *Conn, line: []const u8) !void {
@@ -2741,6 +2779,10 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     if (layout.themeStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
         conn.adapter.session.loadTheme(stored) catch {};
+    } else |_| {}
+    if (layout.bindsStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        layout.loadBinds(&conn.adapter.session, stored);
     } else |_| {}
     if (layout.layoutStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
@@ -7967,4 +8009,80 @@ test "an icon label scales a png into a label-size square" {
     defer std.testing.allocator.free(cleared);
     try std.testing.expectEqual(color_icon, cleared[0]);
     try std.testing.expectEqual(session.theme.selected, cleared[origin_y * 800 + origin_x]);
+}
+
+test "a rebound key is sent to the seat and a release does not repeat it" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    const terminal = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(terminal).?);
+    try std.testing.expect(sentBinding(&conn, 0, 0xff09, 8));
+
+    var old_ids: [8]u32 = undefined;
+    const old_len = conn.keys.items.len;
+    for (conn.keys.items, 0..) |slot, index| old_ids[index] = slot.id;
+    const mark = conn.out.items.len;
+    var buf: [80]u8 = undefined;
+    const action = try cli.parseLine("bind set --action panel-next --key a", &buf);
+    var ignored: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ignored.deinit();
+    try layout.applyBinds(&conn.adapter.session, "/tmp/river-panels-seat-binds/binds", action.bind, &ignored.writer);
+    try conn.rebindSeat();
+
+    var destroyed: usize = 0;
+    var index: usize = mark;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == 0 and item.view.body.len == 0) {
+            for (old_ids[0..old_len]) |id| if (id == item.view.object) {
+                destroyed += 1;
+            };
+        }
+        index = item.next;
+    }
+    try std.testing.expectEqual(old_len, destroyed);
+    try std.testing.expect(sentBinding(&conn, mark, 'a', 0));
+    try std.testing.expect(!sentBinding(&conn, mark, 0xff09, 8));
+    try std.testing.expect(sentBinding(&conn, mark, 0xff0d, 8));
+
+    const bound = keyId(&conn, 'a', 0) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    const press = try server(&bytes, std.testing.allocator, bound, 0);
+    end(&bytes, press);
+    try conn.push(bytes.items);
+    const firefox = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(firefox).?);
+
+    bytes.clearRetainingCapacity();
+    const release = try server(&bytes, std.testing.allocator, bound, 1);
+    end(&bytes, release);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(firefox, conn.adapter.session.focusedId().?);
+}
+
+fn sentBinding(conn: *const Conn, from: usize, keysym: u32, modifiers: u32) bool {
+    var index = from;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == op_get_xkb and item.view.body.len >= 16) {
+            const sym = std.mem.readInt(u32, item.view.body[8..12], .little);
+            const mods = std.mem.readInt(u32, item.view.body[12..16], .little);
+            if (sym == keysym and mods == modifiers) return true;
+        }
+        index = item.next;
+    }
+    return false;
+}
+
+fn keyId(conn: *const Conn, keysym: u32, modifiers: u32) ?u32 {
+    for (conn.keys.items) |slot| {
+        if (slot.keysym == keysym and slot.modifiers == modifiers) return slot.id;
+    }
+    return null;
 }

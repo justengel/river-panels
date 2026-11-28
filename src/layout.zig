@@ -682,6 +682,8 @@ pub const Session = struct {
     rule: NewWindowRule = .tab,
     split_toward: SplitToward = .right,
     theme: Theme = .{},
+    /// The four session keys. Not an undo step.
+    binds: Binds = .{},
     background: DeskBackground = .none,
     /// Path of the picture behind the windows, when the background is an image.
     background_path: ?[]u8 = null,
@@ -3912,6 +3914,230 @@ pub fn layoutStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/layout", .{root});
 }
 
+/// One of the four keys a session can rebind. Grant confirm stays Alt+Return.
+pub const BindAction = enum {
+    panel_next,
+    panel_previous,
+    workspace_next,
+    workspace_previous,
+
+    fn label(self: BindAction) []const u8 {
+        return switch (self) {
+            .panel_next => "panel-next",
+            .panel_previous => "panel-previous",
+            .workspace_next => "workspace-next",
+            .workspace_previous => "workspace-previous",
+        };
+    }
+};
+
+pub const KeyBind = struct {
+    keysym: u32,
+    modifiers: u32,
+};
+
+/// Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up.
+pub const Binds = struct {
+    panel_next: KeyBind = .{ .keysym = 0xff09, .modifiers = 8 },
+    panel_previous: KeyBind = .{ .keysym = 0xff09, .modifiers = 9 },
+    workspace_next: KeyBind = .{ .keysym = 0xff54, .modifiers = 8 },
+    workspace_previous: KeyBind = .{ .keysym = 0xff52, .modifiers = 8 },
+
+    pub fn get(self: *const Binds, action: BindAction) KeyBind {
+        return switch (action) {
+            .panel_next => self.panel_next,
+            .panel_previous => self.panel_previous,
+            .workspace_next => self.workspace_next,
+            .workspace_previous => self.workspace_previous,
+        };
+    }
+
+    pub fn put(self: *Binds, action: BindAction, key: KeyBind) void {
+        switch (action) {
+            .panel_next => self.panel_next = key,
+            .panel_previous => self.panel_previous = key,
+            .workspace_next => self.workspace_next = key,
+            .workspace_previous => self.workspace_previous = key,
+        }
+    }
+};
+
+pub const BindCommand = union(enum) {
+    set: struct {
+        action: BindAction,
+        keysym: u32,
+        modifiers: u32,
+    },
+    list,
+    reset,
+};
+
+/// `$XDG_CONFIG_HOME/river-panels/binds`, or `$HOME/.config/river-panels/binds`.
+pub fn bindsStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/binds", .{root});
+}
+
+/// A missing file or a file that is not four binds leaves the current keys.
+pub fn loadBinds(session: *Session, path: []const u8) void {
+    const bytes = readWhole(session.gpa, path) catch return;
+    defer session.gpa.free(bytes);
+    const parsed = parseBindsText(bytes) catch return;
+    session.binds = parsed;
+}
+
+pub fn applyBinds(session: *Session, path: []const u8, cmd: BindCommand, writer: *std.Io.Writer) !void {
+    switch (cmd) {
+        .list => try writeBinds(session.binds, writer),
+        .reset => {
+            const next: Binds = .{};
+            try saveBinds(session.gpa, path, next);
+            session.binds = next;
+        },
+        .set => |spec| {
+            loadBinds(session, path);
+            var next = session.binds;
+            next.put(spec.action, .{ .keysym = spec.keysym, .modifiers = spec.modifiers });
+            try saveBinds(session.gpa, path, next);
+            session.binds = next;
+        },
+    }
+}
+
+pub fn bindActionOf(name: []const u8) ?BindAction {
+    if (std.mem.eql(u8, name, "panel-next")) return .panel_next;
+    if (std.mem.eql(u8, name, "panel-previous")) return .panel_previous;
+    if (std.mem.eql(u8, name, "workspace-next")) return .workspace_next;
+    if (std.mem.eql(u8, name, "workspace-previous")) return .workspace_previous;
+    return null;
+}
+
+pub fn keysymOf(name: []const u8) ?u32 {
+    if (name.len == 1) {
+        const byte = name[0];
+        if ((byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or (byte >= '0' and byte <= '9')) return byte;
+        return null;
+    }
+    const named = [_]struct { []const u8, u32 }{
+        .{ "Tab", 0xff09 },
+        .{ "Return", 0xff0d },
+        .{ "Escape", 0xff1b },
+        .{ "space", 0x20 },
+        .{ "BackSpace", 0xff08 },
+        .{ "Delete", 0xffff },
+        .{ "Home", 0xff50 },
+        .{ "Left", 0xff51 },
+        .{ "Up", 0xff52 },
+        .{ "Right", 0xff53 },
+        .{ "Down", 0xff54 },
+        .{ "Page_Up", 0xff55 },
+        .{ "Page_Down", 0xff56 },
+        .{ "End", 0xff57 },
+    };
+    for (named) |item| if (std.mem.eql(u8, item[0], name)) return item[1];
+    if (name.len >= 2 and name[0] == 'F') {
+        const number = std.fmt.parseInt(u32, name[1..], 10) catch return null;
+        if (number < 1 or number > 12) return null;
+        return 0xffbe + (number - 1);
+    }
+    return null;
+}
+
+fn keysymName(sym: u32) ?[]const u8 {
+    return switch (sym) {
+        0xff09 => "Tab",
+        0xff0d => "Return",
+        0xff1b => "Escape",
+        0x20 => "space",
+        0xff08 => "BackSpace",
+        0xffff => "Delete",
+        0xff50 => "Home",
+        0xff51 => "Left",
+        0xff52 => "Up",
+        0xff53 => "Right",
+        0xff54 => "Down",
+        0xff55 => "Page_Up",
+        0xff56 => "Page_Down",
+        0xff57 => "End",
+        else => null,
+    };
+}
+
+fn writeBinds(binds: Binds, writer: *std.Io.Writer) !void {
+    const actions = [_]BindAction{ .panel_next, .panel_previous, .workspace_next, .workspace_previous };
+    for (actions) |action| try writeBindLine(writer, action, binds.get(action));
+}
+
+fn writeBindLine(writer: *std.Io.Writer, action: BindAction, key: KeyBind) !void {
+    try writer.writeAll(action.label());
+    if (key.modifiers & 1 != 0) try writer.writeAll(" shift");
+    if (key.modifiers & 4 != 0) try writer.writeAll(" ctrl");
+    if (key.modifiers & 8 != 0) try writer.writeAll(" mod1");
+    if (key.modifiers & 64 != 0) try writer.writeAll(" logo");
+    try writer.writeByte(' ');
+    try writeKeyName(writer, key.keysym);
+    try writer.writeByte('\n');
+}
+
+fn writeKeyName(writer: *std.Io.Writer, sym: u32) !void {
+    if ((sym >= 'a' and sym <= 'z') or (sym >= 'A' and sym <= 'Z') or (sym >= '0' and sym <= '9')) {
+        try writer.writeByte(@intCast(sym));
+        return;
+    }
+    if (keysymName(sym)) |name| {
+        try writer.writeAll(name);
+        return;
+    }
+    if (sym >= 0xffbe and sym <= 0xffc9) {
+        const names = [_][]const u8{ "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
+        try writer.writeAll(names[sym - 0xffbe]);
+        return;
+    }
+    try writer.writeByte('?');
+}
+
+fn saveBinds(gpa: std.mem.Allocator, path: []const u8, binds: Binds) !void {
+    try mkdirParents(path);
+    var allocating: std.Io.Writer.Allocating = .init(gpa);
+    defer allocating.deinit();
+    try writeBinds(binds, &allocating.writer);
+    try writePrivate(path, allocating.written());
+}
+
+fn parseBindsText(text: []const u8) !Binds {
+    var binds: Binds = .{};
+    var seen = [4]bool{ false, false, false, false };
+    var start: usize = 0;
+    while (start < text.len) {
+        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[start..end], " \t\r");
+        start = if (end < text.len) end + 1 else text.len;
+        if (line.len == 0) continue;
+        var tokens: [8][]const u8 = undefined;
+        var n: usize = 0;
+        var parts = std.mem.tokenizeScalar(u8, line, ' ');
+        while (parts.next()) |part| {
+            if (n >= tokens.len) return error.BadImage;
+            tokens[n] = part;
+            n += 1;
+        }
+        if (n < 2) return error.BadImage;
+        const action = bindActionOf(tokens[0]) orelse return error.BadImage;
+        const index = @backingInt(action);
+        if (seen[index]) return error.BadImage;
+        seen[index] = true;
+        const keysym = keysymOf(tokens[n - 1]) orelse return error.BadImage;
+        var modifiers: u32 = 0;
+        for (tokens[1 .. n - 1]) |token| {
+            if (std.mem.eql(u8, token, "shift")) modifiers |= 1 else if (std.mem.eql(u8, token, "ctrl")) modifiers |= 4 else if (std.mem.eql(u8, token, "mod1")) modifiers |= 8 else if (std.mem.eql(u8, token, "logo")) modifiers |= 64 else return error.BadImage;
+        }
+        binds.put(action, .{ .keysym = keysym, .modifiers = modifiers });
+    }
+    for (seen) |have| if (!have) return error.BadImage;
+    return binds;
+}
+
 /// One startup command. This is not an undo step, and `layout clear` does not touch it.
 pub const Startup = union(enum) {
     /// The rest of the command line, already trimmed.
@@ -6396,4 +6622,115 @@ test "a png icon is saved, restored, and undone" {
     try session.apply(.undo);
     try std.testing.expectEqual(depth, session.undoDepth());
     try std.testing.expectEqualStrings(picture, session.at(firefox).?.icon_image.?);
+}
+
+const default_binds =
+    \\panel-next mod1 Tab
+    \\panel-previous shift mod1 Tab
+    \\workspace-next mod1 Down
+    \\workspace-previous mod1 Up
+    \\
+;
+
+test "bind set replaces one key and undo leaves the file" {
+    const cli = @import("cli.zig");
+    const store = "/tmp/river-panels-binds/binds";
+    _ = std.os.linux.unlink(store);
+
+    if (bindsStoreFromEnv(std.testing.allocator)) |path| {
+        defer std.testing.allocator.free(path);
+        try std.testing.expect(std.mem.endsWith(u8, path, "/river-panels/binds"));
+    } else |_| {}
+
+    var buf: [160]u8 = undefined;
+    const listed = try cli.parseLine("bind list", &buf);
+    try std.testing.expect(listed.bind == .list);
+    const reset = try cli.parseLine("bind reset", &buf);
+    try std.testing.expect(reset.bind == .reset);
+    const changed = try cli.parseLine("bind set --action panel-next --key a --shift --ctrl", &buf);
+    try std.testing.expectEqual(BindAction.panel_next, changed.bind.set.action);
+    try std.testing.expectEqual(@as(u32, 'a'), changed.bind.set.keysym);
+    try std.testing.expectEqual(@as(u32, 1 | 4), changed.bind.set.modifiers);
+    const letter = try cli.parseLine("bind set --action workspace-next --key Down --logo", &buf);
+    try std.testing.expectEqual(BindAction.workspace_next, letter.bind.set.action);
+    try std.testing.expectEqual(@as(u32, 0xff54), letter.bind.set.keysym);
+    try std.testing.expectEqual(@as(u32, 64), letter.bind.set.modifiers);
+    try std.testing.expectError(error.BadFlag, cli.parseLine("bind set --action fly --key Tab --mod1", &buf));
+    try std.testing.expectError(error.BadFlag, cli.parseLine("bind set --action panel-next --key NotAKey --mod1", &buf));
+    try std.testing.expectError(error.MissingFlag, cli.parseLine("bind set --action panel-next", &buf));
+    try std.testing.expectError(error.BadCommand, cli.parseLine("bind", &buf));
+
+    var session = try fresh();
+    defer session.deinit();
+    var empty: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer empty.deinit();
+    try applyBinds(&session, store, .list, &empty.writer);
+    try std.testing.expectEqualStrings(default_binds, empty.written());
+    try std.testing.expect(fileMissing(store));
+
+    try applyBinds(&session, store, changed.bind, &empty.writer);
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(store));
+    var shown: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer shown.deinit();
+    try applyBinds(&session, store, .list, &shown.writer);
+    try std.testing.expectEqualStrings(
+        \\panel-next shift ctrl a
+        \\panel-previous shift mod1 Tab
+        \\workspace-next mod1 Down
+        \\workspace-previous mod1 Up
+        \\
+    , shown.written());
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expectEqualStrings(shown.written(), filed);
+
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    const depth = session.undoDepth();
+    try session.apply(.undo);
+    try std.testing.expectEqual(depth - 1, session.undoDepth());
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    const after_undo = try readStore(store);
+    defer std.testing.allocator.free(after_undo);
+    try std.testing.expectEqualStrings(filed, after_undo);
+    shown.clearRetainingCapacity();
+    try applyBinds(&session, store, .list, &shown.writer);
+    try std.testing.expectEqualStrings(filed, shown.written());
+
+    var restored = try fresh();
+    defer restored.deinit();
+    loadBinds(&restored, store);
+    var again: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer again.deinit();
+    try applyBinds(&restored, store, .list, &again.writer);
+    try std.testing.expectEqualStrings(filed, again.written());
+
+    try writeBytes("/tmp/river-panels-binds-bad", "nope\n");
+    loadBinds(&restored, "/tmp/river-panels-binds-bad");
+    again.clearRetainingCapacity();
+    try applyBinds(&restored, store, .list, &again.writer);
+    try std.testing.expectEqualStrings(filed, again.written());
+
+    var missing = try fresh();
+    defer missing.deinit();
+    loadBinds(&missing, "/tmp/river-panels-binds-missing");
+    var defaults_text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer defaults_text.deinit();
+    try applyBinds(&missing, store, .list, &defaults_text.writer);
+    try std.testing.expectEqualStrings(default_binds, defaults_text.written());
+
+    var spoiled = try fresh();
+    defer spoiled.deinit();
+    loadBinds(&spoiled, "/tmp/river-panels-binds-bad");
+    var spoiled_text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer spoiled_text.deinit();
+    try applyBinds(&spoiled, store, .list, &spoiled_text.writer);
+    try std.testing.expectEqualStrings(default_binds, spoiled_text.written());
+
+    try applyBinds(&session, store, .reset, &empty.writer);
+    shown.clearRetainingCapacity();
+    try applyBinds(&session, store, .list, &shown.writer);
+    try std.testing.expectEqualStrings(default_binds, shown.written());
+    const reset_bytes = try readStore(store);
+    defer std.testing.allocator.free(reset_bytes);
+    try std.testing.expectEqualStrings(default_binds, reset_bytes);
 }
