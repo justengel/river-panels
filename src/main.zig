@@ -444,7 +444,7 @@ fn writeUsage(io: std.Io) !void {
         \\session screenshot --output ID --file PATH
         \\session idle --seconds N
         \\session idle --show
-        \\bind set --action panel-next|panel-previous|workspace-next|workspace-previous --key NAME [--mod1] [--shift] [--ctrl] [--logo]
+        \\bind set --action panel-next|panel-previous|workspace-next|workspace-previous|lock --key NAME [--mod1] [--shift] [--ctrl] [--logo]
         \\bind list
         \\bind reset
         \\

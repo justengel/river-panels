@@ -36,6 +36,7 @@ const Action = enum {
     workspace_next,
     workspace_previous,
     confirm,
+    lock,
 };
 
 pub fn bindingText(gpa: std.mem.Allocator, binds: layout.Binds) ![]u8 {
@@ -51,6 +52,9 @@ pub fn bindingText(gpa: std.mem.Allocator, binds: layout.Binds) ![]u8 {
     for (rows) |row| {
         try allocating.writer.print("binding {d} {d} {s}\n", .{ row[0], row[1], row[2] });
     }
+    if (binds.lock) |key| {
+        try allocating.writer.print("binding {d} {d} session lock\n", .{ key.keysym, key.modifiers });
+    }
     return try allocating.toOwnedSlice();
 }
 
@@ -63,6 +67,7 @@ pub fn press(session: *layout.Session, keysym: u32, modifiers: u32) !void {
         .workspace_next => try session.apply(.{ .cycle_workspace = .next }),
         .workspace_previous => try session.apply(.{ .cycle_workspace = .previous }),
         .confirm => try grants.confirm(session),
+        .lock => try session.apply(.lock_screen),
     }
 }
 
@@ -76,6 +81,7 @@ fn resolve(session: *const layout.Session, keysym: u32, modifiers: u32) ?Action 
     if (same(binds.panel_previous, keysym, modifiers)) return .panel_previous;
     if (same(binds.workspace_next, keysym, modifiers)) return .workspace_next;
     if (same(binds.workspace_previous, keysym, modifiers)) return .workspace_previous;
+    if (binds.lock) |key| if (same(key, keysym, modifiers)) return .lock;
     if (keysym == Keysym.ret and modifiers == Mod.alt) return .confirm;
     return null;
 }

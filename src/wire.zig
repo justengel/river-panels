@@ -1725,14 +1725,18 @@ pub const Conn = struct {
     fn ensureBindings(self: *Conn) !void {
         if (self.bindings_sent or self.xkb == 0 or self.seat == 0) return;
         const binds = self.adapter.session.binds;
-        const specs = [_]layout.KeyBind{
-            binds.panel_next,
-            binds.panel_previous,
-            binds.workspace_next,
-            binds.workspace_previous,
-            .{ .keysym = chrome.Keysym.ret, .modifiers = chrome.Mod.alt },
-        };
-        for (specs) |spec| {
+        var specs: [6]layout.KeyBind = undefined;
+        specs[0] = binds.panel_next;
+        specs[1] = binds.panel_previous;
+        specs[2] = binds.workspace_next;
+        specs[3] = binds.workspace_previous;
+        specs[4] = .{ .keysym = chrome.Keysym.ret, .modifiers = chrome.Mod.alt };
+        var count: usize = 5;
+        if (binds.lock) |key| {
+            specs[count] = key;
+            count += 1;
+        }
+        for (specs[0..count]) |spec| {
             const id = self.allocId();
             try self.keys.append(self.gpa, .{ .id = id, .keysym = spec.keysym, .modifiers = spec.modifiers });
             const at = try begin(&self.out, self.gpa, self.xkb, op_get_xkb);
@@ -8587,6 +8591,69 @@ test "a rebound key is sent to the seat and a release does not repeat it" {
     end(&bytes, release);
     try conn.push(bytes.items);
     try std.testing.expectEqual(firefox, conn.adapter.session.focusedId().?);
+}
+
+test "a lock bind is not a seat key until it is set" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    _ = std.os.linux.unlink("/tmp/river-panels-lock-key/lock");
+    try conn.adapter.session.loadLock("/tmp/river-panels-lock-key/lock");
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try std.testing.expect(!sentBinding(&conn, 0, 'l', 8));
+
+    var buf: [80]u8 = undefined;
+    const action = try cli.parseLine("bind set --action lock --key l --mod1", &buf);
+    try std.testing.expectEqual(layout.BindAction.lock, action.bind.set.action);
+    var ignored: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ignored.deinit();
+    const mark = conn.out.items.len;
+    try layout.applyBinds(&conn.adapter.session, "/tmp/river-panels-lock-key/binds", action.bind, &ignored.writer);
+    try conn.rebindSeat();
+    try std.testing.expect(sentBinding(&conn, mark, 'l', 8));
+    try std.testing.expect(sentBinding(&conn, mark, 0xff09, 8));
+
+    const bound = keyId(&conn, 'l', 8) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    const early = try server(&bytes, std.testing.allocator, bound, 1);
+    end(&bytes, early);
+    try conn.push(bytes.items);
+    try std.testing.expect(!conn.adapter.session.isLocked());
+
+    bytes.clearRetainingCapacity();
+    const refused = try server(&bytes, std.testing.allocator, bound, 0);
+    end(&bytes, refused);
+    try std.testing.expectError(error.NoPassphrase, conn.push(bytes.items));
+    try std.testing.expect(!conn.adapter.session.isLocked());
+
+    try conn.adapter.session.apply(.{ .set_passphrase = "river-panels-secret" });
+    bytes.clearRetainingCapacity();
+    const press = try server(&bytes, std.testing.allocator, bound, 0);
+    end(&bytes, press);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isLocked());
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, bound, 0);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isLocked());
+    bytes.clearRetainingCapacity();
+    const release = try server(&bytes, std.testing.allocator, bound, 1);
+    end(&bytes, release);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isLocked());
+
+    const cleared = conn.out.items.len;
+    try layout.applyBinds(&conn.adapter.session, "/tmp/river-panels-lock-key/binds", .reset, &ignored.writer);
+    try conn.rebindSeat();
+    try std.testing.expect(!sentBinding(&conn, cleared, 'l', 8));
+    try std.testing.expect(conn.adapter.session.binds.lock == null);
 }
 
 test "pointer and keyboard activity reset the idle lock" {

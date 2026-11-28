@@ -4170,12 +4170,14 @@ pub fn layoutStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/layout", .{root});
 }
 
-/// One of the four keys a session can rebind. Grant confirm stays Alt+Return.
+/// A session key that can be rebound. Grant confirm stays Alt+Return.
+/// Lock is unbound until set.
 pub const BindAction = enum {
     panel_next,
     panel_previous,
     workspace_next,
     workspace_previous,
+    lock,
 
     fn label(self: BindAction) []const u8 {
         return switch (self) {
@@ -4183,6 +4185,7 @@ pub const BindAction = enum {
             .panel_previous => "panel-previous",
             .workspace_next => "workspace-next",
             .workspace_previous => "workspace-previous",
+            .lock => "lock",
         };
     }
 };
@@ -4192,12 +4195,14 @@ pub const KeyBind = struct {
     modifiers: u32,
 };
 
-/// Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up.
+/// Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up. Lock starts unset.
 pub const Binds = struct {
     panel_next: KeyBind = .{ .keysym = 0xff09, .modifiers = 8 },
     panel_previous: KeyBind = .{ .keysym = 0xff09, .modifiers = 9 },
     workspace_next: KeyBind = .{ .keysym = 0xff54, .modifiers = 8 },
     workspace_previous: KeyBind = .{ .keysym = 0xff52, .modifiers = 8 },
+    /// Null sends no seat key and prints `lock none`.
+    lock: ?KeyBind = null,
 
     pub fn get(self: *const Binds, action: BindAction) KeyBind {
         return switch (action) {
@@ -4205,6 +4210,7 @@ pub const Binds = struct {
             .panel_previous => self.panel_previous,
             .workspace_next => self.workspace_next,
             .workspace_previous => self.workspace_previous,
+            .lock => self.lock orelse .{ .keysym = 0, .modifiers = 0 },
         };
     }
 
@@ -4214,6 +4220,7 @@ pub const Binds = struct {
             .panel_previous => self.panel_previous = key,
             .workspace_next => self.workspace_next = key,
             .workspace_previous => self.workspace_previous = key,
+            .lock => self.lock = key,
         }
     }
 };
@@ -4273,7 +4280,8 @@ fn saveIdle(path: []const u8, seconds: u32) !void {
     try writePrivate(path, text);
 }
 
-/// A missing file or a file that is not four binds leaves the current keys.
+/// A missing file, or a file that is not the four session keys, leaves the current keys.
+/// A lock line is optional. `lock none` stays unbound.
 pub fn loadBinds(session: *Session, path: []const u8) void {
     const bytes = readWhole(session.gpa, path) catch return;
     defer session.gpa.free(bytes);
@@ -4304,6 +4312,7 @@ pub fn bindActionOf(name: []const u8) ?BindAction {
     if (std.mem.eql(u8, name, "panel-previous")) return .panel_previous;
     if (std.mem.eql(u8, name, "workspace-next")) return .workspace_next;
     if (std.mem.eql(u8, name, "workspace-previous")) return .workspace_previous;
+    if (std.mem.eql(u8, name, "lock")) return .lock;
     return null;
 }
 
@@ -4361,6 +4370,11 @@ fn keysymName(sym: u32) ?[]const u8 {
 fn writeBinds(binds: Binds, writer: *std.Io.Writer) !void {
     const actions = [_]BindAction{ .panel_next, .panel_previous, .workspace_next, .workspace_previous };
     for (actions) |action| try writeBindLine(writer, action, binds.get(action));
+    if (binds.lock) |key| {
+        try writeBindLine(writer, .lock, key);
+    } else {
+        try writer.writeAll("lock none\n");
+    }
 }
 
 fn writeBindLine(writer: *std.Io.Writer, action: BindAction, key: KeyBind) !void {
@@ -4402,6 +4416,7 @@ fn saveBinds(gpa: std.mem.Allocator, path: []const u8, binds: Binds) !void {
 fn parseBindsText(text: []const u8) !Binds {
     var binds: Binds = .{};
     var seen = [4]bool{ false, false, false, false };
+    var saw_lock = false;
     var start: usize = 0;
     while (start < text.len) {
         const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
@@ -4418,8 +4433,24 @@ fn parseBindsText(text: []const u8) !Binds {
         }
         if (n < 2) return error.BadImage;
         const action = bindActionOf(tokens[0]) orelse return error.BadImage;
+        if (action == .lock) {
+            if (saw_lock) return error.BadImage;
+            saw_lock = true;
+            if (std.mem.eql(u8, tokens[n - 1], "none")) {
+                if (n != 2) return error.BadImage;
+                binds.lock = null;
+                continue;
+            }
+            const keysym = keysymOf(tokens[n - 1]) orelse return error.BadImage;
+            var modifiers: u32 = 0;
+            for (tokens[1 .. n - 1]) |token| {
+                if (std.mem.eql(u8, token, "shift")) modifiers |= 1 else if (std.mem.eql(u8, token, "ctrl")) modifiers |= 4 else if (std.mem.eql(u8, token, "mod1")) modifiers |= 8 else if (std.mem.eql(u8, token, "logo")) modifiers |= 64 else return error.BadImage;
+            }
+            binds.lock = .{ .keysym = keysym, .modifiers = modifiers };
+            continue;
+        }
         const index = @backingInt(action);
-        if (seen[index]) return error.BadImage;
+        if (index >= seen.len or seen[index]) return error.BadImage;
         seen[index] = true;
         const keysym = keysymOf(tokens[n - 1]) orelse return error.BadImage;
         var modifiers: u32 = 0;
@@ -7059,6 +7090,7 @@ const default_binds =
     \\panel-previous shift mod1 Tab
     \\workspace-next mod1 Down
     \\workspace-previous mod1 Up
+    \\lock none
     \\
 ;
 
@@ -7108,6 +7140,7 @@ test "bind set replaces one key and undo leaves the file" {
         \\panel-previous shift mod1 Tab
         \\workspace-next mod1 Down
         \\workspace-previous mod1 Up
+        \\lock none
         \\
     , shown.written());
     const filed = try readStore(store);
@@ -7163,6 +7196,90 @@ test "bind set replaces one key and undo leaves the file" {
     const reset_bytes = try readStore(store);
     defer std.testing.allocator.free(reset_bytes);
     try std.testing.expectEqualStrings(default_binds, reset_bytes);
+}
+
+test "a lock bind is unset until set and a press locks" {
+    const cli = @import("cli.zig");
+    const chrome = @import("chrome.zig");
+    const store = "/tmp/river-panels-bind-lock/binds";
+    const pass = "/tmp/river-panels-bind-lock/lock";
+    _ = std.os.linux.unlink(store);
+    _ = std.os.linux.unlink(pass);
+
+    var buf: [160]u8 = undefined;
+    const set = try cli.parseLine("bind set --action lock --key l --mod1", &buf);
+    try std.testing.expectEqual(BindAction.lock, set.bind.set.action);
+    try std.testing.expectEqual(@as(u32, 'l'), set.bind.set.keysym);
+    try std.testing.expectEqual(@as(u32, 8), set.bind.set.modifiers);
+    const marked = try cli.parseLine("bind set --action lock --key l --shift --ctrl --logo", &buf);
+    try std.testing.expectEqual(@as(u32, 1 | 4 | 64), marked.bind.set.modifiers);
+
+    var session = try fresh();
+    defer session.deinit();
+    try session.loadLock(pass);
+    try std.testing.expect(session.binds.lock == null);
+    var listed: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer listed.deinit();
+    try applyBinds(&session, store, .list, &listed.writer);
+    try std.testing.expect(std.mem.endsWith(u8, listed.written(), "lock none\n"));
+    const open = try chrome.bindingText(std.testing.allocator, session.binds);
+    defer std.testing.allocator.free(open);
+    try std.testing.expect(std.mem.indexOf(u8, open, "session lock") == null);
+
+    try applyBinds(&session, store, set.bind, &listed.writer);
+    try std.testing.expectEqual(@as(u16, 0o600), try fileMode(store));
+    try std.testing.expect(session.binds.lock != null);
+    try std.testing.expectEqual(@as(u32, 'l'), session.binds.lock.?.keysym);
+    try std.testing.expectEqual(@as(u32, 8), session.binds.lock.?.modifiers);
+    listed.clearRetainingCapacity();
+    try applyBinds(&session, store, .list, &listed.writer);
+    try std.testing.expect(std.mem.indexOf(u8, listed.written(), "lock mod1 l\n") != null);
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expectEqualStrings(listed.written(), filed);
+    const bound = try chrome.bindingText(std.testing.allocator, session.binds);
+    defer std.testing.allocator.free(bound);
+    try std.testing.expect(std.mem.indexOf(u8, bound, "binding 108 8 session lock\n") != null);
+
+    try std.testing.expectError(error.NoPassphrase, chrome.press(&session, 'l', 8));
+    try std.testing.expect(!session.isLocked());
+    try chrome.release(&session, 'l', 8);
+    try std.testing.expect(!session.isLocked());
+
+    try session.apply(.{ .set_passphrase = "river-panels-secret" });
+    try chrome.release(&session, 'l', 8);
+    try std.testing.expect(!session.isLocked());
+    try chrome.press(&session, 'l', 8);
+    try std.testing.expect(session.isLocked());
+    try std.testing.expectError(error.Locked, chrome.press(&session, 'l', 8));
+    try std.testing.expect(session.isLocked());
+    try chrome.release(&session, 'l', 8);
+    try std.testing.expect(session.isLocked());
+    try session.apply(.{ .unlock = "river-panels-secret" });
+    try std.testing.expect(!session.isLocked());
+
+    try applyBinds(&session, store, .{ .set = .{ .action = .panel_next, .keysym = 'a', .modifiers = 0 } }, &listed.writer);
+    try applyBinds(&session, store, .reset, &listed.writer);
+    try std.testing.expect(session.binds.lock == null);
+    try std.testing.expectEqual(@as(u32, 0xff09), session.binds.panel_next.keysym);
+    try std.testing.expectEqual(@as(u32, 8), session.binds.panel_next.modifiers);
+    listed.clearRetainingCapacity();
+    try applyBinds(&session, store, .list, &listed.writer);
+    try std.testing.expect(std.mem.endsWith(u8, listed.written(), "lock none\n"));
+    try std.testing.expect(std.mem.indexOf(u8, listed.written(), "panel-next mod1 Tab\n") != null);
+
+    try writeBytes("/tmp/river-panels-bind-lock-old",
+        \\panel-next mod1 Tab
+        \\panel-previous shift mod1 Tab
+        \\workspace-next mod1 Down
+        \\workspace-previous mod1 Up
+        \\
+    );
+    var older = try fresh();
+    defer older.deinit();
+    loadBinds(&older, "/tmp/river-panels-bind-lock-old");
+    try std.testing.expect(older.binds.lock == null);
+    try std.testing.expectEqual(@as(u32, 0xff09), older.binds.panel_next.keysym);
 }
 
 const ShotLog = struct {
