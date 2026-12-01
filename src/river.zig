@@ -53,6 +53,8 @@ const Tracked = struct {
     title: []u8,
     app_id: ?[]u8 = null,
     parent: ?Id = null,
+    /// The layout already adopted this protocol parent. A later manage does not adopt it again.
+    parent_linked: bool = false,
     admitted: bool = false,
     proposed_w: ?u32 = null,
     proposed_h: ?u32 = null,
@@ -61,6 +63,8 @@ const Tracked = struct {
     // One extra proposal after the client commits a different size.
     // A second mismatch is the size the client will keep.
     reproposed: bool = false,
+    /// A content clip is currently applied. A later matching commit clears it.
+    clipped: bool = false,
     close_requested: bool = false,
 };
 
@@ -159,21 +163,16 @@ pub const Adapter = struct {
             },
             .parent => |event| {
                 const index = self.indexOf(event.window) orelse return error.UnknownWindow;
-                if (!self.windows.items[index].admitted) {
-                    self.windows.items[index].parent = event.parent;
+                if (event.parent == null) {
+                    if (!self.windows.items[index].admitted) self.windows.items[index].parent = null;
                     return;
                 }
-                const layout_id = self.windows.items[index].layout_id orelse return;
-                const protocol_parent = event.parent orelse return;
-                const parent_index = self.indexOf(protocol_parent) orelse return;
-                if (!self.windows.items[parent_index].admitted) return;
-                const parent_layout = self.windows.items[parent_index].layout_id orelse return;
-                if (parent_layout == layout_id) return;
-                try self.session.apply(.{ .reparent = .{
-                    .target = .{ .id = layout_id },
-                    .parent = parent_layout,
-                } });
-                self.windows.items[index].parent = event.parent;
+                if (self.windows.items[index].parent != event.parent) {
+                    self.windows.items[index].parent = event.parent;
+                    self.windows.items[index].parent_linked = false;
+                }
+                if (!self.windows.items[index].admitted) return;
+                try self.linkParent(index);
             },
             .closed => |id| {
                 const index = self.indexOf(id) orelse return;
@@ -290,12 +289,24 @@ pub const Adapter = struct {
                     });
                     // The placement rect is the content box. A float that commits
                     // a larger surface is clipped to that box. A tile is left alone.
+                    // A matching surface is left alone. Clipping it on every
+                    // render shifts the buffer and the window looks empty
+                    // while its bar moves. A larger commit is still clipped
+                    // to the content box under the bar.
                     if (!manage and p.floating) {
-                        try self.write("set_content_clip_box {d} 0 0 {d} {d}\n", .{
-                            protocol,
-                            p.rect.width,
-                            p.rect.height,
-                        });
+                        const larger = committed_w != null and committed_h != null and
+                            (committed_w.? > p.rect.width or committed_h.? > p.rect.height);
+                        if (larger) {
+                            try self.write("set_content_clip_box {d} 0 0 {d} {d}\n", .{
+                                protocol,
+                                p.rect.width,
+                                p.rect.height,
+                            });
+                            self.windows.items[index].clipped = true;
+                        } else if (self.windows.items[index].clipped) {
+                            try self.write("set_content_clip_box {d} 0 0 0 0\n", .{protocol});
+                            self.windows.items[index].clipped = false;
+                        }
                     }
                 }
             }
@@ -397,10 +408,34 @@ pub const Adapter = struct {
                 } });
                 self.windows.items[index].layout_id = self.session.next_window_id - 1;
                 self.windows.items[index].admitted = true;
+                self.windows.items[index].parent_linked = parent_id != null;
                 admitted += 1;
             }
             if (admitted == 0) break;
         }
+        var link: usize = 0;
+        while (link < self.windows.items.len) : (link += 1) {
+            try self.linkParent(link);
+        }
+    }
+
+    /// A parent event can arrive before that parent is admitted. Remember it
+    /// and float the window once the parent is a real window, so a gtk dialog
+    /// does not stay tiled beside its parent.
+    fn linkParent(self: *Adapter, index: usize) !void {
+        if (self.windows.items[index].parent_linked) return;
+        if (!self.windows.items[index].admitted) return;
+        const layout_id = self.windows.items[index].layout_id orelse return;
+        const protocol_parent = self.windows.items[index].parent orelse return;
+        const parent_index = self.indexOf(protocol_parent) orelse return;
+        if (!self.windows.items[parent_index].admitted) return;
+        const parent_layout = self.windows.items[parent_index].layout_id orelse return;
+        if (parent_layout == layout_id) return;
+        try self.session.apply(.{ .reparent = .{
+            .target = .{ .id = layout_id },
+            .parent = parent_layout,
+        } });
+        self.windows.items[index].parent_linked = true;
     }
 
     fn sortIndices(self: *const Adapter, order: []usize) void {
@@ -780,6 +815,28 @@ test "a parent announced after the window is tiled adopts it as a dialog" {
     defer std.testing.allocator.free(restored);
     try std.testing.expect(std.mem.indexOf(u8, restored, "Terminal") != null);
     try std.testing.expect(adapter.session.findTitle("Terminal") != null);
+}
+
+test "a dialog whose parent is not admitted yet does not stay a peer tab" {
+    const chrome = @import("chrome.zig");
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = 800, .height = 600 } });
+    try adapter.push(.{ .window = 11 });
+    try adapter.push(.{ .title = .{ .window = 11, .text = "Application Class" } });
+    try adapter.push(.manage_start);
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Application Class" } });
+    try adapter.push(.{ .parent = .{ .window = 11, .parent = 10 } });
+    try adapter.push(.manage_start);
+
+    try expectHas(adapter.proposals(), "place_above 11 10\n");
+    try expectHas(adapter.proposals(), "propose_dimensions 11 400 300\n");
+    try expectMissing(adapter.proposals(), "set_tiled 11 15\n");
+    const text = try chrome.writeOutputShell(&adapter.session, 1, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    const once = std.mem.indexOf(u8, text, "Application Class") orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOfPos(u8, text, once + "Application Class".len, "Application Class") == null);
 }
 
 test "a late parent puts the dialog on the parent's output" {

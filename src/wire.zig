@@ -103,6 +103,8 @@ const Slot = struct {
     name_len: u8 = 0,
     paint: [16]u8 = @splat(0),
     paint_len: u8 = 0,
+    /// Layout window that owns this painted slot. Zero when the slot has no window.
+    window: u64 = 0,
 };
 const BarSpec = struct {
     pane: u32 = 0,
@@ -177,6 +179,7 @@ const Drop = struct {
 const Drag = struct {
     title: [64]u8 = @splat(0),
     title_len: u8 = 0,
+    window: u64 = 0,
     pane: u32 = 0,
     origin_x: i32 = 0,
     origin_y: i32 = 0,
@@ -274,6 +277,7 @@ const Hit = struct {
     pane: u32,
     name: [64]u8 = @splat(0),
     name_len: u8 = 0,
+    window: u64 = 0,
 };
 const HoverAt = struct { surface: u32, x: i32, y: i32 };
 const KeySlot = struct { id: u32, keysym: u32, modifiers: u32 };
@@ -766,7 +770,7 @@ pub const Conn = struct {
         for (self.bars.items) |*bar| {
             for (bar.slots.items) |tab| {
                 if (!insideSlot(tab, at, radius)) continue;
-                var hit = Hit{ .pane = bar.pane };
+                var hit = Hit{ .pane = bar.pane, .window = tab.window };
                 hit.name_len = tab.name_len;
                 @memcpy(hit.name[0..tab.name_len], tab.name[0..tab.name_len]);
                 return hit;
@@ -1336,9 +1340,10 @@ pub const Conn = struct {
         const bar = self.barBySurface(self.pointer_surface) orelse return;
         const hit = self.slotAt(self.pointerGlobal()) orelse return;
         const title = hit.name[0..hit.name_len];
-        self.adapter.apply(.{ .focus = .{ .title = title } }) catch {};
+        self.focusHit(hit.window, title);
         var drag = Drag{
             .pane = hit.pane,
+            .window = hit.window,
             .origin_x = bar.x,
             .origin_y = bar.y,
             .press_x = self.pointer_x,
@@ -1537,7 +1542,7 @@ pub const Conn = struct {
     fn splitOff(self: *Conn, drag: Drag, toward: layout.SplitToward) void {
         self.adapter.apply(.{ .split = .{
             .toward = toward,
-            .target = .{ .title = drag.title[0..drag.title_len] },
+            .target = dragTarget(drag.window, drag.title[0..drag.title_len]),
         } }) catch {};
         self.markDirty();
     }
@@ -1580,14 +1585,20 @@ pub const Conn = struct {
     fn dropOnBar(self: *Conn, drag: Drag, hit: Hit) void {
         const dest = hit.name[0..hit.name_len];
         const source = drag.title[0..drag.title_len];
-        if (dest.len > 0 and !std.mem.eql(u8, dest, source)) {
-            self.adapter.apply(.{ .focus = .{ .title = dest } }) catch {};
+        if (hit.window != 0 and hit.window != drag.window) {
+            self.focusHit(hit.window, dest);
+        } else if (dest.len > 0 and !std.mem.eql(u8, dest, source)) {
+            self.focusHit(0, dest);
         }
         self.adapter.apply(.{ .move_to_pane = .{
-            .target = .{ .title = source },
-            .at = .{ .title = dest },
+            .target = dragTarget(drag.window, source),
+            .at = dragTarget(hit.window, dest),
         } }) catch {};
         self.markDirty();
+    }
+
+    fn focusHit(self: *Conn, window: u64, title: []const u8) void {
+        self.adapter.apply(.{ .focus = dragTarget(window, title) }) catch {};
     }
 
     fn barBySurface(self: *const Conn, surface: u32) ?*const Bar {
@@ -2765,12 +2776,14 @@ pub const Conn = struct {
     fn stampFrom(specs: *std.ArrayList(BarSpec), output: ?u32, arranged: *const layout.Arrangement) void {
         for (specs.items) |*spec| {
             if (output) |id| if (spec.output != id) continue;
-            if (!std.mem.eql(u8, spec.label[0..spec.label_len], "id")) continue;
+            const ids = std.mem.eql(u8, spec.label[0..spec.label_len], "id");
             for (arranged.frames) |frame| {
                 if (frame.pane != spec.pane) continue;
                 if (!std.mem.eql(u8, @tagName(frame.edge), spec.edge[0..spec.edge_len])) continue;
                 for (frame.tabs, 0..) |tab, index| {
                     if (index >= spec.slots.items.len) break;
+                    spec.slots.items[index].window = tab;
+                    if (!ids) continue;
                     var buf: [20]u8 = undefined;
                     const text = std.fmt.bufPrint(&buf, "{d}", .{tab}) catch continue;
                     spec.slots.items[index].paint_len = copyWord(text, &spec.slots.items[index].paint);
@@ -3995,6 +4008,11 @@ fn sameSpan(left: u32, right: u32, row: u32, width: u32, height: u32, radius: u3
     return true;
 }
 
+fn dragTarget(window: u64, title: []const u8) layout.Target {
+    if (window != 0) return .{ .id = window };
+    return .{ .title = title };
+}
+
 fn insideSlot(tab: Slot, point: Point, radius: u32) bool {
     if (tab.name_len == 0 or tab.width == 0 or tab.height == 0) return false;
     const right = tab.x + @as(i32, @intCast(tab.width));
@@ -4289,7 +4307,7 @@ test "two windows become propose, position, hide, and show" {
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused_id).?);
 }
 
-test "a float render clips the client to the content box" {
+test "a float render clips a larger client to the content box" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
     try conn.start();
@@ -4308,24 +4326,33 @@ test "a float render clips the client to the content box" {
     const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, render);
     try conn.push(bytes.items);
+    try std.testing.expect(!contentClip(&conn, 11, null));
+    try std.testing.expect(!contentClip(&conn, 10, null));
 
-    var clipped = false;
-    var tiled_clipped = false;
+    try conn.adapter.push(.{ .dimensions = .{ .window = 11, .width = 600, .height = 400 } });
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    try std.testing.expect(contentClip(&conn, 11, .{ 480, 292 }));
+    try std.testing.expect(!contentClip(&conn, 10, null));
+}
+
+fn contentClip(conn: *const Conn, window: u32, size: ?[2]i32) bool {
     var index: usize = 0;
     while (nextMessage(conn.out.items, index)) |item| {
         const body = item.view.body;
-        if (item.view.opcode == op_content_clip and body.len >= 16) {
+        if (item.view.object == window and item.view.opcode == op_content_clip and body.len >= 16) {
+            if (size == null) return true;
             const x = std.mem.readInt(i32, body[0..4], .little);
             const y = std.mem.readInt(i32, body[4..8], .little);
-            const width = std.mem.readInt(i32, body[8..12], .little);
-            const height = std.mem.readInt(i32, body[12..16], .little);
-            if (item.view.object == 11 and x == 0 and y == 0 and width == 480 and height == 292) clipped = true;
-            if (item.view.object == 10) tiled_clipped = true;
+            const w = std.mem.readInt(i32, body[8..12], .little);
+            const h = std.mem.readInt(i32, body[12..16], .little);
+            if (x == 0 and y == 0 and w == size.?[0] and h == size.?[1]) return true;
         }
         index = item.next;
     }
-    try std.testing.expect(clipped);
-    try std.testing.expect(!tiled_clipped);
+    return false;
 }
 
 test "Alt+Tab on the wire focuses the other panel" {
@@ -4650,6 +4677,63 @@ test "a second output draws its own bar and an empty output draws none" {
     try std.testing.expect(surfaceAt(&conn, 800, 0) != null);
     try std.testing.expect(bufferCount(&conn, 800, 28, 800 * 4) >= 1);
     try std.testing.expect(bufferCount(&conn, 1280, 28, 1280 * 4) >= 1);
+}
+
+test "the first slot stays clickable when bar controls are on the right" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    try titleOf(&bytes, 10, "Application Class");
+    try titleOf(&bytes, 11, "Application Class");
+    try oneWindow(&bytes, 12, "Xterm");
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const bar = barNamed(&conn, 1);
+    try std.testing.expectEqual(@as(usize, 3), bar.slots.items.len);
+    const first = bar.slots.items[0];
+    const rects = inputRects(&conn, bar.surface);
+    try std.testing.expect(rectsContain(rects, first.x - bar.x, first.y - bar.y, @intCast(first.width), @intCast(first.height)));
+    const boxes = layout.barControls(.top, @intCast(bar.width), @intCast(bar.height));
+    try std.testing.expect(boxes[0].x >= first.x - bar.x + @as(i32, @intCast(first.width)));
+    // Xterm is focused, so a title match would land on the later Application Class.
+    try std.testing.expectEqual(@as(layout.WindowId, 2), conn.adapter.session.findTitle("Application Class").?);
+    try std.testing.expectEqual(@as(layout.WindowId, 3), conn.adapter.session.focusedId().?);
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, bar.surface, 8, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(layout.WindowId, 1), conn.adapter.session.focusedId().?);
+    try std.testing.expect(conn.adapter.session.findTitle("Xterm") != null);
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 0);
+    try pointerMotion(&bytes, pointer, @intCast(bar.slots.items[1].x - bar.x + 8), 14);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(layout.WindowId, 2), conn.adapter.session.focusedId().?);
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 0);
+    try pointerMotion(&bytes, pointer, @intCast(bar.slots.items[2].x - bar.x + 8), 14);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(@as(layout.WindowId, 3), conn.adapter.session.focusedId().?);
 }
 
 test "a pointer press on a tab slot focuses that window" {
@@ -5671,6 +5755,62 @@ test "dragging a float bar moves that window and leaves the tiled bar" {
     try std.testing.expectEqual(@as(usize, 2), tabbed.frame(1).?.tabs.len);
     try std.testing.expectEqual(terminal, tabbed.frame(1).?.tabs[0]);
     try std.testing.expectEqual(firefox, tabbed.frame(1).?.tabs[1]);
+}
+
+test "dragging a float keeps the client under the bar and does not clear a matching surface" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const terminal = titledId(&conn, "Terminal");
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, otherBar(&conn, barNamed(&conn, 1)).surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 48, 38);
+    try conn.push(bytes.items);
+
+    const shifted = layout.Rect{ .x = 120, .y = 90, .width = 480, .height = 320 };
+    const client = layout.Rect{ .x = 120, .y = 118, .width = 480, .height = 292 };
+    var moving = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer moving.deinit();
+    try std.testing.expectEqual(shifted, moving.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expectEqual(client, moving.placement(terminal).?.rect);
+    try std.testing.expectEqual(shifted.y + @as(i32, @intCast(conn.adapter.session.theme.bar_size)), client.y);
+
+    bytes.clearRetainingCapacity();
+    const drawn = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, drawn);
+    try conn.push(bytes.items);
+    const proposals = conn.adapter.proposals();
+    try std.testing.expect(std.mem.indexOf(u8, proposals, "set_position 11 120 118\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, proposals, "set_content_clip_box 11") == null);
+    try std.testing.expectEqual(@as(i32, 120), otherBar(&conn, barNamed(&conn, 1)).x);
+    try std.testing.expectEqual(@as(i32, 90), otherBar(&conn, barNamed(&conn, 1)).y);
 }
 
 test "dragging a float edge resizes it and a short click does not" {
@@ -8707,6 +8847,11 @@ fn oneWindow(out: *std.ArrayList(u8), id: u32, title: []const u8) !void {
     const window = try server(out, gpa, 4, op_window_event);
     try putU32(out, gpa, id);
     end(out, window);
+    try titleOf(out, id, title);
+}
+
+fn titleOf(out: *std.ArrayList(u8), id: u32, title: []const u8) !void {
+    const gpa = std.testing.allocator;
     const named = try server(out, gpa, id, 4);
     try putString(out, gpa, title);
     end(out, named);
