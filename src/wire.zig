@@ -851,7 +851,7 @@ pub const Conn = struct {
         const id = self.selectedIn(pane) orelse return;
         switch (kind) {
             .collapse => {
-                if (self.paneCollapsed(pane)) {
+                if (self.controlCollapsed(pane)) {
                     self.adapter.apply(.{ .expand = .{ .id = id } }) catch {};
                 } else {
                     self.adapter.apply(.{ .collapse = .{ .id = id } }) catch {};
@@ -942,7 +942,7 @@ pub const Conn = struct {
         list.row_y = anchor.y;
         list.width = output.width;
         list.height = output.height;
-        list.collapsed = self.paneCollapsed(pane);
+        list.collapsed = self.controlCollapsed(pane);
         list.flown = self.paneFlyout(pane);
         list.pinned = self.windowPinned(self.selectedIn(pane));
         list.maximized = self.windowMaximized(self.selectedIn(pane));
@@ -1135,6 +1135,13 @@ pub const Conn = struct {
             if (frame.selected) |id| return self.adapter.session.isFlyout(id);
         }
         return false;
+    }
+
+    fn controlCollapsed(self: *const Conn, pane: u32) bool {
+        if (self.adapter.session.chromeSelected(pane)) |id| {
+            if (self.adapter.session.isFloatDocked(id)) return true;
+        }
+        return self.paneCollapsed(pane);
     }
 
     fn paneCollapsed(self: *const Conn, pane: u32) bool {
@@ -5364,7 +5371,7 @@ test "the bar list collapses the pane and expands it again" {
     try std.testing.expect(!opened.placement(terminal).?.visible);
 }
 
-test "the bar list collapses a float to its bar" {
+test "the bar list docks a collapsed float and expand restores it" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
     try conn.start();
@@ -5421,52 +5428,29 @@ test "the bar list collapses a float to its bar" {
     const firefox = titledId(&conn, "Firefox");
     var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer arranged.deinit();
-    const placed = arranged.placement(terminal).?;
-    try std.testing.expect(placed.floating);
-    try std.testing.expect(placed.collapsed);
-    try std.testing.expect(!placed.visible);
-    try std.testing.expectEqual(@as(u32, 0), placed.rect.height);
-    const bar = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 28 };
-    var found = false;
-    for (arranged.frames) |frame| {
-        if (layout.floatBarWindow(frame.pane) == null) continue;
-        found = true;
-        try std.testing.expect(frame.collapsed);
-        try std.testing.expectEqual(bar, frame.bar);
-        try std.testing.expectEqual(@as(u32, 0), frame.content.height);
-    }
-    try std.testing.expect(found);
+    try std.testing.expect(conn.adapter.session.isFloatDocked(terminal));
+    try std.testing.expect(!arranged.placement(terminal).?.floating);
+    try std.testing.expect(arranged.placement(terminal).?.visible);
+    try std.testing.expect(arranged.frame(layout.floatBarPane(terminal)) == null);
+    for (arranged.frames) |frame| try std.testing.expect(layout.floatBarWindow(frame.pane) == null);
     try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 800, .height = 28 }, arranged.frame(1).?.bar);
-    try std.testing.expect(arranged.placement(firefox).?.visible);
+    try std.testing.expect(!arranged.placement(firefox).?.visible);
 
     bytes.clearRetainingCapacity();
     const shrunk = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, shrunk);
     try conn.push(bytes.items);
-    const strip = otherBar(&conn, barNamed(&conn, 1));
-    try std.testing.expectEqual(@as(i32, 80), strip.x);
-    try std.testing.expectEqual(@as(i32, 60), strip.y);
-    try std.testing.expectEqual(@as(u32, 480), strip.width);
-    try std.testing.expectEqual(@as(u32, 28), strip.height);
     try std.testing.expectEqual(@as(usize, 0), zeroBuffers(&conn));
+    try std.testing.expectEqual(@as(usize, 1), conn.bars.items.len);
+    try std.testing.expectEqual(@as(u32, 800), conn.bars.items[0].width);
 
-    bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, strip.surface, 8, 8);
-    try pointerClick(&bytes, pointer, 0x111, 1);
-    try pointerClick(&bytes, pointer, 0x111, 0);
-    try conn.push(bytes.items);
-    const expand = conn.list orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(color_selected, conn.menuPixel(92, 200).?);
-    bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, expand.surface, 112, 204);
-    try pointerClick(&bytes, pointer, 0x110, 1);
-    try pointerClick(&bytes, pointer, 0x110, 0);
-    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .expand = .{ .id = terminal } });
     var opened = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer opened.deinit();
     try std.testing.expectEqual(layout.Rect{ .x = 80, .y = 88, .width = 480, .height = 292 }, opened.placement(terminal).?.rect);
     try std.testing.expect(opened.placement(terminal).?.visible);
     try std.testing.expect(!opened.placement(terminal).?.collapsed);
+    try std.testing.expect(opened.placement(terminal).?.floating);
     try std.testing.expectEqual(layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, opened.placement(firefox).?.rect);
 }
 

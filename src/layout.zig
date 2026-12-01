@@ -531,6 +531,10 @@ const Window = struct {
     parent: ?WindowId,
     floating: bool,
     pane: ?NodeId,
+    /// Pane this float returns to when it is collapsed. Set when it leaves a pane.
+    home_pane: ?NodeId = null,
+    /// Collapsed float sitting as a tab. Expand restores `place`.
+    float_docked: bool = false,
     place: ?Rect,
     workspace: WorkspaceId,
     /// Null stays on output 1 when that monitor exists, otherwise the first one.
@@ -550,6 +554,8 @@ const Pane = struct {
     label_mode: LabelMode = .name,
     name_orientation: NameOrientation = .horizontal,
     collapsed: bool = false,
+    /// Thin strip that holds collapsed floats which have no home pane.
+    dock: bool = false,
     /// Edge used when the pane has no tab yet.
     preferred: TabEdge = .top,
     /// One list per edge, in enum order: top, bottom, left, right.
@@ -609,7 +615,7 @@ const LayoutSlot = enum { root, first, second };
 
 const LayoutKind = union(enum) {
     split: struct { axis: SplitAxis, ratio: u16 },
-    pane: struct { collapsed: bool, preferred: TabEdge },
+    pane: struct { collapsed: bool, preferred: TabEdge, dock: bool = false },
 };
 
 const LayoutNode = struct {
@@ -630,6 +636,8 @@ const LayoutRow = struct {
     flyout: bool = false,
     home: ?WorkspaceId = null,
     floating: bool = false,
+    /// Collapsed float tabbed into a pane. Expand restores `place`.
+    float_docked: bool = false,
     edge: TabEdge = .top,
     index: usize = 0,
     pane_key: u32 = 0,
@@ -674,6 +682,7 @@ const StoredRow = struct {
     flyout: bool,
     home: ?WorkspaceId,
     floating: bool,
+    float_docked: bool = false,
     edge: TabEdge,
     index: usize,
     pane_key: u32,
@@ -1374,9 +1383,19 @@ pub const Session = struct {
         return window.pinned;
     }
 
-    /// True when this bar's pane, or its parentless float, is drawn collapsed.
+    /// A collapsed float tabbed into a pane. Expand restores its float.
+    pub fn isFloatDocked(self: *const Session, id: WindowId) bool {
+        const window = self.at(id) orelse return false;
+        return window.float_docked;
+    }
+
+    /// True when this bar's controls should offer expand.
+    /// A docked float does, and so does a collapsed pane or a collapsed float.
     /// A maximized float is not drawn collapsed.
     pub fn chromeCollapsed(self: *const Session, pane: NodeId) bool {
+        if (self.chromeSelected(pane)) |id| {
+            if (self.isFloatDocked(id)) return true;
+        }
         if (floatBarWindow(pane)) |id| {
             if (self.isMaximized(id)) return false;
             const window = self.at(id) orelse return false;
@@ -2015,6 +2034,7 @@ pub const Session = struct {
     }
 
     fn windowCollapsed(self: *const Session, window: Window) bool {
+        if (window.float_docked) return true;
         if (window.pane) |pane_id| {
             const node = self.nodes.items[pane_id] orelse return window.collapsed;
             return switch (node) {
@@ -2247,8 +2267,8 @@ pub const Session = struct {
             .close => |target| try self.cmdClose(target),
             .pin => |target| self.setPinned(try self.resolve(target), true),
             .unpin => |target| self.setPinned(try self.resolve(target), false),
-            .collapse => |target| self.setCollapsed(try self.resolve(target), true),
-            .expand => |target| self.setCollapsed(try self.resolve(target), false),
+            .collapse => |target| try self.setCollapsed(try self.resolve(target), true),
+            .expand => |target| try self.setCollapsed(try self.resolve(target), false),
             .maximize => |target| self.cmdMaximize(try self.resolve(target)),
             .unmaximize => self.workspaces.items[self.focused_workspace].maximized = null,
             .place => |spec| self.cmdPlace(try self.resolve(spec.target), spec.rect),
@@ -2379,6 +2399,7 @@ pub const Session = struct {
         window.floating = true;
         window.flyout = false;
         window.collapsed = false;
+        window.float_docked = false;
         self.focusWindow(id);
     }
 
@@ -2555,12 +2576,139 @@ pub const Session = struct {
         self.atMut(id).pinned = pinned;
     }
 
-    fn setCollapsed(self: *Session, id: WindowId, collapsed: bool) void {
+    fn setCollapsed(self: *Session, id: WindowId, collapsed: bool) !void {
         self.focusWindow(id);
+        if (collapsed) {
+            if (self.at(id).?.float_docked) return;
+            const window = self.at(id).?;
+            // A parentless float joins a pane. A dialog still shrinks in place.
+            if (window.pane == null and window.parent == null) {
+                try self.dockFloat(id);
+                return;
+            }
+            if (window.pane) |pane| {
+                self.paneMut(pane).collapsed = true;
+            } else {
+                self.atMut(id).collapsed = true;
+            }
+            return;
+        }
+        if (self.at(id).?.float_docked) {
+            self.restoreFloat(id);
+            return;
+        }
         if (self.at(id).?.pane) |pane| {
-            self.paneMut(pane).collapsed = collapsed;
+            self.paneMut(pane).collapsed = false;
         } else {
-            self.atMut(id).collapsed = collapsed;
+            self.atMut(id).collapsed = false;
+        }
+    }
+
+    /// Tab a parentless float into the pane it left, or a thin bottom dock.
+    /// `place` is the geometry expand restores.
+    fn dockFloat(self: *Session, id: WindowId) !void {
+        self.clearMaximize(id);
+        if (self.at(id).?.place == null) {
+            const bounds = self.floatBounds(self.at(id).?);
+            self.atMut(id).place = clampRect(default_float, bounds);
+        }
+        const dest = self.usableHome(id) orelse try self.ensureDockPane(id);
+        const edge: TabEdge = if (self.paneIsDock(dest)) .bottom else self.defaultEdge(dest);
+        try self.addTab(dest, id, edge);
+        self.atMut(id).float_docked = true;
+        self.atMut(id).collapsed = false;
+        self.focusWindow(id);
+    }
+
+    fn restoreFloat(self: *Session, id: WindowId) void {
+        const place = self.at(id).?.place orelse default_float;
+        self.atMut(id).float_docked = false;
+        self.atMut(id).collapsed = false;
+        self.atMut(id).place = place;
+        if (self.at(id).?.pane != null) self.detachFromPane(id);
+        self.atMut(id).floating = true;
+        self.atMut(id).flyout = false;
+        self.clearMaximize(id);
+        self.focusWindow(id);
+    }
+
+    fn floatBounds(self: *const Session, window: Window) Rect {
+        const output_id = self.outputOf(window);
+        if (self.outputIndex(output_id)) |index| {
+            const info = self.outputs.items[index];
+            return .{ .x = 0, .y = 0, .width = info.logicalWidth(), .height = info.logicalHeight() };
+        }
+        return .{ .x = 0, .y = 0, .width = 8192, .height = 8192 };
+    }
+
+    fn usableHome(self: *const Session, id: WindowId) ?NodeId {
+        const window = self.at(id) orelse return null;
+        const pane = window.home_pane orelse return null;
+        if (pane >= self.nodes.items.len) return null;
+        const node = self.nodes.items[pane] orelse return null;
+        switch (node) {
+            .split => return null,
+            .pane => |item| {
+                const ws = self.workspaceIndexOfPane(pane) orelse return null;
+                if (self.workspaces.items[ws].id != window.workspace) return null;
+                if (item.dock) return pane;
+                if (self.tabCount(pane) == 0) return null;
+                if (self.outputs.items.len >= 2 and !self.paneSharesOutput(item, window)) return null;
+                return pane;
+            },
+        }
+    }
+
+    fn paneSharesOutput(self: *const Session, pane: Pane, window: Window) bool {
+        const output_id = self.outputOf(window);
+        for (pane.bars) |bar| {
+            for (bar.items) |tab| if (self.windowOn(tab, output_id)) return true;
+        }
+        return false;
+    }
+
+    fn paneIsDock(self: *const Session, id: NodeId) bool {
+        const node = self.nodes.items[id] orelse return false;
+        return switch (node) {
+            .pane => |pane| pane.dock,
+            .split => false,
+        };
+    }
+
+    fn ensureDockPane(self: *Session, id: WindowId) !NodeId {
+        const window = self.at(id).?;
+        const ws_index = self.workspaceIndex(window.workspace).?;
+        if (self.findDock(ws_index)) |pane| return pane;
+        const dock = try self.allocNode(.{ .pane = .{
+            .collapsed = true,
+            .preferred = .bottom,
+            .dock = true,
+        } });
+        const root = self.workspaces.items[ws_index].root;
+        if (root == null) {
+            self.workspaces.items[ws_index].root = dock;
+            return dock;
+        }
+        const split = try self.allocNode(.{ .split = .{
+            .axis = .vertical,
+            .ratio_bps = 5000,
+            .first = root.?,
+            .second = dock,
+        } });
+        self.workspaces.items[ws_index].root = split;
+        return dock;
+    }
+
+    fn findDock(self: *const Session, ws_index: usize) ?NodeId {
+        const root = self.workspaces.items[ws_index].root orelse return null;
+        return self.findDockIn(root);
+    }
+
+    fn findDockIn(self: *const Session, id: NodeId) ?NodeId {
+        const node = self.nodes.items[id] orelse return null;
+        switch (node) {
+            .pane => |pane| return if (pane.dock) id else null,
+            .split => |split| return self.findDockIn(split.first) orelse self.findDockIn(split.second),
         }
     }
 
@@ -2662,6 +2810,7 @@ pub const Session = struct {
         if (!stayed) window.flyout = false;
         window.workspace = ws_id;
         window.collapsed = false;
+        window.float_docked = false;
         self.workspaces.items[ws_index].focused_pane = pane_id;
         self.workspaces.items[ws_index].focused_window = id;
         self.focused_workspace = ws_index;
@@ -2810,9 +2959,11 @@ pub const Session = struct {
     fn detachFromPane(self: *Session, id: WindowId) void {
         const pane_id = self.at(id).?.pane orelse return;
         const window = self.atMut(id);
+        window.home_pane = pane_id;
         window.pane = null;
         window.floating = true;
         window.flyout = false;
+        window.float_docked = false;
         self.removeTab(pane_id, id);
     }
 
@@ -2932,6 +3083,9 @@ pub const Session = struct {
     }
 
     fn freeNode(self: *Session, id: NodeId) void {
+        for (self.windows.items) |*window| {
+            if (window.home_pane == id) window.home_pane = null;
+        }
         self.freeNodeContents(&self.nodes.items[id]);
     }
 
@@ -3338,8 +3492,8 @@ pub const Session = struct {
             const visible = self.floatVisible(window, ws.maximized);
             const depth = self.dialogDepth(window.id);
             var client = rect;
-            // A parentless float keeps a bar, and a collapsed one keeps only that bar.
-            // A dialog stays a bare rectangle over its parent.
+            // A parentless float keeps a bar. Collapse docks it, so this only
+            // draws a float that was already collapsed. A dialog stays bare.
             if (window.parent == null and visible) {
                 const outer = if (collapsed) barStrip(rect, window.chrome_edge, self.theme.bar_size) else rect;
                 var present: [4]bool = @splat(false);
@@ -3503,6 +3657,8 @@ pub const Session = struct {
                 .parent = window.parent,
                 .floating = window.floating,
                 .pane = window.pane,
+                .home_pane = window.home_pane,
+                .float_docked = window.float_docked,
                 .place = window.place,
                 .workspace = window.workspace,
                 .output = window.output,
@@ -3591,6 +3747,7 @@ pub const Session = struct {
                     .label_mode = pane.label_mode,
                     .name_orientation = pane.name_orientation,
                     .collapsed = pane.collapsed,
+                    .dock = pane.dock,
                     .preferred = pane.preferred,
                     .bars = bars,
                     .selected = pane.selected,
@@ -4916,6 +5073,7 @@ fn materializePlan(self: *Session, plan: *LayoutPlan) !void {
                     const id = try self.allocNode(.{ .pane = .{
                         .collapsed = pane.collapsed,
                         .preferred = pane.preferred,
+                        .dock = pane.dock,
                     } });
                     plan.nodes.items[index].live = id;
                     if (parent_key == 0) {
@@ -5028,6 +5186,8 @@ fn placeSaved(self: *Session, id: WindowId, title: []const u8, parent: ?WindowId
     self.atMut(id).home = row.home;
     self.atMut(id).flyout = row.flyout;
     self.atMut(id).chrome_edge = row.chrome;
+    if (row.place) |rect| self.atMut(id).place = rect;
+    self.atMut(id).float_docked = row.float_docked and self.at(id).?.pane != null;
     if (row.icon) |path| {
         const copy = try self.gpa.dupe(u8, path);
         const window = self.atMut(id);
@@ -5112,8 +5272,8 @@ fn writeStoredNode(
             try writeStoredNode(self, writer, key_of, split.second, ws, key, .second);
         },
         .pane => |pane| {
-            try writer.print("pane {d} {d} {d} {s} {d} {s}\n", .{
-                key, ws, parent_key, @tagName(slot), @intFromBool(pane.collapsed), @tagName(pane.preferred),
+            try writer.print("pane {d} {d} {d} {s} {d} {s} {d}\n", .{
+                key, ws, parent_key, @tagName(slot), @intFromBool(pane.collapsed), @tagName(pane.preferred), @intFromBool(pane.dock),
             });
         },
     }
@@ -5156,6 +5316,7 @@ fn storedFromWindow(self: *const Session, window: Window, pane_key: u32, edge: T
         .flyout = window.flyout,
         .home = window.home,
         .floating = window.pane == null,
+        .float_docked = window.float_docked,
         .edge = edge,
         .index = index,
         .pane_key = if (window.pane == null) 0 else pane_key,
@@ -5188,6 +5349,7 @@ fn appendUnusedRows(self: *const Session, rows: *std.ArrayList(StoredRow), key_o
             .flyout = row.flyout,
             .home = row.home,
             .floating = row.floating,
+            .float_docked = row.float_docked,
             .edge = row.edge,
             .index = row.index,
             .pane_key = pane_key,
@@ -5244,7 +5406,7 @@ fn writeStoredRow(writer: *std.Io.Writer, row: StoredRow) !void {
     } else {
         try writer.writeAll("none ");
     }
-    try writer.print("{s} {d}", .{ @tagName(row.chrome), @intFromBool(row.maximize) });
+    try writer.print("{s} {d} {d}", .{ @tagName(row.chrome), @intFromBool(row.maximize), @intFromBool(row.float_docked) });
     if (row.icon) |path| {
         try writer.writeAll(" icon ");
         try writeLayoutTitle(writer, path);
@@ -5319,7 +5481,8 @@ fn parseLayoutLine(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) 
             } },
         });
     } else if (std.mem.eql(u8, tokens[0], "pane")) {
-        if (n != 7) return error.BadImage;
+        if (n != 7 and n != 8) return error.BadImage;
+        const dock = if (n == 8) try parseBool01(tokens[7]) else false;
         try appendLayoutNode(gpa, plan, .{
             .key = try parseKey(tokens[1]),
             .workspace = try parseU32(tokens[2]),
@@ -5328,6 +5491,7 @@ fn parseLayoutLine(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) 
             .kind = .{ .pane = .{
                 .collapsed = try parseBool01(tokens[5]),
                 .preferred = parseEdgeName(tokens[6]) orelse return error.BadImage,
+                .dock = dock,
             } },
         });
     } else return error.BadImage;
@@ -5346,7 +5510,7 @@ fn parseLayoutRow(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !
         head = head[0..icon_at];
         if (path.len != 0 and !std.mem.eql(u8, path, "none")) icon_text = path;
     }
-    var tokens: [18][]const u8 = undefined;
+    var tokens: [20][]const u8 = undefined;
     var n: usize = 0;
     var parts = std.mem.tokenizeScalar(u8, head, ' ');
     while (parts.next()) |part| {
@@ -5369,7 +5533,12 @@ fn parseLayoutRow(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !
         };
         cursor = 16;
     }
-    if (cursor + 2 != n) return error.BadImage;
+    var parked = false;
+    if (cursor + 2 == n) {
+        // Older layout files stop at the chrome edge and the maximize bit.
+    } else if (cursor + 3 == n) {
+        parked = try parseBool01(tokens[cursor + 2]);
+    } else return error.BadImage;
     const chrome = parseEdgeName(tokens[cursor]) orelse return error.BadImage;
     const maximize = try parseBool01(tokens[cursor + 1]);
     const copy = try gpa.dupe(u8, title);
@@ -5395,6 +5564,7 @@ fn parseLayoutRow(gpa: std.mem.Allocator, plan: *LayoutPlan, line: []const u8) !
         .place = place,
         .chrome = chrome,
         .maximize = maximize,
+        .float_docked = parked,
     });
 }
 
@@ -6236,6 +6406,125 @@ test "collapse shrinks a pane to the bar and the sibling takes the rest" {
     defer opened.deinit();
     try std.testing.expectEqual(@as(u32, 400), opened.frame(notes_pane).?.outer.width);
     try std.testing.expect(opened.placement(titled(&session, "Notes")).?.visible);
+}
+
+test "collapsing a float docks it in its home pane and expand restores the geometry" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const home = session.at(titled(&session, "Terminal")).?.pane.?;
+    const outer = Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    try session.apply(.{ .place = .{ .target = .{ .title = "Terminal" }, .rect = outer } });
+    const terminal = titled(&session, "Terminal");
+    try std.testing.expectEqual(home, session.at(terminal).?.home_pane.?);
+    try std.testing.expect(session.at(terminal).?.pane == null);
+
+    try session.apply(.{ .collapse = .{ .title = "Terminal" } });
+    try std.testing.expect(session.at(terminal).?.float_docked);
+    try std.testing.expectEqual(home, session.at(terminal).?.pane.?);
+    try std.testing.expect(!session.at(terminal).?.floating);
+    try std.testing.expectEqual(outer, session.at(terminal).?.place.?);
+    try std.testing.expectEqual(@as(usize, 2), session.tabCount(home));
+    var docked = try session.arrange(screen, session.gpa);
+    defer docked.deinit();
+    try std.testing.expect(docked.frame(floatBarPane(terminal)) == null);
+    try std.testing.expect(!docked.placement(terminal).?.floating);
+    try std.testing.expect(docked.placement(terminal).?.visible);
+    try std.testing.expect(!docked.placement(titled(&session, "Firefox")).?.visible);
+    for (docked.frames) |frame| try std.testing.expect(floatBarWindow(frame.pane) == null);
+
+    try session.apply(.{ .expand = .{ .title = "Terminal" } });
+    try std.testing.expect(!session.at(terminal).?.float_docked);
+    try std.testing.expect(session.at(terminal).?.pane == null);
+    var restored = try session.arrange(screen, session.gpa);
+    defer restored.deinit();
+    try std.testing.expectEqual(outer, restored.frame(floatBarPane(terminal)).?.outer);
+    try std.testing.expect(restored.placement(terminal).?.floating);
+    try std.testing.expect(restored.placement(terminal).?.visible);
+    try std.testing.expect(!restored.placement(terminal).?.collapsed);
+
+    try session.apply(.undo);
+    try std.testing.expect(session.at(terminal).?.float_docked);
+    try std.testing.expectEqual(home, session.at(terminal).?.pane.?);
+    var undocked = try session.arrange(screen, session.gpa);
+    defer undocked.deinit();
+    try std.testing.expect(undocked.frame(floatBarPane(terminal)) == null);
+    try session.apply(.undo);
+    try std.testing.expect(!session.at(terminal).?.float_docked);
+    try std.testing.expect(session.at(terminal).?.pane == null);
+    var back = try session.arrange(screen, session.gpa);
+    defer back.deinit();
+    try std.testing.expectEqual(outer, back.frame(floatBarPane(terminal)).?.outer);
+
+    // The remembered pane is gone, so the next collapse uses the bottom dock.
+    try session.apply(.{ .close = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Notes" } });
+    try session.apply(.{ .collapse = .{ .title = "Terminal" } });
+    const notes = session.at(titled(&session, "Notes")).?.pane.?;
+    const dock = session.at(terminal).?.pane.?;
+    try std.testing.expect(dock != notes);
+    try std.testing.expect(session.nodes.items[dock].?.pane.dock);
+    try std.testing.expect(session.at(terminal).?.float_docked);
+}
+
+test "a float with no home pane docks in a thin bottom pane that the next float reuses" {
+    var session = try fresh();
+    defer session.deinit();
+    const alpha = Rect{ .x = 40, .y = 50, .width = 300, .height = 200 };
+    const beta = Rect{ .x = 120, .y = 90, .width = 360, .height = 240 };
+    try session.apply(.{ .new_window = .{ .title = "Alpha", .floating = true } });
+    try session.apply(.{ .place = .{ .target = .{ .title = "Alpha" }, .rect = alpha } });
+    try session.apply(.{ .new_window = .{ .title = "Beta", .floating = true } });
+    try session.apply(.{ .place = .{ .target = .{ .title = "Beta" }, .rect = beta } });
+    try std.testing.expect(session.at(titled(&session, "Alpha")).?.home_pane == null);
+
+    try session.apply(.{ .collapse = .{ .title = "Alpha" } });
+    try session.apply(.{ .collapse = .{ .title = "Beta" } });
+    const dock = session.at(titled(&session, "Alpha")).?.pane.?;
+    try std.testing.expectEqual(dock, session.at(titled(&session, "Beta")).?.pane.?);
+    try std.testing.expect(session.nodes.items[dock].?.pane.dock);
+    try std.testing.expect(session.nodes.items[dock].?.pane.collapsed);
+    try std.testing.expect(session.at(titled(&session, "Alpha")).?.float_docked);
+    try std.testing.expect(session.at(titled(&session, "Beta")).?.float_docked);
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 572, .width = 800, .height = 28 }, arranged.frame(dock).?.outer);
+    try std.testing.expectEqual(@as(usize, 2), arranged.frame(dock).?.tabs.len);
+    for (arranged.frames) |frame| try std.testing.expect(floatBarWindow(frame.pane) == null);
+    try std.testing.expect(!arranged.placement(titled(&session, "Alpha")).?.floating);
+    try std.testing.expect(!arranged.placement(titled(&session, "Beta")).?.visible);
+
+    try session.apply(.{ .expand = .{ .title = "Beta" } });
+    try std.testing.expect(session.at(titled(&session, "Beta")).?.pane == null);
+    try std.testing.expectEqual(dock, session.at(titled(&session, "Alpha")).?.pane.?);
+    var lifted = try session.arrange(screen, session.gpa);
+    defer lifted.deinit();
+    try std.testing.expectEqual(beta, lifted.frame(floatBarPane(titled(&session, "Beta"))).?.outer);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 572, .width = 800, .height = 28 }, lifted.frame(dock).?.outer);
+
+    try session.apply(.undo);
+    try std.testing.expectEqual(dock, session.at(titled(&session, "Beta")).?.pane.?);
+    try std.testing.expect(session.at(titled(&session, "Beta")).?.float_docked);
+}
+
+test "a dialog collapse stays a float over its parent" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Save", .parent = .{ .title = "Firefox" } } });
+    try session.apply(.{ .collapse = .{ .title = "Save" } });
+    const save = titled(&session, "Save");
+    try std.testing.expect(session.at(save).?.floating);
+    try std.testing.expect(session.at(save).?.collapsed);
+    try std.testing.expect(!session.at(save).?.float_docked);
+    try std.testing.expect(session.at(save).?.pane == null);
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    try std.testing.expect(arranged.placement(save).?.floating);
+    try std.testing.expect(arranged.placement(save).?.collapsed);
+    try std.testing.expectEqual(@as(u32, 28), arranged.placement(save).?.rect.height);
+    try std.testing.expect(arranged.placement(titled(&session, "Firefox")).?.visible);
 }
 
 test "maximize fills the output and undo restores the split" {
