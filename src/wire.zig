@@ -23,6 +23,9 @@ const layout = @import("layout.zig");
 const outline = @import("outline.zig");
 const grants = @import("grants.zig");
 
+/// Liberation Sans Regular, SIL OFL 1.1. See share/fonts/LICENSE.LiberationSans.
+const builtin_face = @import("builtin_face").bytes;
+
 const display_id: u32 = 1;
 const op_sync: u16 = 0;
 const op_get_registry: u16 = 1;
@@ -818,7 +821,52 @@ pub const Conn = struct {
             self.pickGrant();
             return;
         }
+        if (self.controlAt(self.pointerGlobal())) |hit| {
+            self.pressControl(hit.pane, hit.kind);
+            return;
+        }
         self.pressTab();
+    }
+
+    const ControlHit = struct { pane: u32, kind: layout.BarControl };
+
+    fn controlAt(self: *const Conn, point: ?Point) ?ControlHit {
+        const at = point orelse return null;
+        for (self.bars.items) |*bar| {
+            if (bar.slots.items.len == 0 or bar.width == 0 or bar.height == 0) continue;
+            const boxes = layout.barControls(tabEdge(bar.edge[0..bar.edge_len]), @intCast(bar.width), @intCast(bar.height));
+            for (boxes) |box| {
+                if (box.width <= 0 or box.height <= 0) continue;
+                const left = bar.x + box.x;
+                const top = bar.y + box.y;
+                if (at.x < left or at.y < top) continue;
+                if (at.x >= left + box.width or at.y >= top + box.height) continue;
+                return .{ .pane = bar.pane, .kind = box.kind };
+            }
+        }
+        return null;
+    }
+
+    fn pressControl(self: *Conn, pane: u32, kind: layout.BarControl) void {
+        const id = self.selectedIn(pane) orelse return;
+        switch (kind) {
+            .collapse => {
+                if (self.paneCollapsed(pane)) {
+                    self.adapter.apply(.{ .expand = .{ .id = id } }) catch {};
+                } else {
+                    self.adapter.apply(.{ .collapse = .{ .id = id } }) catch {};
+                }
+            },
+            .maximize => {
+                if (self.windowMaximized(id)) {
+                    self.adapter.apply(.unmaximize) catch {};
+                } else {
+                    self.adapter.apply(.{ .maximize = .{ .id = id } }) catch {};
+                }
+            },
+            .close => self.adapter.apply(.{ .close = .{ .id = id } }) catch {},
+        }
+        self.markDirty();
     }
 
     fn overSheet(self: *const Conn) bool {
@@ -3452,6 +3500,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
         paintBorder(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.border, borderInk(theme));
         coverCorners(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.bar);
     }
+    paintBarControls(pixels, spec, theme, session);
     return pixels;
 }
 
@@ -3472,6 +3521,10 @@ fn paintIconPicture(pixels: []u32, spec: *const BarSpec, local_x: i32, local_y: 
 }
 
 fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme, face: ?*const layout.Face) !void {
+    if (face == null) {
+        try paintBundledTitle(gpa, pixels, spec, slot, ink, theme);
+        return;
+    }
     const edge = spec.edge[0..spec.edge_len];
     const side = std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right");
     const stacked = side or
@@ -3486,10 +3539,13 @@ fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot:
     const title = if (slot.paint_len > 0) slot.paint[0..slot.paint_len] else slot.name[0..slot.name_len];
     const step_x: i32 = @intCast(box.w + 1);
     const step_y: i32 = @intCast(box.h + 1);
+    const strip = controlStrip(spec);
     for (title, 0..) |raw, index| {
         const step: i32 = @intCast(index);
         const gx = if (stacked) origin_x else origin_x + step * step_x;
         const gy = if (stacked) origin_y + step * step_y else origin_y;
+        if (strip.horizontal and !stacked and gx >= strip.at) break;
+        if (!strip.horizontal and stacked and gy >= strip.at) break;
         const mask = try outlineMask(gpa, face, raw, box);
         defer if (mask) |bits| gpa.free(bits);
         var row: u32 = 0;
@@ -3497,10 +3553,169 @@ fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot:
             var col: u32 = 0;
             while (col < box.w) : (col += 1) {
                 if (!pixelOn(raw, col, row, box, face, mask)) continue;
-                stamp(pixels, spec, gx + @as(i32, @intCast(col)), gy + @as(i32, @intCast(row)), ink);
+                const px = gx + @as(i32, @intCast(col));
+                const py = gy + @as(i32, @intCast(row));
+                if (pastStrip(strip, px, py)) continue;
+                stamp(pixels, spec, px, py, ink);
             }
         }
     }
+}
+
+fn paintBundledTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme) !void {
+    const edge = spec.edge[0..spec.edge_len];
+    const side = std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right");
+    const stacked = side or
+        std.mem.eql(u8, spec.label[0..spec.label_len], "vertical-text") or
+        std.mem.eql(u8, spec.orient[0..spec.orient_len], "vertical");
+    const cap: u32 = if (theme.label_size == 0) 1 else theme.label_size;
+    const box = glyphBox(cap);
+    const pad: i32 = @intCast(theme.padding);
+    const local_x = slot.x - spec.x;
+    const local_y = slot.y - spec.y;
+    const origin_y: i32 = if (stacked) local_y + pad else local_y + glyphInset(slot.height, cap);
+    const mid_x: i32 = local_x + @as(i32, @intCast(slot.width / 2));
+    const slot_right = local_x + @as(i32, @intCast(slot.width));
+    const slot_bottom = local_y + @as(i32, @intCast(slot.height));
+    const strip = controlStrip(spec);
+    const title = if (slot.paint_len > 0) slot.paint[0..slot.paint_len] else slot.name[0..slot.name_len];
+    var pen_x: i32 = local_x + pad;
+    var pen_y: i32 = local_y + pad;
+    for (title) |raw| {
+        if (stacked) {
+            if (pen_y >= slot_bottom) break;
+            if (!strip.horizontal and pen_y >= strip.at) break;
+        } else if (pen_x >= slot_right or (strip.horizontal and pen_x >= strip.at)) {
+            break;
+        }
+        const placed = try outline.place(gpa, builtin_face, raw, cap);
+        if (placed) |letter| {
+            defer gpa.free(letter.mask);
+            const lift: i32 = @intCast(letter.em -| cap);
+            const gx: i32 = if (stacked) mid_x - @as(i32, @intCast(letter.advance / 2)) else pen_x;
+            const gy: i32 = (if (stacked) pen_y else origin_y) - lift;
+            if (stacked) {
+                if (!strip.horizontal and gy >= strip.at) break;
+            } else if (strip.horizontal and gx >= strip.at) break;
+            var row: u32 = 0;
+            while (row < letter.em) : (row += 1) {
+                var col: u32 = 0;
+                while (col < letter.em) : (col += 1) {
+                    const at = @as(usize, row) * letter.em + col;
+                    if (letter.mask[at] == 0) continue;
+                    const px = gx + @as(i32, @intCast(col));
+                    const py = gy + @as(i32, @intCast(row));
+                    if (px < local_x or py < local_y or px >= slot_right or py >= slot_bottom) continue;
+                    if (pastStrip(strip, px, py)) continue;
+                    stamp(pixels, spec, px, py, ink);
+                }
+            }
+            if (stacked) pen_y += @intCast(cap + 1) else pen_x += @intCast(letter.advance);
+        } else {
+            const step: i32 = @intCast(box.w + 1);
+            const gx: i32 = if (stacked) mid_x - @as(i32, @intCast(box.w / 2)) else pen_x;
+            const gy: i32 = if (stacked) pen_y else origin_y;
+            var row: u32 = 0;
+            while (row < box.h) : (row += 1) {
+                var col: u32 = 0;
+                while (col < box.w) : (col += 1) {
+                    if (!pixelOn(raw, col, row, box, null, null)) continue;
+                    const px = gx + @as(i32, @intCast(col));
+                    const py = gy + @as(i32, @intCast(row));
+                    if (px < local_x or py < local_y or px >= slot_right or py >= slot_bottom) continue;
+                    if (pastStrip(strip, px, py)) continue;
+                    stamp(pixels, spec, px, py, ink);
+                }
+            }
+            if (stacked) pen_y += step else pen_x += step;
+        }
+    }
+}
+
+const Strip = struct { horizontal: bool, at: i32 };
+
+fn controlStrip(spec: *const BarSpec) Strip {
+    const edge = tabEdge(spec.edge[0..spec.edge_len]);
+    const horizontal = edge == .top or edge == .bottom;
+    const limit: i32 = if (horizontal) @intCast(spec.width) else @intCast(spec.height);
+    if (spec.slots.items.len == 0 or spec.width == 0 or spec.height == 0) return .{ .horizontal = horizontal, .at = limit };
+    const boxes = layout.barControls(edge, @intCast(spec.width), @intCast(spec.height));
+    if (boxes[0].width <= 0 or boxes[0].height <= 0) return .{ .horizontal = horizontal, .at = limit };
+    return .{ .horizontal = horizontal, .at = if (horizontal) boxes[0].x else boxes[0].y };
+}
+
+fn pastStrip(strip: Strip, x: i32, y: i32) bool {
+    if (strip.horizontal) return x >= strip.at;
+    return y >= strip.at;
+}
+
+fn tabEdge(name: []const u8) layout.TabEdge {
+    if (std.mem.eql(u8, name, "bottom")) return .bottom;
+    if (std.mem.eql(u8, name, "left")) return .left;
+    if (std.mem.eql(u8, name, "right")) return .right;
+    return .top;
+}
+
+fn paintBarControls(pixels: []u32, spec: *const BarSpec, theme: layout.Theme, session: *const layout.Session) void {
+    if (spec.slots.items.len == 0 or spec.width == 0 or spec.height == 0) return;
+    const boxes = layout.barControls(tabEdge(spec.edge[0..spec.edge_len]), @intCast(spec.width), @intCast(spec.height));
+    const collapsed = session.chromeCollapsed(spec.pane);
+    const maximized = if (session.chromeSelected(spec.pane)) |id| session.isMaximized(id) else false;
+    for (boxes) |box| {
+        if (box.width <= 0 or box.height <= 0) continue;
+        fillRect(pixels, spec, box.x, box.y, @intCast(box.width), @intCast(box.height), theme.bar);
+        paintControlMark(pixels, spec, box, collapsed, maximized, theme.glyph);
+    }
+}
+
+fn paintControlMark(pixels: []u32, spec: *const BarSpec, box: layout.ControlBox, collapsed: bool, maximized: bool, color: u32) void {
+    const inset: i32 = 2;
+    if (box.width <= inset * 2 or box.height <= inset * 2) return;
+    const x = box.x + inset;
+    const y = box.y + inset;
+    const w = box.width - inset * 2;
+    const h = box.height - inset * 2;
+    strokeRect(pixels, spec, x, y, w, h, 1, color);
+    const cx = box.x + @divFloor(box.width, 2);
+    const cy = box.y + @divFloor(box.height, 2);
+    const arm: i32 = @max(@divFloor(@min(w, h), 5), 2);
+    const thick: i32 = if (@min(w, h) >= 16) 2 else 1;
+    switch (box.kind) {
+        .collapse => {
+            fillRect(pixels, spec, cx - arm, cy - @divFloor(thick, 2), @intCast(arm * 2), @intCast(thick), color);
+            if (collapsed) {
+                fillRect(pixels, spec, cx - @divFloor(thick, 2), cy - arm, @intCast(thick), @intCast(arm * 2), color);
+            }
+        },
+        .maximize => {
+            if (maximized) {
+                strokeRect(pixels, spec, cx - arm + 2, cy - arm, @max(arm * 2 - 1, 1), @max(arm * 2 - 1, 1), 1, color);
+                strokeRect(pixels, spec, cx - arm, cy - arm + 3, @max(arm * 2 - 1, 1), @max(arm * 2 - 1, 1), 1, color);
+            } else {
+                strokeRect(pixels, spec, cx - arm, cy - arm, @max(arm * 2, 1), @max(arm * 2, 1), 1, color);
+            }
+        },
+        .close => {
+            var i: i32 = -arm;
+            while (i <= arm) : (i += 1) {
+                stamp(pixels, spec, cx + i, cy + i, color);
+                stamp(pixels, spec, cx + i, cy + i + 1, color);
+                stamp(pixels, spec, cx + i, cy - i, color);
+                stamp(pixels, spec, cx + i, cy - i + 1, color);
+            }
+        },
+    }
+}
+
+fn strokeRect(pixels: []u32, spec: *const BarSpec, x: i32, y: i32, width: i32, height: i32, thick: i32, color: u32) void {
+    if (width <= 0 or height <= 0 or thick <= 0) return;
+    const w: u32 = @intCast(width);
+    const h: u32 = @intCast(height);
+    const t: u32 = @intCast(@min(thick, @min(width, height)));
+    fillRect(pixels, spec, x, y, w, t, color);
+    fillRect(pixels, spec, x, y + height - @as(i32, @intCast(t)), w, t, color);
+    fillRect(pixels, spec, x, y, t, h, color);
+    fillRect(pixels, spec, x + width - @as(i32, @intCast(t)), y, t, h, color);
 }
 
 fn glyphInset(span: u32, glyph_size: u32) i32 {
@@ -4959,10 +5174,8 @@ test "the edge list can label slots with a name, an icon, or an id" {
     end(&bytes, ids);
     try conn.push(bytes.items);
     // Panel 1 is Firefox, now selected. Panel 2 is Terminal.
-    try std.testing.expectEqual(color_ink, conn.barPixel(13, 4).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(11, 4).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(12, 304).?);
-    try std.testing.expectEqual(color_idle, conn.barPixel(11, 304).?);
+    try std.testing.expect(barRegionHas(&conn, 2, 2, 26, 28, color_ink));
+    try std.testing.expect(barRegionHas(&conn, 2, 300, 26, 328, color_selected));
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 8);
@@ -4977,8 +5190,7 @@ test "the edge list can label slots with a name, an icon, or an id" {
     const titles = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, titles);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_ink, conn.barPixel(11, 4).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(17, 4).?);
+    try std.testing.expect(barRegionHas(&conn, 2, 2, 26, 28, color_ink));
     var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer stayed.deinit();
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(stayed.frames[0].tabs[0]).?);
@@ -5299,12 +5511,13 @@ test "a parentless float paints its own bar and leaves the tiled bar" {
     try std.testing.expectEqual(@as(i32, 0), tiled.x);
     try std.testing.expectEqual(@as(i32, 0), tiled.y);
     try std.testing.expectEqual(@as(u32, 800), tiled.width);
-    try std.testing.expectEqual(color_ink, pixelOf(tiled, 4, 10));
+    try std.testing.expect(barHas(tiled, 4, 4, 80, 24, color_ink));
     try std.testing.expectEqual(@as(i32, 80), lifted.x);
     try std.testing.expectEqual(@as(i32, 60), lifted.y);
     try std.testing.expectEqual(@as(u32, 480), lifted.width);
     try std.testing.expectEqual(@as(u32, 28), lifted.height);
-    try std.testing.expectEqual(color_ink, pixelOf(lifted, 4, 10));
+    try std.testing.expect(barHas(lifted, 4, 4, 120, 24, color_ink));
+    try std.testing.expectEqual(color_idle, pixelOf(lifted, 452, 0));
 
     const output = conn.adapter.output orelse return error.TestExpectedEqual;
     var arranged = try conn.adapter.session.arrange(output, std.testing.allocator);
@@ -5332,7 +5545,7 @@ test "a parentless float paints its own bar and leaves the tiled bar" {
     const marked = otherBar(&conn, barNamed(&conn, 1));
     try std.testing.expectEqual(color_icon, pixelOf(marked, 0, 0));
     try std.testing.expectEqual(color_selected, pixelOf(marked, 4, 10));
-    try std.testing.expectEqual(color_ink, pixelOf(barNamed(&conn, 1), 4, 10));
+    try std.testing.expect(barHas(barNamed(&conn, 1), 4, 4, 80, 24, color_ink));
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, barNamed(&conn, 1).surface, 8, 8);
@@ -5560,6 +5773,18 @@ test "dragging a float edge resizes it and a short click does not" {
     try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
 }
 
+fn barHas(bar: *const Bar, x0: u32, y0: u32, x1: u32, y1: u32, color: u32) bool {
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            if (x >= bar.width or y >= bar.height or bar.pixels.len == 0) continue;
+            if (bar.pixels[y * bar.width + x] == color) return true;
+        }
+    }
+    return false;
+}
+
 fn pixelOf(bar: *const Bar, x: u32, y: u32) u32 {
     return bar.pixels[y * bar.width + x];
 }
@@ -5576,6 +5801,34 @@ fn otherBar(conn: *const Conn, pane_bar: *const Bar) *const Bar {
 
 fn titledId(conn: *const Conn, title: []const u8) layout.WindowId {
     return conn.adapter.session.findTitle(title).?;
+}
+
+fn barRegionHas(conn: *const Conn, x0: u32, y0: u32, x1: u32, y1: u32, color: u32) bool {
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            if (conn.barPixel(x, y)) |pixel| if (pixel == color) return true;
+        }
+    }
+    return false;
+}
+
+fn titleInkSpan(conn: *const Conn, x0: u32, x1: u32, color: u32) struct { top: u32, bottom: u32 } {
+    var top: ?u32 = null;
+    var bottom: u32 = 0;
+    if (conn.bars.items.len == 0) return .{ .top = 0, .bottom = 0 };
+    var y: u32 = 0;
+    while (y < conn.bars.items[0].height) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            if (conn.barPixel(x, y)) |pixel| if (pixel == color) {
+                if (top == null) top = y;
+                bottom = y;
+            };
+        }
+    }
+    return .{ .top = top orelse 0, .bottom = bottom };
 }
 
 test "the pointer hit region is the tab slots" {
@@ -5664,7 +5917,7 @@ test "a painted slot keeps the default arrow and the pointer" {
     try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(8, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(20, 14).?);
     try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(400, 8).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(425, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(600, 14).?);
     try std.testing.expect(regionHits(&conn, shell.surface, 8, 0));
     try std.testing.expect(regionHits(&conn, shell.surface, 20, 14));
     try std.testing.expect(regionHits(&conn, shell.surface, 425, 14));
@@ -6191,9 +6444,9 @@ test "a theme recolors the bar and the list and undo restores them" {
     end(&bytes, painted);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFF0000FF));
     try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(400, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFFFFF00), conn.barPixel(404, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 404, 4, 520, 24, 0xFFFFFF00));
     try std.testing.expectEqual(before + 1, conn.adapter.session.undoDepth());
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
@@ -7242,10 +7495,10 @@ test "a bdf font replaces the built-in title and list glyphs" {
     end(&bytes, render);
     try conn.push(bytes.items);
 
-    // Built-in F is ink at the top-left of the glyph. T is ink on the selected tab.
+    // The bundled face paints both titles before a bitmap replaces it.
     try std.testing.expect(conn.adapter.session.font_path == null);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 404, 4, 520, 24, 0xFF1A1A1A));
 
     var buf: [256]u8 = undefined;
     const loaded = try cli.parseLine("theme set --font examples/tiny.bdf", &buf);
@@ -7318,8 +7571,8 @@ test "a bdf font replaces the built-in title and list glyphs" {
     end(&bytes, restored);
     try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.font_path == null);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 404, 4, 520, 24, 0xFF1A1A1A));
 }
 
 test "a truetype face is rasterized at label size and an opentype face uses the same box" {
@@ -7426,7 +7679,7 @@ test "a truetype face is rasterized at label size and an opentype face uses the 
     end(&bytes, restored);
     try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.font_path == null);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
 }
 
 test "a name label paints the title into the tab slot" {
@@ -7444,13 +7697,220 @@ test "a name label paints the title into the tab slot" {
     end(&bytes, render);
     try conn.push(bytes.items);
 
-    // Firefox is the unselected left tab. F is a 5x7 glyph at (4, 10).
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(9, 10).?);
-    // Terminal is the selected right tab. T is dark ink on the light slot.
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(404, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(406, 11).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(404, 11).?);
+    // Firefox is the unselected left tab. The bundled face paints its title.
+    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
+    // Terminal is the selected right tab. Its title is dark ink on the light slot.
+    try std.testing.expect(barRegionHas(&conn, 404, 4, 520, 24, 0xFF1A1A1A));
+    // The control plates cover the right end of that focused slot.
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(772, 0).?);
+    try std.testing.expect(barRegionHas(&conn, 772, 2, 798, 26, 0xFFE6E6E6));
+}
+
+test "bar controls collapse maximize and close the focused window" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = &conn.bars.items[0];
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 20, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 730, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var collapsed = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer collapsed.deinit();
+    try std.testing.expect(collapsed.frames[0].collapsed);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 730, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var opened = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer opened.deinit();
+    try std.testing.expect(!opened.frames[0].collapsed);
+
+    const firefox = conn.adapter.session.findTitle("Firefox") orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 758, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isMaximized(firefox));
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 758, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(!conn.adapter.session.isMaximized(firefox));
+
+    try conn.adapter.session.apply(.{ .pin = .focused });
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 786, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") != null);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
+
+    try conn.adapter.session.apply(.{ .unpin = .focused });
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 786, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
+}
+
+test "a float bar control does not drag and the title still does" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    const output = conn.adapter.output orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const terminal = titledId(&conn, "Terminal");
+    const home = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    const floated = otherBar(&conn, barNamed(&conn, 1));
+    try std.testing.expectEqual(@as(u32, 480), floated.width);
+    try std.testing.expectEqual(@as(u32, 28), floated.height);
+
+    try conn.adapter.session.apply(.{ .pin = .focused });
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, floated.surface, 466, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 506, 40);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var pinned = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer pinned.deinit();
+    try std.testing.expectEqual(home, pinned.frame(layout.floatBarPane(terminal)).?.outer);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
+
+    try conn.adapter.session.apply(.{ .unpin = .focused });
+    // No motion between these clicks. A motion repaints, and a maximized float's
+    // bar moves, so the second click would miss the control it just pressed.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, floated.surface, 438, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    var restored = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer restored.deinit();
+    try std.testing.expect(!conn.adapter.session.isMaximized(terminal));
+    try std.testing.expectEqual(home, restored.frame(layout.floatBarPane(terminal)).?.outer);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, floated.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 48, 38);
+    try conn.push(bytes.items);
+    var moved = try conn.adapter.session.arrange(output, std.testing.allocator);
+    defer moved.deinit();
+    try std.testing.expectEqual(layout.Rect{ .x = 120, .y = 90, .width = 480, .height = 320 }, moved.frame(layout.floatBarPane(terminal)).?.outer);
+}
+
+test "the bundled face is the builtin title and label-size scales it" {
+    const small = (try outline.place(std.testing.allocator, builtin_face, 'H', 7)).?;
+    defer std.testing.allocator.free(small.mask);
+    const big = (try outline.place(std.testing.allocator, builtin_face, 'H', 14)).?;
+    defer std.testing.allocator.free(big.mask);
+    try std.testing.expect(small.mask.len != 5 * 7);
+    try std.testing.expect(big.em > small.em);
+    try std.testing.expect(big.advance > small.advance);
+    var ink: usize = 0;
+    for (small.mask) |bit| ink += bit;
+    try std.testing.expect(ink > 0);
+
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.font_path == null);
+    const at_seven = titleInkSpan(&conn, 4, 80, color_selected);
+    try std.testing.expect(at_seven.bottom > at_seven.top);
+
+    var buf: [64]u8 = undefined;
+    const scaled = try cli.parseLine("theme set --label-size 14", &buf);
+    switch (scaled) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+    const at_fourteen = titleInkSpan(&conn, 4, 80, color_selected);
+    try std.testing.expect(at_fourteen.bottom - at_fourteen.top > at_seven.bottom - at_seven.top);
+
+    const builtin = try cli.parseLine("theme set --font builtin", &buf);
+    switch (builtin) {
+        .layout => |cmd| try conn.adapter.apply(cmd),
+        else => return error.BadCommand,
+    }
+    try std.testing.expect(conn.adapter.session.font_path == null);
 }
 
 test "bar metrics move the title glyphs and thicken the right-click list" {
@@ -7486,11 +7946,10 @@ test "bar metrics move the title glyphs and thicken the right-click list" {
     end(&bytes, painted);
     try conn.push(bytes.items);
 
-    // Firefox is the unselected left tab. The old (4, 10) origin is padding now.
-    // F at label-size 14 starts at (10, 14) and still has ink on its last row.
+    // Firefox is the unselected left tab. Padding 10 leaves (4, 10) empty.
+    // label-size 14 still paints the bundled title inside the thicker bar.
     try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(10, 14).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(10, 27).?);
+    try std.testing.expect(barRegionHas(&conn, 10, 8, 90, 40, color_selected));
     try std.testing.expectEqual(color_idle, conn.barPixel(0, 41).?);
     // The 8px gap sits at x=396. The selected tab used to start at x=400.
     try std.testing.expectEqual(color_idle, conn.barPixel(400, 0).?);
@@ -7539,31 +7998,27 @@ test "a left or right bar draws each title down its slot" {
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(arranged.frames[0].tabs[0]).?);
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(arranged.frames[0].tabs[1]).?);
 
-    // F is the first glyph, centered in the 28px strip and at the top of the slot.
-    // The last letter of Firefox is below it, still inside the strip.
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(11, 4).?);
-    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(17, 4).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(11, 52).?);
-    // Terminal is the selected lower slot. T starts at the top of that slot.
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(11, 304).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(17, 304).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(11, 360).?);
+    // Firefox is stacked down the unselected top slot. Terminal is the selected lower slot.
+    try std.testing.expect(barRegionHas(&conn, 2, 2, 26, 40, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 2, 300, 26, 340, 0xFF1A1A1A));
+    // The three controls are stacked at the bottom of the strip.
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 572).?);
+    try std.testing.expect(barRegionHas(&conn, 2, 574, 26, 598, 0xFFE6E6E6));
 
     try conn.adapter.session.apply(.{ .change_edge = .right });
     bytes.clearRetainingCapacity();
     const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, again);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(11, 4).?);
-    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(17, 4).?);
+    try std.testing.expect(barRegionHas(&conn, 2, 2, 26, 40, 0xFFE6E6E6));
 
     try conn.adapter.session.apply(.{ .change_edge = .top });
     bytes.clearRetainingCapacity();
     const top = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, top);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(11, 4).?);
+    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
+    try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 0).?);
 }
 
 test "vertical text stacks the title down the tab" {
@@ -7584,8 +8039,8 @@ test "vertical text stacks the title down the tab" {
     end(&bytes, render);
     try conn.push(bytes.items);
 
-    // F sits at the top of the left slot, centered in a 400-wide span.
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(197, 4).?);
+    // The title is stacked at the top of the left slot, centered in that span.
+    try std.testing.expect(barRegionHas(&conn, 170, 2, 230, 28, 0xFFE6E6E6));
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(4, 10).?);
 }
 

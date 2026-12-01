@@ -10,12 +10,23 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The face lives under share/fonts so its license sits beside it. The
+    // module root is that directory, which is what @embedFile is allowed to read.
+    const builtin_face = b.createModule(.{
+        .root_source_file = b.path("share/fonts/face.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe = b.addExecutable(.{
         .name = "river-panels",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "builtin_face", .module = builtin_face },
+            },
         }),
     });
     b.installArtifact(exe);
@@ -32,6 +43,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "desk", .module = desk },
+                .{ .name = "builtin_face", .module = builtin_face },
             },
         }),
     });

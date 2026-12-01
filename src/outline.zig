@@ -57,6 +57,69 @@ pub fn raster(gpa: std.mem.Allocator, bytes: []const u8, code: u8, width: u32, h
     return mask;
 }
 
+pub const Placed = struct {
+    /// Square em mask, row-major, 0 empty and 1 ink.
+    mask: []u8,
+    em: u32,
+    /// Horizontal advance in pixels.
+    advance: u32,
+};
+
+/// Rasterize one character so its cap height is `cap_px`. The mask is the em
+/// square. The advance comes from hmtx, or the em when that table is absent.
+/// Null when the face has no such character.
+pub fn place(gpa: std.mem.Allocator, bytes: []const u8, code: u8, cap_px: u32) !?Placed {
+    if (cap_px == 0) return null;
+    const info = describe(bytes) orelse return null;
+    const gid = glyphOf(info, code) orelse return null;
+    if (gid == 0) return null;
+    const cap = capUnits(bytes, info.units);
+    const em_px64 = (@as(u64, cap_px) * info.units + cap / 2) / cap;
+    if (em_px64 == 0 or em_px64 > 256) return null;
+    const em_px: u32 = @intCast(em_px64);
+    const mask = (try raster(gpa, bytes, code, em_px, em_px)) orelse return null;
+    errdefer gpa.free(mask);
+    const adv_units = hAdvance(bytes, gid, info.units);
+    const advance64 = (@as(u64, adv_units) * em_px + info.units / 2) / info.units;
+    const advance: u32 = @intCast(@max(advance64, 1));
+    return .{ .mask = mask, .em = em_px, .advance = advance };
+}
+
+fn namedTable(bytes: []const u8, tag: []const u8) ?[]const u8 {
+    if (bytes.len < 12 or !isOutline(bytes)) return null;
+    const ntables = ru16(bytes, 4) orelse return null;
+    if (ntables == 0 or ntables > 64) return null;
+    return findTable(bytes, ntables, tag);
+}
+
+fn capUnits(bytes: []const u8, units: u16) u16 {
+    const os2 = namedTable(bytes, "OS/2") orelse return capFallback(units);
+    if (os2.len < 90) return capFallback(units);
+    const version = ru16(os2, 0) orelse return capFallback(units);
+    if (version < 2) return capFallback(units);
+    const cap = ru16(os2, 88) orelse return capFallback(units);
+    if (cap == 0 or cap > units) return capFallback(units);
+    return cap;
+}
+
+fn capFallback(units: u16) u16 {
+    const scaled = units * 7 / 10;
+    return if (scaled == 0) units else scaled;
+}
+
+fn hAdvance(bytes: []const u8, gid: u16, units: u16) u16 {
+    const hhea = namedTable(bytes, "hhea") orelse return units;
+    if (hhea.len < 36) return units;
+    const nmetrics = ru16(hhea, 34) orelse return units;
+    if (nmetrics == 0) return units;
+    const hmtx = namedTable(bytes, "hmtx") orelse return units;
+    const index: usize = if (gid < nmetrics) gid else nmetrics - 1;
+    const at = index * 4;
+    if (hmtx.len < at + 2) return units;
+    const adv = ru16(hmtx, at) orelse return units;
+    return if (adv == 0) 1 else adv;
+}
+
 const Info = struct {
     bytes: []const u8,
     units: u16,
@@ -950,4 +1013,20 @@ test "tiny outline fixtures rasterize the em bar into the label box" {
     const open = (try raster(std.testing.allocator, otf, 'F', 5, 7)).?;
     defer std.testing.allocator.free(open);
     try std.testing.expectEqualSlices(u8, face, open);
+}
+
+test "place scales the cap and still finds a missing character" {
+    const ttf = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "examples/tiny.ttf", std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(ttf);
+    const small = (try place(std.testing.allocator, ttf, 'F', 7)).?;
+    defer std.testing.allocator.free(small.mask);
+    const big = (try place(std.testing.allocator, ttf, 'F', 14)).?;
+    defer std.testing.allocator.free(big.mask);
+    try std.testing.expect(big.em > small.em);
+    try std.testing.expect(big.advance >= small.advance);
+    try std.testing.expect(small.mask.len == small.em * small.em);
+    var ink: usize = 0;
+    for (small.mask) |bit| ink += bit;
+    try std.testing.expect(ink > 0);
+    try std.testing.expect((try place(std.testing.allocator, ttf, 'T', 7)) == null);
 }

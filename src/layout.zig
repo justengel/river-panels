@@ -50,6 +50,44 @@ pub fn floatBarWindow(pane: NodeId) ?WindowId {
     if (pane & float_bar_bit == 0) return null;
     return pane & ~float_bar_bit;
 }
+
+pub const BarControl = enum { collapse, maximize, close };
+
+pub const ControlBox = struct {
+    kind: BarControl,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+};
+
+/// Three hit targets on the trailing end of a bar, in order: collapse, maximize, close.
+/// Coordinates are local to the bar. A bar too small to hold them returns empty boxes.
+pub fn barControls(edge: TabEdge, width: i32, height: i32) [3]ControlBox {
+    var boxes = [3]ControlBox{
+        .{ .kind = .collapse, .x = 0, .y = 0, .width = 0, .height = 0 },
+        .{ .kind = .maximize, .x = 0, .y = 0, .width = 0, .height = 0 },
+        .{ .kind = .close, .x = 0, .y = 0, .width = 0, .height = 0 },
+    };
+    if (width <= 0 or height <= 0) return boxes;
+    const horizontal = edge == .top or edge == .bottom;
+    const along: i32 = if (horizontal) width else height;
+    const across: i32 = if (horizontal) height else width;
+    var size: i32 = across;
+    if (size * 3 > along) size = @divFloor(along, 3);
+    if (size < 1) return boxes;
+    const start = along - size * 3;
+    const kinds = [_]BarControl{ .collapse, .maximize, .close };
+    for (kinds, 0..) |kind, index| {
+        const offset = start + @as(i32, @intCast(index)) * size;
+        if (horizontal) {
+            boxes[index] = .{ .kind = kind, .x = offset, .y = 0, .width = size, .height = across };
+        } else {
+            boxes[index] = .{ .kind = kind, .x = 0, .y = offset, .width = across, .height = size };
+        }
+    }
+    return boxes;
+}
 pub const max_undo: usize = 64;
 
 pub const Rect = struct {
@@ -94,7 +132,8 @@ pub const Theme = struct {
     padding: u32 = 4,
     /// Space between slots. Zero is the flush split the bars use today.
     gap: u32 = 0,
-    /// Glyph height. Width is 5/7 of this, so 7 is the 5 by 7 bitmap.
+    /// Glyph height. The bundled face scales its cap height to this.
+    /// A loaded bitmap still uses a cell 5/7 as wide.
     label_size: u32 = 7,
     /// Corner radius of a tab slot and a right-click row. Zero is square.
     radius: u32 = 0,
@@ -167,7 +206,7 @@ pub const Face = union(enum) {
     }
 };
 
-/// `builtin` is the 5 by 7 face. A path is a BDF, TrueType, or OpenType file.
+/// `builtin` is the bundled UI face. A path is a BDF, TrueType, or OpenType file.
 pub const FontPick = union(enum) {
     builtin,
     path: []const u8,
@@ -689,9 +728,9 @@ pub const Session = struct {
     background_path: ?[]u8 = null,
     /// Config file for this session. Null in a session that does not persist.
     theme_path: ?[]u8 = null,
-    /// Font path. Null is the built-in 5 by 7 face.
+    /// Font path. Null is the bundled UI face.
     font_path: ?[]u8 = null,
-    /// Parsed BDF or outline face. Null uses the built-in glyphs.
+    /// Parsed BDF or outline face. Null uses the bundled face for bar titles.
     face: ?Face = null,
     /// Owner file that holds the passphrase hash. Null until a store is named.
     lock_path: ?[]u8 = null,
@@ -1333,6 +1372,36 @@ pub const Session = struct {
     pub fn isPinned(self: *const Session, id: WindowId) bool {
         const window = self.at(id) orelse return false;
         return window.pinned;
+    }
+
+    /// True when this bar's pane, or its parentless float, is drawn collapsed.
+    /// A maximized float is not drawn collapsed.
+    pub fn chromeCollapsed(self: *const Session, pane: NodeId) bool {
+        if (floatBarWindow(pane)) |id| {
+            if (self.isMaximized(id)) return false;
+            const window = self.at(id) orelse return false;
+            return window.collapsed;
+        }
+        if (pane >= self.nodes.items.len) return false;
+        const node = self.nodes.items[pane] orelse return false;
+        return switch (node) {
+            .pane => |held| held.collapsed,
+            .split => false,
+        };
+    }
+
+    /// The window the bar's controls act on. A float bar is that float.
+    pub fn chromeSelected(self: *const Session, pane: NodeId) ?WindowId {
+        if (floatBarWindow(pane)) |id| {
+            if (self.at(id) == null) return null;
+            return id;
+        }
+        if (pane >= self.nodes.items.len) return null;
+        const node = self.nodes.items[pane] orelse return null;
+        return switch (node) {
+            .pane => |held| held.selected,
+            .split => null,
+        };
     }
 
     pub fn isLocked(self: *const Session) bool {
@@ -6095,6 +6164,37 @@ test "pin refuses close and does not become an undo entry" {
     try session.apply(.{ .close = .focused });
     try std.testing.expect(session.findTitle("Firefox") == null);
     try std.testing.expect(session.workspaces.items[0].root == null);
+}
+
+test "bar controls sit on the trailing end" {
+    const top = barControls(.top, 800, 28);
+    try std.testing.expectEqual(BarControl.collapse, top[0].kind);
+    try std.testing.expectEqual(BarControl.maximize, top[1].kind);
+    try std.testing.expectEqual(BarControl.close, top[2].kind);
+    try std.testing.expectEqual(@as(i32, 716), top[0].x);
+    try std.testing.expectEqual(@as(i32, 744), top[1].x);
+    try std.testing.expectEqual(@as(i32, 772), top[2].x);
+    try std.testing.expectEqual(@as(i32, 28), top[0].width);
+    try std.testing.expectEqual(@as(i32, 28), top[0].height);
+    try std.testing.expectEqual(@as(i32, 800), top[2].x + top[2].width);
+    try std.testing.expect(top[0].x > 0);
+    try std.testing.expect(top[0].x + top[0].width == top[1].x);
+    try std.testing.expect(top[1].x + top[1].width == top[2].x);
+
+    const side = barControls(.left, 28, 600);
+    try std.testing.expectEqual(BarControl.close, side[2].kind);
+    try std.testing.expectEqual(@as(i32, 0), side[2].x);
+    try std.testing.expectEqual(@as(i32, 28), side[2].width);
+    try std.testing.expectEqual(@as(i32, 516), side[0].y);
+    try std.testing.expectEqual(@as(i32, 600), side[2].y + side[2].height);
+
+    const tight = barControls(.bottom, 10, 10);
+    try std.testing.expect(tight[0].width > 0);
+    try std.testing.expectEqual(@as(i32, 10), tight[2].x + tight[2].width);
+    try std.testing.expect(tight[0].x + tight[0].width <= tight[1].x);
+
+    const none = barControls(.right, 0, 28);
+    try std.testing.expectEqual(@as(i32, 0), none[2].height);
 }
 
 test "a pinned dialog refuses to let its parent close" {
