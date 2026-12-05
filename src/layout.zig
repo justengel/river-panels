@@ -63,6 +63,8 @@ pub const ControlBox = struct {
 
 /// Three hit targets on the trailing end of a bar, in order: collapse, maximize, close.
 /// Coordinates are local to the bar. A bar too small to hold them returns empty boxes.
+/// Each target is at least the bar thickness when there is room, with a 2px end pad
+/// and a 2px gap between buttons so the marks stay readable and easy to press.
 pub fn barControls(edge: TabEdge, width: i32, height: i32) [3]ControlBox {
     var boxes = [3]ControlBox{
         .{ .kind = .collapse, .x = 0, .y = 0, .width = 0, .height = 0 },
@@ -73,13 +75,19 @@ pub fn barControls(edge: TabEdge, width: i32, height: i32) [3]ControlBox {
     const horizontal = edge == .top or edge == .bottom;
     const along: i32 = if (horizontal) width else height;
     const across: i32 = if (horizontal) height else width;
+    const end_pad: i32 = 2;
+    const gap: i32 = 2;
+    const room = along - end_pad;
+    if (room < 3) return boxes;
     var size: i32 = across;
-    if (size * 3 > along) size = @divFloor(along, 3);
+    if (size * 3 + gap * 2 > room) size = @divFloor(room - gap * 2, 3);
+    if (size < 1) size = @divFloor(room, 3);
     if (size < 1) return boxes;
-    const start = along - size * 3;
+    const used = size * 3 + gap * 2;
+    const start = along - end_pad - used;
     const kinds = [_]BarControl{ .collapse, .maximize, .close };
     for (kinds, 0..) |kind, index| {
-        const offset = start + @as(i32, @intCast(index)) * size;
+        const offset = start + @as(i32, @intCast(index)) * (size + gap);
         if (horizontal) {
             boxes[index] = .{ .kind = kind, .x = offset, .y = 0, .width = size, .height = across };
         } else {
@@ -120,8 +128,8 @@ pub const Theme = struct {
     bar: u32 = 0xFF2C2C2C,
     /// The focused slot.
     selected: u32 = 0xFFE6E6E6,
-    /// A slot that is not focused.
-    unselected: u32 = 0xFF2C2C2C,
+    /// A slot that is not focused. Lighter than the bar so inactive tabs read.
+    unselected: u32 = 0xFF3A3A3A,
     /// Glyph on an unselected slot, and the right-click list text.
     glyph: u32 = 0xFFE6E6E6,
     /// Glyph on the focused slot.
@@ -133,7 +141,8 @@ pub const Theme = struct {
     /// Space between slots. Zero is the flush split the bars use today.
     gap: u32 = 0,
     /// Glyph height. The bundled face scales its cap height to this.
-    /// A loaded bitmap still uses a cell 5/7 as wide.
+    /// A loaded bitmap still uses a cell 5/7 as wide. `theme set --label-size 12`
+    /// reads closer to normal UI text on a 28px bar.
     label_size: u32 = 7,
     /// Corner radius of a tab slot and a right-click row. Zero is square.
     radius: u32 = 0,
@@ -141,8 +150,8 @@ pub const Theme = struct {
     border: u32 = 0,
     /// Border color. Null follows the current glyph color.
     border_color: ?u32 = null,
-    /// Unselected slot under the pointer. Null uses the unselected color.
-    hover: ?u32 = null,
+    /// Unselected slot under the pointer. Distinct from unselected so hover reads.
+    hover: ?u32 = 0xFF4A4A4A,
 };
 
 /// A loaded BDF glyph. Bits are packed rows, leftmost pixel in the high bit.
@@ -6341,26 +6350,28 @@ test "bar controls sit on the trailing end" {
     try std.testing.expectEqual(BarControl.collapse, top[0].kind);
     try std.testing.expectEqual(BarControl.maximize, top[1].kind);
     try std.testing.expectEqual(BarControl.close, top[2].kind);
-    try std.testing.expectEqual(@as(i32, 716), top[0].x);
-    try std.testing.expectEqual(@as(i32, 744), top[1].x);
-    try std.testing.expectEqual(@as(i32, 772), top[2].x);
+    try std.testing.expectEqual(@as(i32, 710), top[0].x);
+    try std.testing.expectEqual(@as(i32, 740), top[1].x);
+    try std.testing.expectEqual(@as(i32, 770), top[2].x);
     try std.testing.expectEqual(@as(i32, 28), top[0].width);
     try std.testing.expectEqual(@as(i32, 28), top[0].height);
-    try std.testing.expectEqual(@as(i32, 800), top[2].x + top[2].width);
+    try std.testing.expectEqual(@as(i32, 798), top[2].x + top[2].width);
     try std.testing.expect(top[0].x > 0);
-    try std.testing.expect(top[0].x + top[0].width == top[1].x);
-    try std.testing.expect(top[1].x + top[1].width == top[2].x);
+    try std.testing.expect(top[0].x + top[0].width + 2 == top[1].x);
+    try std.testing.expect(top[1].x + top[1].width + 2 == top[2].x);
+    // Hit targets stay bar-thick, with a gap between each button and a 2px end pad.
+    try std.testing.expect(top[2].x + top[2].width < 800);
 
     const side = barControls(.left, 28, 600);
     try std.testing.expectEqual(BarControl.close, side[2].kind);
     try std.testing.expectEqual(@as(i32, 0), side[2].x);
     try std.testing.expectEqual(@as(i32, 28), side[2].width);
-    try std.testing.expectEqual(@as(i32, 516), side[0].y);
-    try std.testing.expectEqual(@as(i32, 600), side[2].y + side[2].height);
+    try std.testing.expectEqual(@as(i32, 510), side[0].y);
+    try std.testing.expectEqual(@as(i32, 598), side[2].y + side[2].height);
 
     const tight = barControls(.bottom, 10, 10);
     try std.testing.expect(tight[0].width > 0);
-    try std.testing.expectEqual(@as(i32, 10), tight[2].x + tight[2].width);
+    try std.testing.expectEqual(@as(i32, 8), tight[2].x + tight[2].width);
     try std.testing.expect(tight[0].x + tight[0].width <= tight[1].x);
 
     const none = barControls(.right, 0, 28);
@@ -6731,7 +6742,7 @@ test "theme set replaces the colors and undo restores them" {
     try std.testing.expectEqualStrings(
         \\bar 2C2C2C
         \\selected E6E6E6
-        \\unselected 2C2C2C
+        \\unselected 3A3A3A
         \\glyph E6E6E6
         \\glyph-selected 1A1A1A
         \\bar-size 28
@@ -6741,7 +6752,7 @@ test "theme set replaces the colors and undo restores them" {
         \\radius 0
         \\border 0
         \\border-color glyph
-        \\hover unselected
+        \\hover 4A4A4A
         \\font builtin
         \\
     , shown);
@@ -6777,7 +6788,7 @@ test "theme set replaces the colors and undo restores them" {
         \\radius 0
         \\border 0
         \\border-color glyph
-        \\hover unselected
+        \\hover 4A4A4A
         \\font builtin
         \\
     , painted);
@@ -6891,6 +6902,7 @@ test "a theme is saved in the config store and a new session loads it" {
     var session = try fresh();
     defer session.deinit();
     const store = "/tmp/river-panels-theme-store/theme";
+    _ = std.os.linux.unlink(store);
     try session.loadTheme(store);
 
     const painted = Theme{
@@ -6936,7 +6948,7 @@ test "a theme is saved in the config store and a new session loads it" {
     const missing =
         \\bar AA0000
         \\selected E6E6E6
-        \\unselected 2C2C2C
+        \\unselected 3A3A3A
         \\glyph E6E6E6
         \\glyph-selected 1A1A1A
         \\background image /tmp/river-panels-no-such-wallpaper.png

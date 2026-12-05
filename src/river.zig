@@ -65,6 +65,10 @@ const Tracked = struct {
     reproposed: bool = false,
     /// A content clip is currently applied. A later matching commit clears it.
     clipped: bool = false,
+    /// Last clip box sent for this window. Re-sending the same box every
+    /// render shifts the buffer and the float looks empty while it moves.
+    clip_w: u32 = 0,
+    clip_h: u32 = 0,
     close_requested: bool = false,
 };
 
@@ -289,24 +293,11 @@ pub const Adapter = struct {
                     });
                     // The placement rect is the content box. A float that commits
                     // a larger surface is clipped to that box. A tile is left alone.
-                    // A matching surface is left alone. Clipping it on every
-                    // render shifts the buffer and the window looks empty
-                    // while its bar moves. A larger commit is still clipped
-                    // to the content box under the bar.
-                    if (!manage and p.floating) {
-                        const larger = committed_w != null and committed_h != null and
-                            (committed_w.? > p.rect.width or committed_h.? > p.rect.height);
-                        if (larger) {
-                            try self.write("set_content_clip_box {d} 0 0 {d} {d}\n", .{
-                                protocol,
-                                p.rect.width,
-                                p.rect.height,
-                            });
-                            self.windows.items[index].clipped = true;
-                        } else if (self.windows.items[index].clipped) {
-                            try self.write("set_content_clip_box {d} 0 0 0 0\n", .{protocol});
-                            self.windows.items[index].clipped = false;
-                        }
+                    // A matching surface is left alone. The same clip box is not
+                    // sent again: re-clipping on every render shifts the buffer
+                    // and the window looks empty while its bar moves.
+                    if (!manage) {
+                        try self.syncFloatClip(index, protocol, p);
                     }
                 }
             }
@@ -417,6 +408,33 @@ pub const Adapter = struct {
         while (link < self.windows.items.len) : (link += 1) {
             try self.linkParent(link);
         }
+    }
+
+    /// Clip an oversized float once. Clear the clip when the surface matches
+    /// or the window is no longer floating. The same box is not resent.
+    fn syncFloatClip(self: *Adapter, index: usize, protocol: Id, placed: layout.Placement) !void {
+        const committed_w = self.windows.items[index].committed_w;
+        const committed_h = self.windows.items[index].committed_h;
+        const larger = placed.floating and committed_w != null and committed_h != null and
+            (committed_w.? > placed.rect.width or committed_h.? > placed.rect.height);
+        if (larger) {
+            const want_w = placed.rect.width;
+            const want_h = placed.rect.height;
+            const same = self.windows.items[index].clipped and
+                self.windows.items[index].clip_w == want_w and
+                self.windows.items[index].clip_h == want_h;
+            if (same) return;
+            try self.write("set_content_clip_box {d} 0 0 {d} {d}\n", .{ protocol, want_w, want_h });
+            self.windows.items[index].clipped = true;
+            self.windows.items[index].clip_w = want_w;
+            self.windows.items[index].clip_h = want_h;
+            return;
+        }
+        if (!self.windows.items[index].clipped) return;
+        try self.write("set_content_clip_box {d} 0 0 0 0\n", .{protocol});
+        self.windows.items[index].clipped = false;
+        self.windows.items[index].clip_w = 0;
+        self.windows.items[index].clip_h = 0;
     }
 
     /// A parent event can arrive before that parent is admitted. Remember it
@@ -642,6 +660,30 @@ test "a larger float is clipped to the content box and a matching tile is not" {
     try expectMissing(adapter.proposals(), "set_content_clip_box 10");
     try expectMissing(adapter.proposals(), "propose_dimensions");
     try expectHas(adapter.proposals(), "set_position 10 0 28\n");
+
+    // A second render keeps the same clip. Re-sending it empties the float.
+    try adapter.push(.render_start);
+    try expectMissing(adapter.proposals(), "set_content_clip_box");
+    try expectHas(adapter.proposals(), "set_position 11 80 88\n");
+
+    // A drag moves the client under the bar without touching the clip again.
+    adapter.session.movePlace(adapter.session.findTitle("Terminal").?, .{
+        .x = 120,
+        .y = 90,
+        .width = 480,
+        .height = 320,
+    });
+    try adapter.push(.render_start);
+    try expectMissing(adapter.proposals(), "set_content_clip_box");
+    try expectHas(adapter.proposals(), "set_position 11 120 118\n");
+
+    // Docking clears the leftover clip so a tiled surface is not cut.
+    try adapter.apply(.{ .move_to_pane = .{
+        .target = .{ .title = "Terminal" },
+        .at = .{ .title = "Firefox" },
+    } });
+    try adapter.push(.render_start);
+    try expectHas(adapter.proposals(), "set_content_clip_box 11 0 0 0 0\n");
 }
 
 test "a flyout is shown over the other tab and is not a second window" {
