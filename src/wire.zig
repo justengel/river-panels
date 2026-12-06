@@ -458,7 +458,7 @@ pub const Conn = struct {
                 3 => try self.onAppId(object, &rest),
                 2 => try self.onDimensions(object, &rest),
                 5 => try self.onParent(object, &rest),
-                0 => try self.adapter.push(.{ .closed = object }),
+                0 => try self.forgetClosed(object),
                 else => {},
             }
             return;
@@ -1207,6 +1207,7 @@ pub const Conn = struct {
 
     fn closeList(self: *Conn) void {
         const list = self.list orelse return;
+        self.forgetSurface(list.surface);
         self.destroyObject(list.node) catch {};
         self.destroyObject(list.shell) catch {};
         self.destroyObject(list.surface) catch {};
@@ -2097,6 +2098,9 @@ pub const Conn = struct {
             const same = slot.width == spec.width and slot.height == spec.height and std.mem.eql(u32, slot.pixels, painted);
             if (same) {
                 self.gpa.free(painted);
+                // Slots can move while the pixels stay identical. Refresh the
+                // hit region so a closed tab cannot leave a dead click strip.
+                try self.setInputRegion(slot, slot.width, slot.height);
                 continue;
             }
             try self.commitBar(slot, spec.width, spec.height, painted);
@@ -2122,6 +2126,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.bars.items[index];
+            self.forgetSurface(gone.surface);
             try self.destroyObject(gone.node);
             try self.destroyObject(gone.shell);
             try self.destroyObject(gone.surface);
@@ -2177,6 +2182,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.drops.items[index];
+            self.forgetSurface(gone.surface);
             self.destroyObject(gone.node) catch {};
             self.destroyObject(gone.shell) catch {};
             self.destroyObject(gone.surface) catch {};
@@ -2329,6 +2335,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.covers.items[index];
+            self.forgetSurface(gone.surface);
             self.destroyObject(gone.node) catch {};
             self.destroyObject(gone.shell) catch {};
             self.destroyObject(gone.surface) catch {};
@@ -2592,6 +2599,7 @@ pub const Conn = struct {
 
     fn dropDesk(self: *Conn) !void {
         const desk = self.desk orelse return;
+        self.forgetSurface(desk.surface);
         try self.destroyObject(desk.node);
         try self.destroyObject(desk.shell);
         try self.destroyObject(desk.surface);
@@ -2672,6 +2680,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.grips.items[index];
+            self.forgetSurface(gone.surface);
             try self.destroyObject(gone.node);
             try self.destroyObject(gone.shell);
             try self.destroyObject(gone.surface);
@@ -2942,6 +2951,46 @@ pub const Conn = struct {
         end(&self.out, at);
     }
 
+    /// Drop local pointer state tied to a surface we are about to destroy so a
+    /// missing leave cannot leave tabs unclickable.
+    fn forgetSurface(self: *Conn, surface: u32) void {
+        if (self.pointer_surface == surface) self.pointer_surface = 0;
+    }
+
+    /// river_window_v1.closed: destroy the node, then the window, and drop any
+    /// drag that targeted it. Leaving those objects alive after closed lets
+    /// River reuse the slot badly and freezes chrome hit-testing.
+    fn forgetClosed(self: *Conn, window: u32) !void {
+        var layout_id: ?layout.WindowId = null;
+        for (self.adapter.windows.items) |item| {
+            if (item.protocol != window) continue;
+            layout_id = item.layout_id;
+            break;
+        }
+        const node = self.nodeOf(window);
+        try self.adapter.push(.{ .closed = window });
+        if (self.drag) |drag| {
+            var drop = false;
+            if (layout_id) |id| {
+                if (drag.window == id) drop = true;
+                if (drag.resize_window == id) drop = true;
+            }
+            if (drop) self.drag = null;
+        }
+        if (node) |held| {
+            try self.destroyObject(held);
+            var index: usize = 0;
+            while (index < self.nodes.items.len) {
+                if (self.nodes.items[index].window == window) {
+                    _ = self.nodes.orderedRemove(index);
+                    continue;
+                }
+                index += 1;
+            }
+        }
+        try self.destroyObject(window);
+    }
+
     fn forgetOutputChrome(self: *Conn, id: u32) void {
         var index: usize = 0;
         while (index < self.bars.items.len) {
@@ -2950,6 +2999,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.bars.items[index];
+            self.forgetSurface(gone.surface);
             self.destroyObject(gone.node) catch {};
             self.destroyObject(gone.shell) catch {};
             self.destroyObject(gone.surface) catch {};
@@ -2964,6 +3014,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.drops.items[index];
+            self.forgetSurface(gone.surface);
             self.destroyObject(gone.node) catch {};
             self.destroyObject(gone.shell) catch {};
             self.destroyObject(gone.surface) catch {};
@@ -2977,6 +3028,7 @@ pub const Conn = struct {
                 continue;
             }
             const gone = self.covers.items[index];
+            self.forgetSurface(gone.surface);
             self.destroyObject(gone.node) catch {};
             self.destroyObject(gone.shell) catch {};
             self.destroyObject(gone.surface) catch {};
@@ -3043,6 +3095,7 @@ pub const Conn = struct {
 
     fn dropGrant(self: *Conn) !void {
         const sheet = self.sheet orelse return;
+        self.forgetSurface(sheet.surface);
         self.destroyObject(sheet.node) catch {};
         self.destroyObject(sheet.shell) catch {};
         self.destroyObject(sheet.surface) catch {};
@@ -4351,6 +4404,91 @@ test "a float render clips a larger client to the content box" {
     try conn.push(bytes.items);
     try std.testing.expect(contentClip(&conn, 11, .{ 480, 292 }));
     try std.testing.expect(!contentClip(&conn, 10, null));
+}
+
+test "a closed window destroys its node then the window" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+
+    const node = conn.nodeOf(10) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 2), conn.nodes.items.len);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") != null);
+
+    const before = conn.out.items.len;
+    bytes.clearRetainingCapacity();
+    const closed = try server(&bytes, std.testing.allocator, 10, 0);
+    end(&bytes, closed);
+    try conn.push(bytes.items);
+
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") == null);
+    try std.testing.expect(conn.nodeOf(10) == null);
+    try std.testing.expectEqual(@as(usize, 1), conn.nodes.items.len);
+    try std.testing.expect(destroyedAfter(&conn, before, node));
+    try std.testing.expect(destroyedAfter(&conn, before, 10));
+    try std.testing.expect(destroyOrder(&conn, before, node, 10));
+}
+
+test "tabs stay clickable after a client closes under the pointer" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
+    try std.testing.expect(conn.drag != null);
+
+    bytes.clearRetainingCapacity();
+    const closed = try server(&bytes, std.testing.allocator, 10, 0);
+    end(&bytes, closed);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.drag == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") == null);
+
+    bytes.clearRetainingCapacity();
+    const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again);
+    try conn.push(bytes.items);
+
+    const bar = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), barNamed(&conn, 1).slots.items.len);
+    const rects = inputRects(&conn, bar.surface);
+    try std.testing.expect(rectCount(rects) >= 1);
+    try std.testing.expect(rectsHit(rects, 8, 8));
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, bar.surface, 8, 8);
+    try pointerButton(&bytes, pointer, 0);
+    try pointerButton(&bytes, pointer, 1);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
 }
 
 fn contentClip(conn: *const Conn, window: u32, size: ?[2]i32) bool {
@@ -8626,6 +8764,29 @@ test "the display path is the runtime directory plus the name" {
     defer std.testing.allocator.free(absolute);
     try std.testing.expectEqualStrings("/tmp/wayland-0", absolute);
     try std.testing.expectError(error.NoRuntimeDir, socketPath(std.testing.allocator, "wayland-0", null));
+}
+
+fn destroyedAfter(conn: *const Conn, before: usize, id: u32) bool {
+    var index: usize = before;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == id and item.view.opcode == 0 and item.view.body.len == 0) return true;
+        index = item.next;
+    }
+    return false;
+}
+
+fn destroyOrder(conn: *const Conn, before: usize, first: u32, second: u32) bool {
+    var saw_first: ?usize = null;
+    var saw_second: ?usize = null;
+    var index: usize = before;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.opcode == 0 and item.view.body.len == 0) {
+            if (item.view.object == first and saw_first == null) saw_first = index;
+            if (item.view.object == second and saw_second == null) saw_second = index;
+        }
+        index = item.next;
+    }
+    return saw_first != null and saw_second != null and saw_first.? < saw_second.?;
 }
 
 fn compositorGlobals(out: *std.ArrayList(u8)) !void {
