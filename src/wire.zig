@@ -433,7 +433,15 @@ pub const Conn = struct {
         const opcode: u16 = @truncate(std.mem.readInt(u32, msg[4..8], .little));
         var rest = msg[8..];
         if (object == display_id) {
-            if (opcode == 0) return error.Protocol;
+            if (opcode == 0) {
+                // wl_display.error: object, code, message. Log then fail so a
+                // bad request is visible in the nested desk log.
+                const bad = takeU32(&rest) catch 0;
+                const code = takeU32(&rest) catch 0;
+                const note = takeString(&rest) catch "";
+                std.debug.print("wl_display.error object={d} code={d} {s}\n", .{ bad, code, note });
+                return error.Protocol;
+            }
             return;
         }
         if (object == self.registry) {
@@ -2091,6 +2099,7 @@ pub const Conn = struct {
                 end(&self.out, at);
                 slot.placed = true;
             }
+            const slots_changed = !slotsMatch(slot.slots.items, spec.slots.items);
             slot.slots.clearRetainingCapacity();
             for (spec.slots.items) |tab| try slot.slots.append(self.gpa, tab);
             if (is_new) try born.append(self.gpa, slot.node);
@@ -2100,7 +2109,7 @@ pub const Conn = struct {
                 self.gpa.free(painted);
                 // Slots can move while the pixels stay identical. Refresh the
                 // hit region so a closed tab cannot leave a dead click strip.
-                try self.setInputRegion(slot, slot.width, slot.height);
+                if (slots_changed) try self.setInputRegion(slot, slot.width, slot.height);
                 continue;
             }
             try self.commitBar(slot, spec.width, spec.height, painted);
@@ -2962,12 +2971,15 @@ pub const Conn = struct {
     /// River reuse the slot badly and freezes chrome hit-testing.
     fn forgetClosed(self: *Conn, window: u32) !void {
         var layout_id: ?layout.WindowId = null;
+        var known = false;
         for (self.adapter.windows.items) |item| {
             if (item.protocol != window) continue;
             layout_id = item.layout_id;
+            known = true;
             break;
         }
         const node = self.nodeOf(window);
+        if (node != null) known = true;
         try self.adapter.push(.{ .closed = window });
         if (self.drag) |drag| {
             var drop = false;
@@ -2988,7 +3000,9 @@ pub const Conn = struct {
                 index += 1;
             }
         }
-        try self.destroyObject(window);
+        // Only destroy a window we tracked. A duplicate closed must not send a
+        // second destroy; that is a protocol error and drops the session.
+        if (known) try self.destroyObject(window);
     }
 
     fn forgetOutputChrome(self: *Conn, id: u32) void {
@@ -8764,6 +8778,16 @@ test "the display path is the runtime directory plus the name" {
     defer std.testing.allocator.free(absolute);
     try std.testing.expectEqualStrings("/tmp/wayland-0", absolute);
     try std.testing.expectError(error.NoRuntimeDir, socketPath(std.testing.allocator, "wayland-0", null));
+}
+
+fn slotsMatch(a: []const Slot, b: []const Slot) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (left.x != right.x or left.y != right.y) return false;
+        if (left.width != right.width or left.height != right.height) return false;
+        if (left.window != right.window or left.selected != right.selected) return false;
+    }
+    return true;
 }
 
 fn destroyedAfter(conn: *const Conn, before: usize, id: u32) bool {
