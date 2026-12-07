@@ -2851,6 +2851,18 @@ pub const Session = struct {
             }
         }
         self.fixAllFocus();
+        // Closing the last tabs destroys the pane. Keep an empty root so the
+        // desk still shows bar chrome and "drop here".
+        try self.ensureWorkspaceRoot();
+    }
+
+    fn ensureWorkspaceRoot(self: *Session) !void {
+        const ws = &self.workspaces.items[self.focused_workspace];
+        if (ws.root != null) return;
+        const pane = try self.allocNode(.{ .pane = .{} });
+        ws.root = pane;
+        ws.focused_pane = pane;
+        ws.focused_window = null;
     }
 
     fn cmdMaximize(self: *Session, id: WindowId) void {
@@ -7016,6 +7028,7 @@ test "close_pane removes every tab in the pane" {
     try std.testing.expect(session.findTitle("Firefox") == null);
     try std.testing.expect(session.findTitle("Terminal") == null);
     try std.testing.expectEqual(@as(usize, 0), session.tabCount(pane));
+    try std.testing.expect(session.workspaces.items[0].root != null);
     try std.testing.expectEqual(depth + 1, session.undoDepth());
     try session.apply(.undo);
     try std.testing.expect(session.findTitle("Firefox") != null);
