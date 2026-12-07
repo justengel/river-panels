@@ -304,12 +304,13 @@ pub const Adapter = struct {
 
             const visible = if (placed) |p| p.visible and !tiled_collapse else false;
             try self.write("{s} {d}\n", .{ if (visible) "show" else "hide", protocol });
-            // A tiled window sits against the bar. Server-side decoration and
-            // every edge tiled keep its resize border off the slots and the seam.
+            // Our panel bar is the window bar. Always ask for server-side
+            // decoration so decoration-aware clients drop their own CSD.
+            // Tiled edges still keep the resize border off the slots and seam.
             if (manage) {
                 if (placed) |p| {
+                    try self.write("use_ssd {d}\n", .{protocol});
                     if (!p.floating) {
-                        try self.write("use_ssd {d}\n", .{protocol});
                         try self.write("set_tiled {d} 15\n", .{protocol});
                     }
                 }
@@ -541,7 +542,8 @@ test "a tiled window is not given a resize edge" {
     } });
     try adapter.push(.manage_start);
     const floated = adapter.proposals();
-    try std.testing.expect(std.mem.indexOf(u8, floated, "use_ssd 11\n") == null);
+    // Floats still request SSD so the client drops CSD under our float bar.
+    try std.testing.expect(std.mem.indexOf(u8, floated, "use_ssd 11\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, floated, "set_tiled 11 ") == null);
     try std.testing.expect(std.mem.indexOf(u8, floated, "use_ssd 10\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, floated, "set_tiled 10 15\n") != null);
@@ -602,6 +604,7 @@ test "a dialog floats over its parent" {
         \\propose_dimensions 12 400 300
         \\set_position 12 200 164
         \\show 12
+        \\use_ssd 12
         \\place_above 12 10
         \\focus 12
         \\manage_finish
@@ -626,6 +629,7 @@ test "a floated window is placed above the tiled windows" {
         \\propose_dimensions 11 480 292
         \\set_position 11 80 88
         \\show 11
+        \\use_ssd 11
         \\place_top 11
         \\focus 11
         \\manage_finish
@@ -830,7 +834,7 @@ test "a parent announced after the window is tiled adopts it as a dialog" {
     try expectHas(adapter.proposals(), "set_position 11 200 164\n");
     try expectHas(adapter.proposals(), "show 11\n");
     try expectHas(adapter.proposals(), "place_above 11 10\n");
-    try expectMissing(adapter.proposals(), "use_ssd 11\n");
+    try expectHas(adapter.proposals(), "use_ssd 11\n");
     try expectMissing(adapter.proposals(), "set_tiled 11 15\n");
     try expectHas(adapter.proposals(), "set_position 10 0 28\n");
     try expectHas(adapter.proposals(), "focus 11\n");
@@ -903,7 +907,7 @@ test "a late parent puts the dialog on the parent's output" {
     try expectHas(adapter.proposals(), "place_above 11 10\n");
     try expectHas(adapter.proposals(), "set_position 10 800 28\n");
     try expectMissing(adapter.proposals(), "set_tiled 11 15\n");
-    try expectMissing(adapter.proposals(), "use_ssd 11\n");
+    try expectHas(adapter.proposals(), "use_ssd 11\n");
 
     const home = try chrome.writeOutputShell(&adapter.session, 1, std.testing.allocator);
     defer std.testing.allocator.free(home);

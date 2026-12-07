@@ -51,7 +51,7 @@ pub fn floatBarWindow(pane: NodeId) ?WindowId {
     return pane & ~float_bar_bit;
 }
 
-pub const BarControl = enum { collapse, maximize, close };
+pub const BarControl = enum { gear, collapse, maximize, close };
 
 pub const ControlBox = struct {
     kind: BarControl,
@@ -61,12 +61,41 @@ pub const ControlBox = struct {
     height: i32,
 };
 
-/// Three hit targets on the trailing end of a bar, in order: collapse, maximize, close.
-/// Coordinates are local to the bar. A bar too small to hold them returns empty boxes.
-/// Each target is at least the bar thickness when there is room, with a 2px end pad
-/// and a 2px gap between buttons so the marks stay readable and easy to press.
-pub fn barControls(edge: TabEdge, width: i32, height: i32) [3]ControlBox {
-    var boxes = [3]ControlBox{
+const bar_control_pad: i32 = 2;
+const bar_control_gap: i32 = 2;
+const bar_control_count: i32 = 4;
+
+pub const GripBox = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    width: i32 = 0,
+    height: i32 = 0,
+};
+
+/// Leading grip mark on a panel bar. Paint-only: clicks still hit the slot under it so
+/// the title can drag. Empty when the bar is too small for the trailing strip plus grip.
+pub fn barGrip(edge: TabEdge, width: i32, height: i32) GripBox {
+    if (width <= 0 or height <= 0) return .{};
+    const trailing = barControls(edge, width, height);
+    if (trailing[0].width <= 0 or trailing[0].height <= 0) return .{};
+    const horizontal = edge == .top or edge == .bottom;
+    const across: i32 = if (horizontal) height else width;
+    const size = if (horizontal) trailing[0].height else trailing[0].width;
+    const trailing_start = if (horizontal) trailing[0].x else trailing[0].y;
+    if (bar_control_pad + size + bar_control_gap > trailing_start) return .{};
+    if (horizontal) {
+        return .{ .x = bar_control_pad, .y = 0, .width = size, .height = across };
+    }
+    return .{ .x = 0, .y = bar_control_pad, .width = across, .height = size };
+}
+
+/// Four hit targets on the trailing end of a bar, in Herdr order: gear, collapse,
+/// maximize, close. Coordinates are local to the bar. A bar too small to hold them
+/// returns empty boxes. Each target is bar-thick when there is room, with a 2px end
+/// pad and a 2px gap between buttons so the marks stay readable and easy to press.
+pub fn barControls(edge: TabEdge, width: i32, height: i32) [4]ControlBox {
+    var boxes = [4]ControlBox{
+        .{ .kind = .gear, .x = 0, .y = 0, .width = 0, .height = 0 },
         .{ .kind = .collapse, .x = 0, .y = 0, .width = 0, .height = 0 },
         .{ .kind = .maximize, .x = 0, .y = 0, .width = 0, .height = 0 },
         .{ .kind = .close, .x = 0, .y = 0, .width = 0, .height = 0 },
@@ -75,19 +104,18 @@ pub fn barControls(edge: TabEdge, width: i32, height: i32) [3]ControlBox {
     const horizontal = edge == .top or edge == .bottom;
     const along: i32 = if (horizontal) width else height;
     const across: i32 = if (horizontal) height else width;
-    const end_pad: i32 = 2;
-    const gap: i32 = 2;
-    const room = along - end_pad;
-    if (room < 3) return boxes;
+    const room = along - bar_control_pad;
+    if (room < bar_control_count) return boxes;
     var size: i32 = across;
-    if (size * 3 + gap * 2 > room) size = @divFloor(room - gap * 2, 3);
-    if (size < 1) size = @divFloor(room, 3);
+    const gaps = bar_control_gap * (bar_control_count - 1);
+    if (size * bar_control_count + gaps > room) size = @divFloor(room - gaps, bar_control_count);
+    if (size < 1) size = @divFloor(room, bar_control_count);
     if (size < 1) return boxes;
-    const used = size * 3 + gap * 2;
-    const start = along - end_pad - used;
-    const kinds = [_]BarControl{ .collapse, .maximize, .close };
+    const used = size * bar_control_count + gaps;
+    const start = along - bar_control_pad - used;
+    const kinds = [_]BarControl{ .gear, .collapse, .maximize, .close };
     for (kinds, 0..) |kind, index| {
-        const offset = start + @as(i32, @intCast(index)) * (size + gap);
+        const offset = start + @as(i32, @intCast(index)) * (size + bar_control_gap);
         if (horizontal) {
             boxes[index] = .{ .kind = kind, .x = offset, .y = 0, .width = size, .height = across };
         } else {
@@ -6347,35 +6375,44 @@ test "pin refuses close and does not become an undo entry" {
 
 test "bar controls sit on the trailing end" {
     const top = barControls(.top, 800, 28);
-    try std.testing.expectEqual(BarControl.collapse, top[0].kind);
-    try std.testing.expectEqual(BarControl.maximize, top[1].kind);
-    try std.testing.expectEqual(BarControl.close, top[2].kind);
-    try std.testing.expectEqual(@as(i32, 710), top[0].x);
-    try std.testing.expectEqual(@as(i32, 740), top[1].x);
-    try std.testing.expectEqual(@as(i32, 770), top[2].x);
+    try std.testing.expectEqual(BarControl.gear, top[0].kind);
+    try std.testing.expectEqual(BarControl.collapse, top[1].kind);
+    try std.testing.expectEqual(BarControl.maximize, top[2].kind);
+    try std.testing.expectEqual(BarControl.close, top[3].kind);
+    try std.testing.expectEqual(@as(i32, 680), top[0].x);
+    try std.testing.expectEqual(@as(i32, 710), top[1].x);
+    try std.testing.expectEqual(@as(i32, 740), top[2].x);
+    try std.testing.expectEqual(@as(i32, 770), top[3].x);
     try std.testing.expectEqual(@as(i32, 28), top[0].width);
     try std.testing.expectEqual(@as(i32, 28), top[0].height);
-    try std.testing.expectEqual(@as(i32, 798), top[2].x + top[2].width);
+    try std.testing.expectEqual(@as(i32, 798), top[3].x + top[3].width);
     try std.testing.expect(top[0].x > 0);
     try std.testing.expect(top[0].x + top[0].width + 2 == top[1].x);
     try std.testing.expect(top[1].x + top[1].width + 2 == top[2].x);
+    try std.testing.expect(top[2].x + top[2].width + 2 == top[3].x);
     // Hit targets stay bar-thick, with a gap between each button and a 2px end pad.
-    try std.testing.expect(top[2].x + top[2].width < 800);
+    try std.testing.expect(top[3].x + top[3].width < 800);
+
+    const grip = barGrip(.top, 800, 28);
+    try std.testing.expectEqual(@as(i32, 2), grip.x);
+    try std.testing.expectEqual(@as(i32, 28), grip.width);
+    try std.testing.expectEqual(@as(i32, 28), grip.height);
+    try std.testing.expect(grip.x + grip.width < top[0].x);
 
     const side = barControls(.left, 28, 600);
-    try std.testing.expectEqual(BarControl.close, side[2].kind);
-    try std.testing.expectEqual(@as(i32, 0), side[2].x);
-    try std.testing.expectEqual(@as(i32, 28), side[2].width);
-    try std.testing.expectEqual(@as(i32, 510), side[0].y);
-    try std.testing.expectEqual(@as(i32, 598), side[2].y + side[2].height);
+    try std.testing.expectEqual(BarControl.close, side[3].kind);
+    try std.testing.expectEqual(@as(i32, 0), side[3].x);
+    try std.testing.expectEqual(@as(i32, 28), side[3].width);
+    try std.testing.expectEqual(@as(i32, 480), side[0].y);
+    try std.testing.expectEqual(@as(i32, 598), side[3].y + side[3].height);
 
     const tight = barControls(.bottom, 10, 10);
     try std.testing.expect(tight[0].width > 0);
-    try std.testing.expectEqual(@as(i32, 8), tight[2].x + tight[2].width);
+    try std.testing.expectEqual(@as(i32, 8), tight[3].x + tight[3].width);
     try std.testing.expect(tight[0].x + tight[0].width <= tight[1].x);
 
     const none = barControls(.right, 0, 28);
-    try std.testing.expectEqual(@as(i32, 0), none[2].height);
+    try std.testing.expectEqual(@as(i32, 0), none[3].height);
 }
 
 test "a pinned dialog refuses to let its parent close" {
