@@ -348,6 +348,22 @@ const GrantSheet = struct {
     pixels: []u32,
 };
 
+/// Confirm card for trailing panel-bar X close-all.
+const CloseAsk = struct {
+    surface: u32,
+    shell: u32,
+    node: u32,
+    pane: u32,
+    tab_count: usize,
+    ask_checked: bool = true,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    placed: bool = false,
+    pixels: []u32,
+};
+
 pub const Conn = struct {
     gpa: std.mem.Allocator,
     adapter: river.Adapter,
@@ -374,6 +390,7 @@ pub const Conn = struct {
     drag: ?Drag = null,
     list: ?EdgeList = null,
     sheet: ?GrantSheet = null,
+    close_ask: ?CloseAsk = null,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     outputs: std.ArrayList(OutputSlot) = .empty,
@@ -418,6 +435,7 @@ pub const Conn = struct {
         if (self.desk) |desk| self.gpa.free(desk.pixels);
         if (self.list) |list| self.gpa.free(list.pixels);
         if (self.sheet) |sheet| self.gpa.free(sheet.pixels);
+        if (self.close_ask) |ask| self.gpa.free(ask.pixels);
         for (self.maps.items) |map| {
             _ = linux.munmap(map.ptr, map.len);
             _ = linux.close(map.fd);
@@ -867,6 +885,10 @@ pub const Conn = struct {
             }
             return;
         }
+        if (self.close_ask != null) {
+            self.pressCloseAsk();
+            return;
+        }
         if (self.list != null) {
             if (self.listRow()) |pick| switch (pick) {
                 .edge => |edge| self.chooseEdge(edge),
@@ -1058,9 +1080,239 @@ pub const Conn = struct {
                     self.adapter.apply(.{ .maximize = .{ .id = id } }) catch {};
                 }
             },
-            .close => self.adapter.apply(.{ .close = .{ .id = id } }) catch {},
+            .close => {
+                self.requestClosePane(pane);
+                return;
+            },
         }
         self.markDirty();
+    }
+
+    fn requestClosePane(self: *Conn, pane: u32) void {
+        // Float chrome has no session tab list; treat it as one window to close.
+        if (self.paneTabCount(pane, 1) == 0) return;
+        if (self.adapter.session.ask_panel_close) {
+            self.openCloseAsk(pane);
+            return;
+        }
+        self.adapter.apply(.{ .close_pane = pane }) catch {};
+        self.markDirty();
+    }
+
+    fn openCloseAsk(self: *Conn, pane: u32) void {
+        const output = self.adapter.output orelse return;
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        self.closeList();
+        const card = layout.closeAskCard(self.adapter.session.theme);
+        const placed = layout.closeAskBox(output, self.adapter.session.theme);
+        if (self.close_ask == null) self.createCloseAsk() catch return;
+        const ask = &self.close_ask.?;
+        ask.pane = pane;
+        ask.tab_count = self.paneTabCount(pane, 1);
+        ask.ask_checked = true;
+        ask.x = placed.x;
+        ask.y = placed.y;
+        ask.width = @intCast(card.width);
+        ask.height = @intCast(card.height);
+        ask.placed = false;
+        self.paintCloseAsk() catch return;
+        self.placeCloseAsk() catch return;
+        self.setCursorDefault() catch {};
+    }
+
+    fn createCloseAsk(self: *Conn) !void {
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        self.close_ask = .{
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pane = 0,
+            .tab_count = 0,
+            .pixels = try self.gpa.alloc(u32, 0),
+        };
+    }
+
+    fn placeCloseAsk(self: *Conn) !void {
+        const ask = self.close_ask orelse return;
+        const x = ask.x + self.adapter.origin_x;
+        const y = ask.y + self.adapter.origin_y;
+        const mark = try begin(&self.out, self.gpa, ask.node, op_set_position);
+        try putI32(&self.out, self.gpa, x);
+        try putI32(&self.out, self.gpa, y);
+        end(&self.out, mark);
+        try self.raiseCloseAsk();
+    }
+
+    fn raiseCloseAsk(self: *Conn) !void {
+        const ask = self.close_ask orelse return;
+        const raised = try begin(&self.out, self.gpa, ask.node, op_place_top);
+        end(&self.out, raised);
+    }
+
+    fn dropCloseAsk(self: *Conn) void {
+        const ask = self.close_ask orelse return;
+        self.forgetSurface(ask.surface);
+        self.destroyObject(ask.node) catch {};
+        self.destroyObject(ask.shell) catch {};
+        self.destroyObject(ask.surface) catch {};
+        self.gpa.free(ask.pixels);
+        self.close_ask = null;
+    }
+
+    fn pressCloseAsk(self: *Conn) void {
+        const ask = self.close_ask orelse return;
+        if (self.pointer_surface != ask.surface) {
+            self.dropCloseAsk();
+            self.markDirty();
+            return;
+        }
+        const card = layout.closeAskCard(self.adapter.session.theme);
+        switch (layout.closeAskHit(card, self.pointer_x, self.pointer_y)) {
+            .checkbox => {
+                const next = &self.close_ask.?;
+                next.ask_checked = !next.ask_checked;
+                self.paintCloseAsk() catch {};
+            },
+            .cancel => {
+                self.dropCloseAsk();
+                self.markDirty();
+            },
+            .accept => {
+                const pane = ask.pane;
+                const keep_asking = ask.ask_checked;
+                self.dropCloseAsk();
+                self.adapter.session.ask_panel_close = keep_asking;
+                if (layout.panelCloseAskStoreFromEnv(self.gpa)) |path| {
+                    defer self.gpa.free(path);
+                    layout.savePanelCloseAsk(path, keep_asking) catch {};
+                } else |_| {}
+                self.adapter.apply(.{ .close_pane = pane }) catch {};
+                self.markDirty();
+            },
+            .elsewhere => {},
+        }
+    }
+
+    fn paintCloseAsk(self: *Conn) !void {
+        const ask = &self.close_ask.?;
+        const theme = self.adapter.session.theme;
+        const card = layout.closeAskCard(theme);
+        const width: u32 = @intCast(card.width);
+        const height: u32 = @intCast(card.height);
+        const count = try std.math.mul(u32, width, height);
+        const pixels = try self.gpa.alloc(u32, count);
+        errdefer self.gpa.free(pixels);
+        @memset(pixels, 0);
+        fillRaw(pixels, width, height, 0, 0, width, height, theme.unselected);
+        paintBorder(pixels, width, height, 0, 0, width, height, theme.radius, theme.border, borderInk(theme));
+        const box = glyphBox(theme.label_size);
+        const pad: i32 = @intCast(@max(theme.padding, 8));
+        try paintWord(self.gpa, pixels, width, height, "Close all tabs?", pad, pad, theme.glyph, box, self.activeFace());
+        var line: [48]u8 = undefined;
+        const detail = if (ask.tab_count == 1)
+            try std.fmt.bufPrint(&line, "1 window will close.", .{})
+        else
+            try std.fmt.bufPrint(&line, "{d} windows will close.", .{ask.tab_count});
+        try paintWord(self.gpa, pixels, width, height, detail, pad, pad + @as(i32, @intCast(box.h + 6)), theme.glyph, box, self.activeFace());
+
+        const check = card.checkbox;
+        fillRaw(pixels, width, height, check.x, check.y, @intCast(check.width), @intCast(check.height), theme.selected);
+        paintBorder(pixels, width, height, check.x, check.y, @intCast(check.width), @intCast(check.height), 0, 1, borderInk(theme));
+        if (ask.ask_checked) {
+            fillRaw(pixels, width, height, check.x + 3, check.y + 3, @intCast(check.width - 6), @intCast(check.height - 6), theme.glyph);
+        }
+        try paintWord(self.gpa, pixels, width, height, "Ask me each time", check.x + check.width + 8, check.y - 1, theme.glyph, box, self.activeFace());
+
+        fillRaw(pixels, width, height, card.cancel.x, card.cancel.y, @intCast(card.cancel.width), @intCast(card.cancel.height), theme.bar);
+        paintBorder(pixels, width, height, card.cancel.x, card.cancel.y, @intCast(card.cancel.width), @intCast(card.cancel.height), theme.radius, theme.border, borderInk(theme));
+        try paintWord(self.gpa, pixels, width, height, "Cancel", card.cancel.x + 16, card.cancel.y + glyphInset(@intCast(card.cancel.height), box.h), theme.glyph, box, self.activeFace());
+
+        fillRaw(pixels, width, height, card.accept.x, card.accept.y, @intCast(card.accept.width), @intCast(card.accept.height), theme.selected);
+        paintBorder(pixels, width, height, card.accept.x, card.accept.y, @intCast(card.accept.width), @intCast(card.accept.height), theme.radius, theme.border, borderInk(theme));
+        try paintWord(self.gpa, pixels, width, height, "Close", card.accept.x + 22, card.accept.y + glyphInset(@intCast(card.accept.height), box.h), theme.glyph_selected, box, self.activeFace());
+
+        try self.commitCloseAsk(pixels);
+    }
+
+    fn commitCloseAsk(self: *Conn, painted: []u32) !void {
+        const ask = &self.close_ask.?;
+        errdefer self.gpa.free(painted);
+        const width = ask.width;
+        const height = ask.height;
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-close-ask", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, ask.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, ask.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        // Full input region so Cancel / Close / checkbox stay clickable.
+        const region = self.allocId();
+        const made_region = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, made_region);
+        const added = try begin(&self.out, self.gpa, region, op_region_add);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, added);
+        const input = try begin(&self.out, self.gpa, ask.surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, input);
+        const drop = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, drop);
+        // Commit without shell sync: pointer opens this outside manage/render.
+        const committed = try begin(&self.out, self.gpa, ask.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(ask.pixels);
+        ask.pixels = painted;
     }
 
     fn overSheet(self: *const Conn) bool {
@@ -2436,6 +2688,12 @@ pub const Conn = struct {
         return sheet.pixels[y * sheet.width + x];
     }
 
+    pub fn askPixel(self: *const Conn, x: u32, y: u32) ?u32 {
+        const ask = self.close_ask orelse return null;
+        if (x >= ask.width or y >= ask.height) return null;
+        return ask.pixels[y * ask.width + x];
+    }
+
     pub fn flush(self: *Conn, socket: linux.fd_t, sent: *usize) !void {
         var fd_index: usize = 0;
         while (fd_index < self.out_fds.items.len and self.out_fds.items[fd_index].at < sent.*) {
@@ -2626,6 +2884,7 @@ pub const Conn = struct {
         try self.syncRubberband();
         try self.paintGrant();
         try self.raiseList();
+        try self.raiseCloseAsk();
         try self.paintCovers();
     }
 
@@ -3880,6 +4139,10 @@ pub fn runWayland(gpa: std.mem.Allocator, display: []const u8, runtime: ?[]const
     if (layout.idleStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
         layout.loadIdle(&conn.adapter.session, stored);
+    } else |_| {}
+    if (layout.panelCloseAskStoreFromEnv(gpa)) |stored| {
+        defer gpa.free(stored);
+        layout.loadPanelCloseAsk(&conn.adapter.session, stored);
     } else |_| {}
     if (layout.layoutStoreFromEnv(gpa)) |stored| {
         defer gpa.free(stored);
@@ -9175,6 +9438,15 @@ test "bar controls collapse maximize and close the focused window" {
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
+    // Trailing X opens confirm; pin still refuses close-all when accepted.
+    try std.testing.expect(conn.close_ask != null);
+    const pinned_ask = conn.close_ask orelse return error.TestExpectedEqual;
+    const pinned_card = layout.closeAskCard(conn.adapter.session.theme);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, pinned_ask.surface, pinned_card.accept.x + 4, pinned_card.accept.y + 4);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.findTitle("Firefox") != null);
     try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
 
@@ -9184,8 +9456,143 @@ test "bar controls collapse maximize and close the focused window" {
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask != null);
+    const ask = conn.close_ask orelse return error.TestExpectedEqual;
+    const card = layout.closeAskCard(conn.adapter.session.theme);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, ask.surface, card.accept.x + 4, card.accept.y + 4);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.findTitle("Firefox") == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") == null);
+}
+
+test "trailing close asks then closes every tab" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = &conn.bars.items[0];
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    try std.testing.expect(conn.adapter.session.ask_panel_close);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 786, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask != null);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") != null);
     try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
+    try std.testing.expectEqual(@as(usize, 2), conn.close_ask.?.tab_count);
+    try std.testing.expect(conn.askPixel(8, 8) != null);
+
+    const ask = conn.close_ask orelse return error.TestExpectedEqual;
+    const card = layout.closeAskCard(conn.adapter.session.theme);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, ask.surface, card.cancel.x + 4, card.cancel.y + 4);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") != null);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 786, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    const again = conn.close_ask orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, again.surface, card.accept.x + 4, card.accept.y + 4);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") == null);
+}
+
+test "unchecking ask me each time skips later prompts" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = &conn.bars.items[0];
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const card = layout.closeAskCard(conn.adapter.session.theme);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 786, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    const ask = conn.close_ask orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, ask.surface, card.checkbox.x + 1, card.checkbox.y + 1);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask != null);
+    try std.testing.expect(!conn.close_ask.?.ask_checked);
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, ask.surface, card.accept.x + 4, card.accept.y + 4);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask == null);
+    try std.testing.expect(!conn.adapter.session.ask_panel_close);
+    try std.testing.expect(conn.adapter.session.findTitle("Firefox") == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Terminal") == null);
+
+    try conn.adapter.apply(.{ .new_window = .{ .title = "One" } });
+    try conn.adapter.apply(.{ .new_window = .{ .title = "Two" } });
+    bytes.clearRetainingCapacity();
+    const again_render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, again_render);
+    try conn.push(bytes.items);
+    const bar = &conn.bars.items[0];
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, bar.surface, 786, 14);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.close_ask == null);
+    try std.testing.expect(conn.adapter.session.findTitle("One") == null);
+    try std.testing.expect(conn.adapter.session.findTitle("Two") == null);
 }
 
 test "a tab close control closes that window" {
@@ -9339,7 +9746,15 @@ test "a float bar control does not drag and the title still does" {
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, floated.surface, 466, 14);
     try pointerButton(&bytes, pointer, 1);
-    try pointerMotion(&bytes, pointer, 506, 40);
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    // Trailing X asks first; pin still keeps the float after Cancel.
+    try std.testing.expect(conn.close_ask != null);
+    const pinned_ask = conn.close_ask orelse return error.TestExpectedEqual;
+    const pinned_card = layout.closeAskCard(conn.adapter.session.theme);
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, pinned_ask.surface, pinned_card.cancel.x + 4, pinned_card.cancel.y + 4);
+    try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
     var pinned = try conn.adapter.session.arrange(output, std.testing.allocator);

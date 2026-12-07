@@ -123,6 +123,72 @@ pub fn barTrailStart(edge: TabEdge, width: i32, height: i32) i32 {
 /// maximize, close. Coordinates are local to the bar. A bar too small to hold them
 /// returns empty boxes. Each target is bar-thick when there is room, with a 2px end
 /// pad and a 2px gap between buttons so the marks stay readable and easy to press.
+/// Hit regions for the panel-close confirm dialog, in output-local pixels.
+pub const CloseAskHit = enum { checkbox, cancel, accept, elsewhere };
+
+pub const CloseAskBox = struct {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    checkbox: ControlBox,
+    cancel: ControlBox,
+    accept: ControlBox,
+};
+
+/// Confirm card in local coordinates (origin at the card's top-left).
+pub fn closeAskCard(theme: Theme) CloseAskBox {
+    const width: i32 = 320;
+    const height: i32 = 148;
+    const pad: i32 = @intCast(@max(theme.padding, 8));
+    const check: i32 = 14;
+    const btn_w: i32 = 88;
+    const btn_h: i32 = 28;
+    const check_y = 72;
+    const btn_y = height - pad - btn_h;
+    const accept_x = width - pad - btn_w;
+    const cancel_x = accept_x - pad - btn_w;
+    return .{
+        .x = 0,
+        .y = 0,
+        .width = width,
+        .height = height,
+        .checkbox = .{ .kind = .close, .x = pad, .y = check_y, .width = check, .height = check },
+        .cancel = .{ .kind = .close, .x = cancel_x, .y = btn_y, .width = btn_w, .height = btn_h },
+        .accept = .{ .kind = .close, .x = accept_x, .y = btn_y, .width = btn_w, .height = btn_h },
+    };
+}
+
+/// Centered confirm card for trailing-X close-all. Hits use absolute output coords.
+pub fn closeAskBox(output: Rect, theme: Theme) CloseAskBox {
+    var box = closeAskCard(theme);
+    const x = output.x + @divFloor(@as(i32, @intCast(output.width)) - box.width, 2);
+    const y = output.y + @divFloor(@as(i32, @intCast(output.height)) - box.height, 2);
+    box.x = x;
+    box.y = y;
+    box.checkbox.x += x;
+    box.checkbox.y += y;
+    box.cancel.x += x;
+    box.cancel.y += y;
+    box.accept.x += x;
+    box.accept.y += y;
+    return box;
+}
+
+pub fn closeAskHit(box: CloseAskBox, x: i32, y: i32) CloseAskHit {
+    if (insideBox(box.checkbox, x, y)) return .checkbox;
+    if (insideBox(box.cancel, x, y)) return .cancel;
+    if (insideBox(box.accept, x, y)) return .accept;
+    return .elsewhere;
+}
+
+fn insideBox(box: ControlBox, x: i32, y: i32) bool {
+    if (box.width <= 0 or box.height <= 0) return false;
+    if (x < box.x or y < box.y) return false;
+    if (x >= box.x + box.width or y >= box.y + box.height) return false;
+    return true;
+}
+
 pub fn barControls(edge: TabEdge, width: i32, height: i32) [4]ControlBox {
     var boxes = [4]ControlBox{
         .{ .kind = .gear, .x = 0, .y = 0, .width = 0, .height = 0 },
@@ -539,6 +605,8 @@ pub const Command = union(enum) {
         floating: bool = false,
     },
     close: Target,
+    /// Close every tab in this pane (panel-bar trailing X). Float bars close that window.
+    close_pane: NodeId,
     pin: Target,
     unpin: Target,
     collapse: Target,
@@ -1019,6 +1087,8 @@ pub const Session = struct {
     lock_len: usize = 0,
     /// Quiet seconds before the desk locks. Zero leaves idle lock off.
     idle_seconds: u32 = 0,
+    /// Trailing panel-bar X asks before closing every tab. Not an undo step.
+    ask_panel_close: bool = true,
     /// Monotonic seconds supplied by the caller. Tests move this instead of sleeping.
     idle_now: i64 = 0,
     /// Last pointer, keyboard, or unlock, on that same clock.
@@ -2515,6 +2585,7 @@ pub const Session = struct {
                 const id = try self.resolve(target);
                 if (self.closeBlocked(id)) return error.Pinned;
             },
+            .close_pane => |pane| try self.preflightClosePane(pane),
             .pin, .unpin, .collapse, .expand, .maximize, .focus => |target| {
                 _ = try self.resolve(target);
             },
@@ -2612,6 +2683,7 @@ pub const Session = struct {
             .undo, .save_layout, .clear_layout => unreachable,
             .new_window => |spec| try self.cmdNew(spec),
             .close => |target| try self.cmdClose(target),
+            .close_pane => |pane| try self.cmdClosePane(pane),
             .pin => |target| self.setPinned(try self.resolve(target), true),
             .unpin => |target| self.setPinned(try self.resolve(target), false),
             .collapse => |target| try self.setCollapsed(try self.resolve(target), true),
@@ -2727,6 +2799,52 @@ pub const Session = struct {
         while (index > 0) {
             index -= 1;
             self.eraseWindow(family.items[index]);
+        }
+        self.fixAllFocus();
+    }
+
+    fn preflightClosePane(self: *const Session, pane: NodeId) !void {
+        if (floatBarWindow(pane)) |id| {
+            _ = try self.resolve(.{ .id = id });
+            if (self.closeBlocked(id)) return error.Pinned;
+            return;
+        }
+        if (pane >= self.nodes.items.len) return error.NoFocusedPane;
+        const node = self.nodes.items[pane] orelse return error.NoFocusedPane;
+        if (node != .pane) return error.NoFocusedPane;
+        const count = self.tabCount(pane);
+        if (count == 0) return;
+        var index: usize = 0;
+        while (index < count) : (index += 1) {
+            const id = self.tabAt(pane, index) orelse continue;
+            if (self.closeBlocked(id)) return error.Pinned;
+        }
+    }
+
+    /// Close every tab in the pane (and each tab's dialog family). One undo step.
+    fn cmdClosePane(self: *Session, pane: NodeId) !void {
+        if (floatBarWindow(pane)) |id| {
+            try self.cmdClose(.{ .id = id });
+            return;
+        }
+        var tabs: std.ArrayList(WindowId) = .empty;
+        defer tabs.deinit(self.gpa);
+        const count = self.tabCount(pane);
+        var index: usize = 0;
+        while (index < count) : (index += 1) {
+            if (self.tabAt(pane, index)) |id| try tabs.append(self.gpa, id);
+        }
+        var family: std.ArrayList(WindowId) = .empty;
+        defer family.deinit(self.gpa);
+        for (tabs.items) |id| {
+            if (self.windowIndex(id) == null) continue;
+            family.clearRetainingCapacity();
+            try self.collectFamily(id, &family);
+            var member = family.items.len;
+            while (member > 0) {
+                member -= 1;
+                self.eraseWindow(family.items[member]);
+            }
         }
         self.fixAllFocus();
     }
@@ -4970,6 +5088,38 @@ pub fn idleStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/idle", .{root});
 }
 
+/// `$XDG_CONFIG_HOME/river-panels/panel-close-ask`, or `$HOME/.config/river-panels/panel-close-ask`.
+pub fn panelCloseAskStoreFromEnv(gpa: std.mem.Allocator) ![]u8 {
+    const root = try configRootFromEnv(gpa);
+    defer gpa.free(root);
+    return std.fmt.allocPrint(gpa, "{s}/panel-close-ask", .{root});
+}
+
+/// A missing or unreadable file keeps asking. `0` / `false` / `no` turns the prompt off.
+pub fn loadPanelCloseAsk(session: *Session, path: []const u8) void {
+    const bytes = readWhole(session.gpa, path) catch return;
+    defer session.gpa.free(bytes);
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return;
+    if (std.mem.eql(u8, trimmed, "0") or std.mem.eql(u8, trimmed, "false") or std.mem.eql(u8, trimmed, "no")) {
+        session.ask_panel_close = false;
+        return;
+    }
+    if (std.mem.eql(u8, trimmed, "1") or std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "yes")) {
+        session.ask_panel_close = true;
+    }
+}
+
+pub fn savePanelCloseAsk(path: []const u8, ask: bool) !void {
+    try mkdirParents(path);
+    try writePrivate(path, if (ask) "1\n" else "0\n");
+}
+
+pub fn setPanelCloseAsk(session: *Session, path: []const u8, ask: bool) !void {
+    try savePanelCloseAsk(path, ask);
+    session.ask_panel_close = ask;
+}
+
 pub const IdleCommand = union(enum) {
     seconds: u32,
     show,
@@ -5458,7 +5608,7 @@ fn writeStartupLines(gpa: std.mem.Allocator, path: []const u8, lines: []const []
 
 fn layoutPersists(cmd: Command) bool {
     return switch (cmd) {
-        .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .set_icon_image, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace, .add_tab => true,
+        .new_window, .close, .close_pane, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .set_icon_image, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace, .add_tab => true,
         else => false,
     };
 }
@@ -6848,6 +6998,79 @@ test "pin refuses close and does not become an undo entry" {
     try session.apply(.{ .close = .focused });
     try std.testing.expect(session.findTitle("Firefox") == null);
     try std.testing.expect(session.workspaces.items[0].root == null);
+}
+
+test "close_pane removes every tab in the pane" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const pane = session.workspaces.items[0].focused_pane.?;
+    try std.testing.expectEqual(@as(usize, 2), session.tabCount(pane));
+    const depth = session.undoDepth();
+    try session.apply(.{ .close_pane = pane });
+    try std.testing.expect(session.findTitle("Firefox") == null);
+    try std.testing.expect(session.findTitle("Terminal") == null);
+    try std.testing.expectEqual(@as(usize, 0), session.tabCount(pane));
+    try std.testing.expectEqual(depth + 1, session.undoDepth());
+    try session.apply(.undo);
+    try std.testing.expect(session.findTitle("Firefox") != null);
+    try std.testing.expect(session.findTitle("Terminal") != null);
+}
+
+test "close_pane refuses when a tab is pinned" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const pane = session.workspaces.items[0].focused_pane.?;
+    try session.apply(.{ .pin = .{ .title = "Terminal" } });
+    try std.testing.expectError(error.Pinned, session.apply(.{ .close_pane = pane }));
+    try std.testing.expect(session.findTitle("Firefox") != null);
+    try std.testing.expect(session.findTitle("Terminal") != null);
+}
+
+test "panel close ask stores 0 and 1" {
+    const store = "/tmp/river-panels-panel-close-ask/panel-close-ask";
+    _ = std.os.linux.unlink(store);
+
+    if (panelCloseAskStoreFromEnv(std.testing.allocator)) |path| {
+        defer std.testing.allocator.free(path);
+        try std.testing.expect(std.mem.endsWith(u8, path, "/river-panels/panel-close-ask"));
+    } else |_| {}
+
+    var session = try fresh();
+    defer session.deinit();
+    try std.testing.expect(session.ask_panel_close);
+    try setPanelCloseAsk(&session, store, false);
+    try std.testing.expect(!session.ask_panel_close);
+    const filed = try readStore(store);
+    defer std.testing.allocator.free(filed);
+    try std.testing.expectEqualStrings("0\n", filed);
+
+    var restored = try fresh();
+    defer restored.deinit();
+    loadPanelCloseAsk(&restored, store);
+    try std.testing.expect(!restored.ask_panel_close);
+
+    try setPanelCloseAsk(&restored, store, true);
+    try std.testing.expect(restored.ask_panel_close);
+    const again = try readStore(store);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings("1\n", again);
+}
+
+test "close ask hit regions cover checkbox and buttons" {
+    const local = closeAskCard(.{});
+    try std.testing.expectEqual(CloseAskHit.checkbox, closeAskHit(local, local.checkbox.x + 1, local.checkbox.y + 1));
+    try std.testing.expectEqual(CloseAskHit.cancel, closeAskHit(local, local.cancel.x + 4, local.cancel.y + 4));
+    try std.testing.expectEqual(CloseAskHit.accept, closeAskHit(local, local.accept.x + 4, local.accept.y + 4));
+    try std.testing.expectEqual(CloseAskHit.elsewhere, closeAskHit(local, 8, 8));
+
+    const box = closeAskBox(.{ .x = 0, .y = 0, .width = 800, .height = 600 }, .{});
+    try std.testing.expectEqual(CloseAskHit.accept, closeAskHit(box, box.accept.x + 4, box.accept.y + 4));
+    try std.testing.expect(box.x > 0);
+    try std.testing.expect(box.y > 0);
 }
 
 test "bar controls sit on the trailing end" {
