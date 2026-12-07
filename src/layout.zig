@@ -2102,8 +2102,12 @@ pub const Session = struct {
 
     /// The compositor already destroyed this surface. Pin refuses a close
     /// this window manager asked for. It does not keep a surface that is gone.
+    /// No-op when the layout already dropped the window (e.g. close_pane).
     pub fn release(self: *Session, target: Target) !void {
-        const id = try self.resolve(target);
+        const id = self.resolve(target) catch |err| switch (err) {
+            error.UnknownWindow, error.NoFocusedWindow => return,
+            else => |left| return left,
+        };
         self.atMut(id).pinned = false;
         for (self.windows.items) |*window| {
             if (self.isDescendant(window.id, id)) window.pinned = false;
@@ -7028,6 +7032,17 @@ test "close_pane refuses when a tab is pinned" {
     try std.testing.expectError(error.Pinned, session.apply(.{ .close_pane = pane }));
     try std.testing.expect(session.findTitle("Firefox") != null);
     try std.testing.expect(session.findTitle("Terminal") != null);
+}
+
+test "release after close_pane is a no-op" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    const id = titled(&session, "Firefox");
+    const pane = session.workspaces.items[0].focused_pane.?;
+    try session.apply(.{ .close_pane = pane });
+    try session.release(.{ .id = id });
+    try std.testing.expect(session.findTitle("Firefox") == null);
 }
 
 test "panel close ask stores 0 and 1" {
