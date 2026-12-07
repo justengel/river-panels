@@ -79,6 +79,9 @@ const color_unselected: u32 = 0xFF3A3A3A;
 const color_selected: u32 = 0xFFE6E6E6;
 const color_ink: u32 = 0xFF1A1A1A;
 const color_icon: u32 = 0xFF3D7A5A;
+/// Rubberband fill base (teal). Alpha is applied from drag progress.
+const color_rubber_rgb: u32 = 0x003D7A5A;
+const color_rubber_border: u32 = 0xCCE6E6E6;
 const btn_left: u32 = 0x110;
 const btn_right: u32 = 0x111;
 const list_row_w: u32 = 64;
@@ -203,6 +206,24 @@ const Drag = struct {
     resize_window: ?layout.WindowId = null,
     resize_side: layout.TabEdge = .right,
     resize_home: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+};
+
+const Rubberband = struct {
+    surface: u32,
+    shell: u32,
+    node: u32,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    placed: bool = false,
+    progress: u16 = 0,
+    pixels: []u32,
+};
+
+const EdgeOffer = struct {
+    toward: layout.SplitToward,
+    inset: i32,
 };
 
 const GripKind = union(enum) {
@@ -357,6 +378,7 @@ pub const Conn = struct {
     drops: std.ArrayList(Drop) = .empty,
     covers: std.ArrayList(Cover) = .empty,
     grips: std.ArrayList(Grip) = .empty,
+    rubberband: ?Rubberband = null,
     desk: ?Desk = null,
     maps: std.ArrayList(Map) = .empty,
     out_fds: std.ArrayList(OutFd) = .empty,
@@ -380,6 +402,7 @@ pub const Conn = struct {
         self.covers.deinit(self.gpa);
         for (self.grips.items) |grip| self.gpa.free(grip.pixels);
         self.grips.deinit(self.gpa);
+        if (self.rubberband) |band| self.gpa.free(band.pixels);
         if (self.desk) |desk| self.gpa.free(desk.pixels);
         if (self.list) |list| self.gpa.free(list.pixels);
         if (self.sheet) |sheet| self.gpa.free(sheet.pixels);
@@ -744,7 +767,10 @@ pub const Conn = struct {
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
                 if (self.drag) |drag| {
-                    if (drag.resize_window != null) self.shiftResize(drag) else if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) self.shiftFloat(drag);
+                    if (drag.resize_window != null) self.shiftResize(drag) else if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) {
+                        self.shiftFloat(drag);
+                        self.shiftDropPreview(drag);
+                    } else self.shiftTabDrag(drag);
                 }
                 if (self.overChrome()) try self.setCursorDefault();
                 try self.syncHover();
@@ -1658,6 +1684,7 @@ pub const Conn = struct {
     fn releaseTab(self: *Conn) void {
         const drag = self.drag orelse return;
         self.drag = null;
+        self.clearRubberband() catch {};
         if (drag.resize_window != null) {
             self.releaseResize(drag);
             return;
@@ -1685,6 +1712,67 @@ pub const Conn = struct {
         if (self.edgeBand(point, skip)) |toward| self.splitOff(drag, toward);
     }
 
+    /// Live rubberband while dragging a tiled tab toward a split edge or another pane.
+    fn shiftTabDrag(self: *Conn, drag: Drag) void {
+        self.shiftDropPreview(drag);
+    }
+
+    /// Show a growing edge rubberband or a pane-content tab-drop highlight.
+    fn shiftDropPreview(self: *Conn, drag: Drag) void {
+        const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
+        if (self.slotAt(point)) |hit| {
+            if (hit.pane != drag.pane) {
+                if (self.paneContentGlobal(hit.pane)) |rect| {
+                    self.showRubberband(rect, 10_000) catch {};
+                    return;
+                }
+            }
+        }
+        if (drag.floating) {
+            self.clearRubberband() catch {};
+            return;
+        }
+        const skip = if (self.barAt(point) != null) self.barAxis(point) else null;
+        const offer = self.edgeOffer(point, skip) orelse {
+            self.clearRubberband() catch {};
+            return;
+        };
+        const area = self.outputGlobal() orelse {
+            self.clearRubberband() catch {};
+            return;
+        };
+        const band: i32 = @intCast(self.adapter.session.theme.bar_size);
+        const progress = layout.rubberbandProgress(offer.inset, band);
+        const local = layout.Rect{ .x = 0, .y = 0, .width = area.width, .height = area.height };
+        var preview = layout.rubberbandRect(local, offer.toward, progress);
+        preview.x += area.x;
+        preview.y += area.y;
+        self.showRubberband(preview, progress) catch {};
+    }
+
+    fn outputGlobal(self: *const Conn) ?layout.Rect {
+        const output = self.adapter.output orelse return null;
+        return .{
+            .x = output.x + self.adapter.origin_x,
+            .y = output.y + self.adapter.origin_y,
+            .width = output.width,
+            .height = output.height,
+        };
+    }
+
+    fn paneContentGlobal(self: *Conn, pane: u32) ?layout.Rect {
+        const output = self.adapter.output orelse return null;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return null;
+        defer arranged.deinit();
+        const frame = arranged.frame(pane) orelse return null;
+        return .{
+            .x = frame.content.x + self.adapter.origin_x,
+            .y = frame.content.y + self.adapter.origin_y,
+            .width = frame.content.width,
+            .height = frame.content.height,
+        };
+    }
+
     const BarAxis = enum { horizontal, vertical };
 
     fn barAxis(self: *const Conn, point: Point) ?BarAxis {
@@ -1704,6 +1792,10 @@ pub const Conn = struct {
 
     /// Outer bar-size of the output. The bar under the pointer does not count as its own edge.
     fn edgeBand(self: *const Conn, point: Point, skip: ?BarAxis) ?layout.SplitToward {
+        return if (self.edgeOffer(point, skip)) |offer| offer.toward else null;
+    }
+
+    fn edgeOffer(self: *const Conn, point: Point, skip: ?BarAxis) ?EdgeOffer {
         const output = self.adapter.output orelse return null;
         const band: i32 = @intCast(self.adapter.session.theme.bar_size);
         const left_edge = output.x + self.adapter.origin_x;
@@ -1722,7 +1814,7 @@ pub const Conn = struct {
             offerBand(&best, &best_inset, .above, point.y - top_edge, band);
             offerBand(&best, &best_inset, .below, (bottom_edge - 1) - point.y, band);
         }
-        return best;
+        return if (best) |toward| .{ .toward = toward, .inset = best_inset } else null;
     }
 
     fn splitOff(self: *Conn, drag: Drag, toward: layout.SplitToward) void {
@@ -2346,6 +2438,127 @@ pub const Conn = struct {
         try self.paintGrant();
         try self.raiseList();
         try self.paintCovers();
+    }
+
+    fn showRubberband(self: *Conn, rect: layout.Rect, progress: u16) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        if (rect.width == 0 or rect.height == 0) {
+            try self.clearRubberband();
+            return;
+        }
+        const band = try self.ensureRubberband();
+        const moved = band.x != rect.x or band.y != rect.y or !band.placed;
+        band.x = rect.x;
+        band.y = rect.y;
+        if (moved) {
+            const at = try begin(&self.out, self.gpa, band.node, op_set_position);
+            try putI32(&self.out, self.gpa, rect.x);
+            try putI32(&self.out, self.gpa, rect.y);
+            end(&self.out, at);
+            band.placed = true;
+        }
+        const same = band.width == rect.width and band.height == rect.height and band.progress == progress and band.pixels.len != 0;
+        if (!same) {
+            const painted = try paintRubberband(self.gpa, rect.width, rect.height, progress);
+            try self.commitRubberband(band, rect.width, rect.height, painted);
+            band.progress = progress;
+        }
+        const raised = try begin(&self.out, self.gpa, band.node, op_place_top);
+        end(&self.out, raised);
+    }
+
+    fn clearRubberband(self: *Conn) !void {
+        const band = self.rubberband orelse return;
+        self.forgetSurface(band.surface);
+        try self.destroyObject(band.node);
+        try self.destroyObject(band.shell);
+        try self.destroyObject(band.surface);
+        self.gpa.free(band.pixels);
+        self.rubberband = null;
+    }
+
+    fn ensureRubberband(self: *Conn) !*Rubberband {
+        if (self.rubberband) |*band| return band;
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        // Empty input region so the rubberband never steals the drag.
+        const region = self.allocId();
+        const made = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, made);
+        const set = try begin(&self.out, self.gpa, surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, set);
+        const clear = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, clear);
+        self.rubberband = .{
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 0),
+        };
+        return &self.rubberband.?;
+    }
+
+    fn commitRubberband(self: *Conn, band: *Rubberband, width: u32, height: u32, painted: []u32) !void {
+        const stride = try std.math.mul(u32, width, 4);
+        const nbytes = try std.math.mul(u32, stride, height);
+        const created = linux.memfd_create("river-panels-rubber", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, band.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, band.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(width));
+        try putI32(&self.out, self.gpa, @intCast(height));
+        end(&self.out, damaged);
+        const committed = try begin(&self.out, self.gpa, band.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(band.pixels);
+        band.pixels = painted;
+        band.width = width;
+        band.height = height;
     }
 
     fn paintDrops(self: *Conn, specs: []const BarSpec, contents: []const ContentSpec) !void {
@@ -3720,6 +3933,27 @@ fn paintDropLabel(gpa: std.mem.Allocator, width: u32, height: u32, theme: layout
     const x: i32 = if (word_w >= width) 0 else @intCast((width - word_w) / 2);
     const y: i32 = if (word_h >= height) 0 else @intCast((height - word_h) / 2);
     try paintWord(gpa, pixels, width, height, word, x, y, theme.glyph, box, face);
+    return pixels;
+}
+
+/// Semi-opaque teal fill with a light border. Deeper edge progress raises alpha.
+fn paintRubberband(gpa: std.mem.Allocator, width: u32, height: u32, progress: u16) ![]u32 {
+    const count = try std.math.mul(u32, width, height);
+    const pixels = try gpa.alloc(u32, count);
+    const alpha: u32 = 0x38 + (@as(u32, @min(progress, 10_000)) * 0x48) / 10_000;
+    const fill = color_rubber_rgb | (alpha << 24);
+    @memset(pixels, fill);
+    if (width == 0 or height == 0) return pixels;
+    const border = color_rubber_border;
+    const thick: u32 = if (width < 4 or height < 4) 1 else 2;
+    var y: u32 = 0;
+    while (y < height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < width) : (x += 1) {
+            const edge = y < thick or x < thick or y + thick >= height or x + thick >= width;
+            if (edge) pixels[y * width + x] = border;
+        }
+    }
     return pixels;
 }
 
@@ -6925,6 +7159,61 @@ test "a release on the same bar does not split the tabs" {
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
     const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(focused).?);
+}
+
+test "dragging a tab toward an edge shows a growing rubberband preview" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 400, 300);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.rubberband == null);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 790, 8);
+    try conn.push(bytes.items);
+    const band = conn.rubberband orelse return error.TestExpectedEqual;
+    try std.testing.expect(band.width > 8);
+    try std.testing.expect(band.width <= 400);
+    try std.testing.expectEqual(@as(u32, 600), band.height);
+    try std.testing.expectEqual(@as(i32, @intCast(800 - band.width)), band.x);
+    try std.testing.expect(band.progress > 0);
+    try std.testing.expect(band.pixels.len == band.width * band.height);
+    try std.testing.expect(band.pixels[0] == color_rubber_border);
+
+    bytes.clearRetainingCapacity();
+    try pointerMotion(&bytes, pointer, 799, 8);
+    try conn.push(bytes.items);
+    const deeper = conn.rubberband orelse return error.TestExpectedEqual;
+    try std.testing.expect(deeper.width >= band.width);
+    try std.testing.expect(deeper.progress >= band.progress);
+
+    bytes.clearRetainingCapacity();
+    try pointerButton(&bytes, pointer, 0);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.rubberband == null);
 }
 
 test "dropping a tab on a screen edge splits that window out" {

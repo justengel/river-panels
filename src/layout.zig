@@ -4476,6 +4476,53 @@ fn barRects(outer: Rect, present: [4]bool, thick: u32) BarLayout {
     return .{ .rects = rects, .content = rest };
 }
 
+/// Final drop preview for a 50/50 split toward `toward` inside `area`.
+pub fn rubberbandSplit(area: Rect, toward: SplitToward) Rect {
+    return rubberbandRect(area, toward, 10_000);
+}
+
+/// How deep the pointer is into an edge band, 0 at the outer edge through 10_000
+/// at the inner edge. Drives the rubberband growth animation.
+pub fn rubberbandProgress(inset: i32, band: i32) u16 {
+    if (band <= 0) return 10_000;
+    if (inset <= 0) return 10_000;
+    if (inset >= band) return 0;
+    const traveled = band - inset;
+    const scaled = @as(u32, @intCast(traveled)) * 10_000 / @as(u32, @intCast(band));
+    return @intCast(@min(scaled, 10_000));
+}
+
+/// Grow a rubberband from a thin edge strip to the half-pane split preview.
+/// `progress_bps` is 0..10_000 (0 = just entering the band, 10_000 = full half).
+pub fn rubberbandRect(area: Rect, toward: SplitToward, progress_bps: u16) Rect {
+    if (area.width == 0 or area.height == 0) return area;
+    const progress: u32 = @min(progress_bps, 10_000);
+    const half_w = @max(area.width / 2, @as(u32, 1));
+    const half_h = @max(area.height / 2, @as(u32, 1));
+    const strip_w = @max(@min(area.width, @as(u32, 8)), @as(u32, 1));
+    const strip_h = @max(@min(area.height, @as(u32, 8)), @as(u32, 1));
+    const span_w = if (half_w > strip_w) half_w - strip_w else 0;
+    const span_h = if (half_h > strip_h) half_h - strip_h else 0;
+    const grow_w = strip_w + span_w * progress / 10_000;
+    const grow_h = strip_h + span_h * progress / 10_000;
+    return switch (toward) {
+        .left => .{ .x = area.x, .y = area.y, .width = grow_w, .height = area.height },
+        .right => .{
+            .x = area.x + @as(i32, @intCast(area.width - grow_w)),
+            .y = area.y,
+            .width = grow_w,
+            .height = area.height,
+        },
+        .above => .{ .x = area.x, .y = area.y, .width = area.width, .height = grow_h },
+        .below => .{
+            .x = area.x,
+            .y = area.y + @as(i32, @intCast(area.height - grow_h)),
+            .width = area.width,
+            .height = grow_h,
+        },
+    };
+}
+
 /// Pointer position along a split, as a whole percent. Each side keeps at least 80px when the span allows it.
 pub fn ratioAlong(axis: SplitAxis, bounds: Rect, x: i32, y: i32) u16 {
     const total: u32 = if (axis == .horizontal) bounds.width else bounds.height;
@@ -6429,6 +6476,25 @@ fn fitRect(rect: Rect, bounds: Rect) Rect {
 }
 
 const screen = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+
+test "rubberband grows from the edge strip to a half-pane split" {
+    try std.testing.expectEqual(Rect{ .x = 400, .y = 0, .width = 400, .height = 600 }, rubberbandSplit(screen, .right));
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 400, .height = 600 }, rubberbandSplit(screen, .left));
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 800, .height = 300 }, rubberbandSplit(screen, .above));
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 300, .width = 800, .height = 300 }, rubberbandSplit(screen, .below));
+
+    try std.testing.expectEqual(@as(u16, 0), rubberbandProgress(28, 28));
+    try std.testing.expectEqual(@as(u16, 10_000), rubberbandProgress(0, 28));
+    try std.testing.expectEqual(@as(u16, 5_000), rubberbandProgress(14, 28));
+
+    const thin = rubberbandRect(screen, .right, 0);
+    try std.testing.expectEqual(@as(u32, 8), thin.width);
+    try std.testing.expectEqual(@as(i32, 792), thin.x);
+    const mid = rubberbandRect(screen, .right, 5_000);
+    try std.testing.expect(mid.width > thin.width);
+    try std.testing.expect(mid.width < 400);
+    try std.testing.expectEqual(rubberbandSplit(screen, .right), rubberbandRect(screen, .right, 10_000));
+}
 
 fn fresh() !Session {
     return Session.init(std.testing.allocator);
