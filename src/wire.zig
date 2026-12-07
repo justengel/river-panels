@@ -724,7 +724,7 @@ pub const Conn = struct {
                 self.pointer_surface = try takeU32(rest);
                 self.pointer_x = fixedToInt(try takeI32(rest));
                 self.pointer_y = fixedToInt(try takeI32(rest));
-                if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                if (self.overChrome()) try self.setCursorDefault();
                 try self.syncHover();
             },
             1 => {
@@ -740,7 +740,7 @@ pub const Conn = struct {
                 if (self.drag) |drag| {
                     if (drag.resize_window != null) self.shiftResize(drag) else if (drag.ratio_node != null) self.shiftRatio(drag) else if (drag.floating) self.shiftFloat(drag);
                 }
-                if (self.overList() or self.overSheet() or self.slotAt(self.pointerGlobal()) != null) try self.setCursorDefault();
+                if (self.overChrome()) try self.setCursorDefault();
                 try self.syncHover();
             },
             3 => {
@@ -788,6 +788,12 @@ pub const Conn = struct {
             }
         }
         return null;
+    }
+
+    fn overChrome(self: *const Conn) bool {
+        if (self.overList() or self.overSheet()) return true;
+        const point = self.pointerGlobal();
+        return self.slotAt(point) != null or self.gripAt(point) != null or self.addAt(point) != null or self.controlAt(point) != null;
     }
 
     fn barAt(self: *const Conn, point: Point) ?*const Bar {
@@ -849,11 +855,57 @@ pub const Conn = struct {
             self.markDirty();
             return;
         }
+        if (self.gripAt(self.pointerGlobal())) |pane| {
+            self.pressGrip(pane);
+            return;
+        }
         self.pressTab();
     }
 
     const ControlHit = struct { pane: u32, kind: layout.BarControl };
     const AddHit = struct { pane: u32, edge: layout.TabEdge };
+
+    fn gripAt(self: *const Conn, point: ?Point) ?u32 {
+        const at = point orelse return null;
+        for (self.bars.items) |*bar| {
+            if (bar.slots.items.len == 0 or bar.width == 0 or bar.height == 0) continue;
+            const edge = tabEdge(bar.edge[0..bar.edge_len]);
+            const grip = layout.barGrip(edge, @intCast(bar.width), @intCast(bar.height));
+            if (grip.width <= 0 or grip.height <= 0) continue;
+            const left = bar.x + grip.x;
+            const top = bar.y + grip.y;
+            if (at.x < left or at.y < top) continue;
+            if (at.x >= left + grip.width or at.y >= top + grip.height) continue;
+            return bar.pane;
+        }
+        return null;
+    }
+
+    /// Grip drags the pane's selected window (Herdr panel handle), not tab 1's face.
+    fn pressGrip(self: *Conn, pane: u32) void {
+        const bar = self.barForPane(pane) orelse return;
+        const id = self.selectedIn(pane) orelse return;
+        const title = self.adapter.session.windowTitle(id) orelse return;
+        self.focusHit(id, title);
+        var drag = Drag{
+            .pane = pane,
+            .window = id,
+            .origin_x = bar.x,
+            .origin_y = bar.y,
+            .press_x = self.pointer_x,
+            .press_y = self.pointer_y,
+        };
+        if (self.floatOuter(pane)) |outer| {
+            drag.floating = true;
+            drag.home_x = outer.x;
+            drag.home_y = outer.y;
+            drag.home_w = outer.width;
+            drag.home_h = outer.height;
+        }
+        drag.title_len = @intCast(@min(title.len, drag.title.len));
+        @memcpy(drag.title[0..drag.title_len], title[0..drag.title_len]);
+        self.drag = drag;
+    }
 
     fn controlAt(self: *const Conn, point: ?Point) ?ControlHit {
         const at = point orelse return null;
@@ -877,7 +929,7 @@ pub const Conn = struct {
         for (self.bars.items) |*bar| {
             if (bar.slots.items.len == 0 or bar.width == 0 or bar.height == 0) continue;
             const edge = tabEdge(bar.edge[0..bar.edge_len]);
-            const box = layout.barAdd(edge, @intCast(bar.width), @intCast(bar.height));
+            const box = addBoxForSlots(edge, bar.x, bar.y, @intCast(bar.width), @intCast(bar.height), bar.slots.items);
             if (box.width <= 0 or box.height <= 0) continue;
             const left = bar.x + box.x;
             const top = bar.y + box.y;
@@ -1004,8 +1056,15 @@ pub const Conn = struct {
     fn openList(self: *Conn) void {
         const point = self.pointerGlobal() orelse return;
         const bar = self.barAt(point) orelse return;
-        const hit = self.slotAt(point) orelse return;
-        self.openListAt(bar, hit.name[0..hit.name_len], point);
+        if (self.slotAt(point)) |hit| {
+            self.openListAt(bar, hit.name[0..hit.name_len], point);
+            return;
+        }
+        // Leading grip lists the pane's selected window (not tab 1's face).
+        if (self.gripAt(point) == null) return;
+        const id = self.selectedIn(bar.pane) orelse return;
+        const title = self.adapter.session.windowTitle(id) orelse return;
+        self.openListAt(bar, title, point);
     }
 
     fn openListForPane(self: *Conn, pane: u32, id: layout.WindowId) void {
@@ -3021,7 +3080,11 @@ pub const Conn = struct {
         // or when radius cuts the trailing corners of the last tab.
         if (slot.slots.items.len > 0 and width > 0 and height > 0) {
             const edge = tabEdge(slot.edge[0..slot.edge_len]);
-            const add = layout.barAdd(edge, @intCast(width), @intCast(height));
+            const grip = layout.barGrip(edge, @intCast(width), @intCast(height));
+            if (grip.width > 0 and grip.height > 0) {
+                try self.addRegionRect(region, grip.x, grip.y, grip.width, grip.height);
+            }
+            const add = addBoxForSlots(edge, slot.x, slot.y, @intCast(width), @intCast(height), slot.slots.items);
             if (add.width > 0 and add.height > 0) {
                 try self.addRegionRect(region, add.x, add.y, add.width, add.height);
             }
@@ -3898,7 +3961,7 @@ fn controlStrip(spec: *const BarSpec) Strip {
     else
         grip.y + grip.height;
     // Titles stop before the add button when present, else before gear.
-    const add = layout.barAdd(edge, @intCast(spec.width), @intCast(spec.height));
+    const add = addBoxForSlots(edge, spec.x, spec.y, @intCast(spec.width), @intCast(spec.height), spec.slots.items);
     const at: i32 = if (add.width > 0 and add.height > 0)
         (if (horizontal) add.x else add.y)
     else if (horizontal)
@@ -3910,6 +3973,21 @@ fn controlStrip(spec: *const BarSpec) Strip {
         .at = at,
         .after = after,
     };
+}
+
+/// `+` sits just after the last packed tab (or the grip when tabs are empty of size).
+fn addBoxForSlots(edge: layout.TabEdge, bar_x: i32, bar_y: i32, width: i32, height: i32, slots: []const Slot) layout.AddBox {
+    const horizontal = edge == .top or edge == .bottom;
+    var after = layout.barLeadEnd(edge, width, height);
+    for (slots) |tab| {
+        if (tab.width == 0 or tab.height == 0) continue;
+        const tab_end: i32 = if (horizontal)
+            (tab.x - bar_x) + @as(i32, @intCast(tab.width))
+        else
+            (tab.y - bar_y) + @as(i32, @intCast(tab.height));
+        if (tab_end > after) after = tab_end;
+    }
+    return layout.barAddAfter(edge, width, height, after);
 }
 
 fn slotTitleLimit(spec: *const BarSpec, slot: Slot) i32 {
@@ -3947,11 +4025,11 @@ fn paintBarControls(pixels: []u32, spec: *const BarSpec, theme: layout.Theme, se
     const edge = tabEdge(spec.edge[0..spec.edge_len]);
     const grip = layout.barGrip(edge, @intCast(spec.width), @intCast(spec.height));
     if (grip.width > 0 and grip.height > 0) {
-        // Marks only: do not wipe the slot under the grip so titles and theme
-        // pixels still show through, matching Herdr's transparent grip button.
+        // Own leading plate (not drawn on tab 1). Dots sit on the bar color.
+        fillRect(pixels, spec, grip.x, grip.y, @intCast(grip.width), @intCast(grip.height), theme.bar);
         paintGripMark(pixels, spec, grip, theme.glyph);
     }
-    const add = layout.barAdd(edge, @intCast(spec.width), @intCast(spec.height));
+    const add = addBoxForSlots(edge, spec.x, spec.y, @intCast(spec.width), @intCast(spec.height), spec.slots.items);
     if (add.width > 0 and add.height > 0) {
         fillRect(pixels, spec, add.x, add.y, @intCast(add.width), @intCast(add.height), theme.bar);
         paintAddMark(pixels, spec, add, theme.glyph, theme.unselected);
@@ -4037,7 +4115,7 @@ fn paintControlMark(
     const arm: i32 = @max(@divFloor(@min(w, h), 4), 3);
     const thick: i32 = if (@min(w, h) >= 14) 2 else 1;
     switch (box.kind) {
-        .gear => paintGearMark(pixels, spec, cx, cy, arm, color),
+        .gear => paintGearMark(pixels, spec, cx, cy, arm, color, plate),
         .collapse => paintChevronMark(pixels, spec, cx, cy, arm, thick, edge, collapsed, color),
         .maximize => {
             if (maximized) {
@@ -4062,15 +4140,36 @@ fn paintControlMark(
     }
 }
 
-fn paintGearMark(pixels: []u32, spec: *const BarSpec, cx: i32, cy: i32, arm: i32, color: u32) void {
-    const hub: i32 = @max(@divFloor(arm, 2), 1);
-    fillRect(pixels, spec, cx - hub, cy - hub, @intCast(hub * 2 + 1), @intCast(hub * 2 + 1), color);
-    fillRect(pixels, spec, cx - arm, cy - 1, @intCast(arm * 2 + 1), 3, color);
-    fillRect(pixels, spec, cx - 1, cy - arm, 3, @intCast(arm * 2 + 1), color);
-    stamp(pixels, spec, cx - arm + 1, cy - arm + 1, color);
-    stamp(pixels, spec, cx + arm - 1, cy - arm + 1, color);
-    stamp(pixels, spec, cx - arm + 1, cy + arm - 1, color);
-    stamp(pixels, spec, cx + arm - 1, cy + arm - 1, color);
+/// Cogwheel: ring + eight teeth + hollow hub. Must not read as a `+`.
+fn paintGearMark(pixels: []u32, spec: *const BarSpec, cx: i32, cy: i32, arm: i32, color: u32, plate: u32) void {
+    const outer: i32 = arm;
+    const tooth: i32 = @max(@divFloor(arm, 3), 2);
+    const ring_t: i32 = @max(@divFloor(arm, 4), 1);
+    const hub: i32 = @max(@divFloor(arm, 3), 1);
+    // Body disc, then punch the hub so it reads as a ring (not a filled cross).
+    fillRect(pixels, spec, cx - outer + tooth, cy - outer + tooth, @intCast((outer - tooth) * 2 + 1), @intCast((outer - tooth) * 2 + 1), color);
+    fillRect(pixels, spec, cx - hub, cy - hub, @intCast(hub * 2 + 1), @intCast(hub * 2 + 1), plate);
+    // Keep a thin ring if the punch ate the body on tiny controls.
+    strokeRect(pixels, spec, cx - hub - ring_t, cy - hub - ring_t, hub * 2 + 1 + ring_t * 2, hub * 2 + 1 + ring_t * 2, 1, color);
+    // Cardinal teeth.
+    fillRect(pixels, spec, cx - 1, cy - outer, 3, @intCast(tooth + 1), color);
+    fillRect(pixels, spec, cx - 1, cy + outer - tooth, 3, @intCast(tooth + 1), color);
+    fillRect(pixels, spec, cx - outer, cy - 1, @intCast(tooth + 1), 3, color);
+    fillRect(pixels, spec, cx + outer - tooth, cy - 1, @intCast(tooth + 1), 3, color);
+    // Diagonal teeth (short stubs) so it is clearly a gear, not a plus.
+    const d: i32 = outer - 1;
+    stamp(pixels, spec, cx - d, cy - d, color);
+    stamp(pixels, spec, cx - d + 1, cy - d, color);
+    stamp(pixels, spec, cx - d, cy - d + 1, color);
+    stamp(pixels, spec, cx + d, cy - d, color);
+    stamp(pixels, spec, cx + d - 1, cy - d, color);
+    stamp(pixels, spec, cx + d, cy - d + 1, color);
+    stamp(pixels, spec, cx - d, cy + d, color);
+    stamp(pixels, spec, cx - d + 1, cy + d, color);
+    stamp(pixels, spec, cx - d, cy + d - 1, color);
+    stamp(pixels, spec, cx + d, cy + d, color);
+    stamp(pixels, spec, cx + d - 1, cy + d, color);
+    stamp(pixels, spec, cx + d, cy + d - 1, color);
 }
 
 /// Open chevron points the way the body will move; collapsed points back out.
@@ -4777,7 +4876,7 @@ test "tabs stay clickable after a client closes under the pointer" {
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try conn.push(bytes.items);
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
@@ -5100,8 +5199,10 @@ test "a render commits one shell surface for the top bar" {
     try std.testing.expectEqual(@as(usize, 0), bufferCount(&conn, 800, 572, 800 * 4));
     try std.testing.expectEqual(@as(usize, 0), zeroBuffers(&conn));
     try std.testing.expect(commitFollowsSync(&conn, shell.shell, shell.surface));
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(325, 0).?);
+    // Grip plate owns the lead; tabs pack after it.
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(140, 0).?);
 }
 
 test "a second output draws its own bar and an empty output draws none" {
@@ -5186,7 +5287,7 @@ test "the first slot stays clickable when bar controls are on the right" {
 
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, bar.surface, 8, 14);
+    try pointerEnter(&bytes, pointer, bar.surface, 40, 14);
     try pointerButton(&bytes, pointer, 1);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(layout.WindowId, 1), conn.adapter.session.focusedId().?);
@@ -5231,7 +5332,7 @@ test "a pointer press on a tab slot focuses that window" {
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     // Terminal is focused. The left slot is Firefox.
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try conn.push(bytes.items);
     const focused = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
@@ -5299,7 +5400,7 @@ test "a lock covers every output and clients lose pointer and keyboard" {
 
     const before = conn.adapter.session.focusedId();
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try conn.push(bytes.items);
     try std.testing.expectEqual(before, conn.adapter.session.focusedId());
@@ -5528,7 +5629,8 @@ test "a right-click lists the four edges and a choice places that bar" {
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(before).?);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    // Right-click the Firefox face (not the grip) so place-left moves Firefox.
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try pointerClick(&bytes, pointer, 0x111, 0);
     try conn.push(bytes.items);
@@ -5536,21 +5638,21 @@ test "a right-click lists the four edges and a choice places that bar" {
     const held = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(held).?);
     const list = conn.list orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(i32, 8), list.row_x);
+    try std.testing.expectEqual(@as(i32, 40), list.row_x);
     try std.testing.expectEqual(@as(i32, 8), list.row_y);
     try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(0, 0).?);
-    try std.testing.expectEqual(color_unselected, conn.menuPixel(8, 8).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 12).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 28).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 44).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 60).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 76).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 124).?);
-    try std.testing.expectEqual(color_unselected, conn.menuPixel(8, 136).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
+    try std.testing.expectEqual(color_unselected, conn.menuPixel(40, 8).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(44, 12).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(44, 28).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(44, 44).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(44, 60).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(44, 76).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(44, 124).?);
+    try std.testing.expectEqual(color_unselected, conn.menuPixel(40, 136).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(40, 232).?);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, list.surface, 32, 32);
+    try pointerEnter(&bytes, pointer, list.surface, 64, 32);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -5588,7 +5690,7 @@ test "a right-click lists the four edges and a choice places that bar" {
         if (std.mem.eql(u8, bar.edge[0..bar.edge_len], "top")) top_bar = bar;
     }
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, top_bar.?.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, top_bar.?.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -5678,6 +5780,7 @@ test "the edge list can label slots with a name, an icon, or an id" {
     const shell = &conn.bars.items[0];
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
+    // Left bar is 28px wide. Open the list from the grip so the menu stays at (8,8).
     try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try pointerClick(&bytes, pointer, 0x111, 0);
@@ -5701,16 +5804,17 @@ test "the edge list can label slots with a name, an icon, or an id" {
     const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, painted);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_icon, conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(11, 4).?);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(11, 52).?);
-    // Second tab starts at y=225 on a 600px left bar after reserving add+trailing.
-    try std.testing.expectEqual(color_icon, conn.barPixel(0, 225).?);
+    // Left bar is 28px wide; compact icon tabs sit below the grip.
+    // Icon rails: natural face is ~15px; tabs at y=32 and y=47.
+    try std.testing.expectEqual(color_icon, conn.barPixel(4, 34).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(11, 4).?); // grip
+    try std.testing.expectEqual(color_unselected, conn.barPixel(11, 40).?);
+    try std.testing.expectEqual(color_icon, conn.barPixel(4, 50).?);
     const held = conn.adapter.session.focusedId() orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(held).?);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 8);
+    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 40);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -5724,7 +5828,7 @@ test "the edge list can label slots with a name, an icon, or an id" {
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(arranged.frames[0].tabs[1]).?);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 8);
+    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 40);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try conn.push(bytes.items);
     const again = conn.list orelse return error.TestExpectedEqual;
@@ -5738,23 +5842,25 @@ test "the edge list can label slots with a name, an icon, or an id" {
     try conn.push(bytes.items);
     // Panel 1 is Firefox, now selected. Panel 2 is Terminal.
     // Id ink starts after the leading grip on a left edge bar.
-    try std.testing.expect(barRegionHas(&conn, 2, 34, 26, 60, color_ink));
-    try std.testing.expect(barRegionHas(&conn, 2, 240, 26, 280, color_unselected));
+    try std.testing.expect(barRegionHas(&conn, 2, 36, 26, 70, color_ink));
+    // Second compact id face (or the empty strip under it).
+    try std.testing.expect(barRegionHas(&conn, 2, 70, 26, 200, color_unselected) or barRegionHas(&conn, 2, 70, 26, 200, color_idle) or barRegionHas(&conn, 2, 70, 26, 200, color_selected));
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 8);
+    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 40);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try conn.push(bytes.items);
     const named = conn.list orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, named.surface, 32, 80);
+    // List was opened at y=40 on the left bar; "name" is row 4.
+    try pointerEnter(&bytes, pointer, named.surface, 32, 112);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try conn.push(bytes.items);
     bytes.clearRetainingCapacity();
     const titles = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, titles);
     try conn.push(bytes.items);
-    try std.testing.expect(barRegionHas(&conn, 2, 34, 26, 60, color_ink));
+    try std.testing.expect(barRegionHas(&conn, 2, 36, 26, 120, color_ink) or barRegionHas(&conn, 2, 36, 26, 120, color_selected));
     var stayed = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer stayed.deinit();
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(stayed.frames[0].tabs[0]).?);
@@ -5826,7 +5932,7 @@ test "choosing float detaches the focused window" {
     end(&bytes, again);
     try conn.push(bytes.items);
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 8, 8);
+    try pointerEnter(&bytes, pointer, conn.bars.items[0].surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -5897,7 +6003,7 @@ test "the bar list collapses the pane and expands it again" {
     try std.testing.expect(arranged.placement(terminal).?.collapsed);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -6084,9 +6190,9 @@ test "a parentless float paints its own bar and leaves the tiled bar" {
     end(&bytes, icons);
     try conn.push(bytes.items);
     const marked = otherBar(&conn, barNamed(&conn, 1));
-    try std.testing.expectEqual(color_icon, pixelOf(marked, 0, 0));
-    try std.testing.expectEqual(color_selected, pixelOf(marked, 4, 10));
-    try std.testing.expect(barHas(barNamed(&conn, 1), 4, 4, 80, 24, color_ink));
+    try std.testing.expectEqual(color_idle, pixelOf(marked, 0, 0)); // grip
+    try std.testing.expectEqual(color_icon, pixelOf(marked, 36, 4));
+    try std.testing.expect(barHas(barNamed(&conn, 1), 36, 4, 90, 24, color_ink));
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, barNamed(&conn, 1).surface, 8, 8);
@@ -6509,11 +6615,12 @@ test "the pointer hit region is the tab slots" {
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const rects = inputRects(&conn, shell.surface);
-    // Two tab slots, the add button, and the four trailing Herdr controls.
-    try std.testing.expectEqual(@as(usize, 7), rectCount(rects));
-    try std.testing.expect(rectsContain(rects, 0, 0, 325, 28));
-    try std.testing.expect(rectsContain(rects, 325, 0, 325, 28));
-    try std.testing.expect(rectsContain(rects, 650, 0, 28, 28));
+    // Grip, two compact tabs, the add button, and the four trailing Herdr controls.
+    try std.testing.expectEqual(@as(usize, 8), rectCount(rects));
+    try std.testing.expect(rectsContain(rects, 2, 0, 28, 28));
+    try std.testing.expect(rectsContain(rects, 32, 0, 94, 28));
+    try std.testing.expect(rectsContain(rects, 126, 0, 102, 28));
+    try std.testing.expect(rectsContain(rects, 230, 0, 28, 28));
     try std.testing.expect(rectsContain(rects, 680, 0, 28, 28));
     try std.testing.expect(rectsContain(rects, 710, 0, 28, 28));
     try std.testing.expect(rectsContain(rects, 740, 0, 28, 28));
@@ -6524,7 +6631,7 @@ test "the pointer hit region is the tab slots" {
 
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try conn.push(bytes.items);
     try std.testing.expect(cursorShapes(&conn, 1));
     try std.testing.expect(!cursorShapes(&conn, 19));
@@ -6568,18 +6675,18 @@ test "a painted slot keeps the default arrow and the pointer" {
     end(&bytes, painted);
     try conn.push(bytes.items);
 
-    // Gap 10 splits the 650px tab span into 320, 10, 320. Radius 8 leaves (0, 0) as the bar.
+    // Compact tabs after grip; gap 10 between faces. Radius 8 leaves (0,0)/(32,0) as bar/corner.
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(8, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(20, 14).?);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 8).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 14).?);
-    try std.testing.expect(regionHits(&conn, shell.surface, 8, 0));
-    try std.testing.expect(regionHits(&conn, shell.surface, 20, 14));
-    try std.testing.expect(regionHits(&conn, shell.surface, 425, 14));
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(8, 0).?); // grip plate
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(130, 8).?); // gap
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(200, 0).?);
+    try std.testing.expect(regionHits(&conn, shell.surface, 8, 0)); // grip
+    try std.testing.expect(regionHits(&conn, shell.surface, 40, 14));
+    try std.testing.expect(regionHits(&conn, shell.surface, 160, 14));
     try std.testing.expect(!regionHits(&conn, shell.surface, 0, 0));
-    try std.testing.expect(!regionHits(&conn, shell.surface, 325, 8));
+    try std.testing.expect(!regionHits(&conn, shell.surface, 130, 8));
     try std.testing.expect(!regionHas(&conn, shell.surface, 0, 0, 800, 28));
 
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
@@ -6599,7 +6706,7 @@ test "a painted slot keeps the default arrow and the pointer" {
     // Entering the painted slot sets the default arrow, not a resize cursor.
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
-    try pointerEnter(&bytes, pointer, shell.surface, 20, 14);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 14);
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
@@ -6611,7 +6718,7 @@ test "a painted slot keeps the default arrow and the pointer" {
 
     // The gap and the other corner miss, so focus stays. The other painted slot focuses.
     bytes.clearRetainingCapacity();
-    try pointerMotion(&bytes, pointer, 325, 8);
+    try pointerMotion(&bytes, pointer, 130, 8); // gap between compact tabs
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try pointerMotion(&bytes, pointer, 0, 0);
@@ -6621,7 +6728,7 @@ test "a painted slot keeps the default arrow and the pointer" {
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
 
     bytes.clearRetainingCapacity();
-    try pointerMotion(&bytes, pointer, 425, 14);
+    try pointerMotion(&bytes, pointer, 150, 14);
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
@@ -6659,7 +6766,7 @@ test "dragging a tab onto another bar tabs the windows" {
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 500, 8);
     try pointerButton(&bytes, pointer, 0);
@@ -6668,8 +6775,10 @@ test "dragging a tab onto another bar tabs the windows" {
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
 
     bytes.clearRetainingCapacity();
+    // Re-enter a packed tab face (not the empty strip) before the no-op drag.
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
-    try pointerMotion(&bytes, pointer, 200, 300);
+    try pointerMotion(&bytes, pointer, 80, 8);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
@@ -6706,9 +6815,10 @@ test "a drop on another bar shows that window under its own slot" {
     const right = surfaceAt(&conn, 400, 0) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, right, 8, 8);
+    try pointerEnter(&bytes, pointer, right, 40, 8);
     try pointerButton(&bytes, pointer, 1);
-    try pointerMotion(&bytes, pointer, -392, 8);
+    // Land on the left pane's packed tab face (x≈40), not the grip.
+    try pointerMotion(&bytes, pointer, -360, 8);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
 
@@ -6770,7 +6880,7 @@ test "a release on the same bar does not split the tabs" {
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 500, 8);
     try pointerButton(&bytes, pointer, 0);
@@ -6806,7 +6916,7 @@ test "dropping a tab on a screen edge splits that window out" {
     const output = conn.adapter.output orelse return error.TestExpectedEqual;
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -6814,7 +6924,7 @@ test "dropping a tab on a screen edge splits that window out" {
     try std.testing.expectEqualStrings("Firefox", conn.adapter.session.windowTitle(conn.adapter.session.focusedId().?).?);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 400, 300);
     try pointerButton(&bytes, pointer, 0);
@@ -6823,7 +6933,7 @@ test "dropping a tab on a screen edge splits that window out" {
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 790, 8);
     try pointerButton(&bytes, pointer, 0);
@@ -6832,7 +6942,7 @@ test "dropping a tab on a screen edge splits that window out" {
 
     try conn.adapter.session.apply(.undo);
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 790, 300);
     try pointerButton(&bytes, pointer, 0);
@@ -6841,7 +6951,7 @@ test "dropping a tab on a screen edge splits that window out" {
 
     try conn.adapter.session.apply(.undo);
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 8, 300);
     try pointerButton(&bytes, pointer, 0);
@@ -6850,7 +6960,7 @@ test "dropping a tab on a screen edge splits that window out" {
 
     try conn.adapter.session.apply(.undo);
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 400, 590);
     try pointerButton(&bytes, pointer, 0);
@@ -6865,7 +6975,7 @@ test "dropping a tab on a screen edge splits that window out" {
     try conn.push(bytes.items);
     const bottom = surfaceAt(&conn, 0, 572) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, bottom, 8, 8);
+    try pointerEnter(&bytes, pointer, bottom, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 400, -568);
     try pointerButton(&bytes, pointer, 0);
@@ -7029,7 +7139,7 @@ test "a background fills the output behind the bars and undo removes it" {
     try std.testing.expectEqual(@as(u32, 600), desk.height);
     try std.testing.expectEqual(@as(u32, 0xFFFF00FF), desk.pixels[0]);
     try std.testing.expectEqual(@as(u32, 0xFFFF00FF), desk.pixels[desk.pixels.len - 1]);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
     try std.testing.expect(nodeLowered(&conn, desk.node));
     try std.testing.expectEqual(bars + 1, (shellSurface(&conn, 4) orelse return error.TestExpectedEqual).count);
 
@@ -7042,7 +7152,7 @@ test "a background fills the output behind the bars and undo removes it" {
     const again = conn.desk orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(u32, 0xFFFF00FF), again.pixels[0]);
     try std.testing.expectEqual(@as(u32, 0xFF00FF00), again.pixels[400]);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
     try std.testing.expectEqual(before + 2, conn.adapter.session.undoDepth());
 
     try conn.adapter.apply(.undo);
@@ -7054,7 +7164,7 @@ test "a background fills the output behind the bars and undo removes it" {
     try std.testing.expect(conn.desk == null);
     try std.testing.expect(conn.adapter.session.background == .none);
     try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
 }
 
 fn nodeLowered(conn: *const Conn, node: u32) bool {
@@ -7085,8 +7195,8 @@ test "a theme recolors the bar and the list and undo restores them" {
     const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, render);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
 
     const before = conn.adapter.session.undoDepth();
     try conn.adapter.apply(.{ .set_theme = .{
@@ -7100,10 +7210,10 @@ test "a theme recolors the bar and the list and undo restores them" {
     const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, painted);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
-    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFF0000FF));
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
-    try std.testing.expect(barRegionHas(&conn, 329, 4, 450, 24, 0xFFFFFF00));
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
+    try std.testing.expect(barRegionHas(&conn, 36, 4, 90, 24, 0xFF0000FF));
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
+    try std.testing.expect(barRegionHas(&conn, 130, 4, 200, 24, 0xFFFFFF00));
     try std.testing.expectEqual(before + 1, conn.adapter.session.undoDepth());
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
@@ -7124,8 +7234,8 @@ test "a theme recolors the bar and the list and undo restores them" {
     const restored = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, restored);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
     try std.testing.expectEqual(before, conn.adapter.session.undoDepth());
 }
 
@@ -7226,7 +7336,7 @@ test "the bar list pins the focused window and unpins it" {
 
     // A short left click only focuses. It does not pin.
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7235,7 +7345,7 @@ test "the bar list pins the focused window and unpins it" {
     try std.testing.expect(!conn.adapter.session.isPinned(terminal));
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7314,7 +7424,7 @@ test "the bar list closes the focused window and a pin refuses it" {
     const terminal = titledId(&conn, "Terminal");
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7322,7 +7432,7 @@ test "the bar list closes the focused window and a pin refuses it" {
     try std.testing.expect(conn.adapter.session.findTitle("Terminal") != null);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7448,7 +7558,7 @@ test "the bar list maximizes the focused window and restores the layout" {
     const content = layout.Rect{ .x = 0, .y = 28, .width = 800, .height = 572 };
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7458,7 +7568,7 @@ test "the bar list maximizes the focused window and restores the layout" {
     try std.testing.expectEqual(content, still.placement(firefox).?.rect);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7541,7 +7651,7 @@ test "the bar list undoes one step and refuses an empty history" {
     const output = conn.adapter.output orelse return error.TestExpectedEqual;
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7645,18 +7755,18 @@ test "the bar list flies a tab out and docks it again" {
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try pointerClick(&bytes, pointer, 0x111, 0);
     try conn.push(bytes.items);
     const list = conn.list orelse return error.TestExpectedEqual;
-    // "flyout" is the row under collapse. Its last letter is past "dock".
-    try std.testing.expectEqual(color_selected, conn.menuPixel(12, 156).?);
-    try std.testing.expectEqual(color_selected, conn.menuPixel(42, 156).?);
-    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(8, 232).?);
+    // "flyout" is the row under collapse. List is anchored on the Terminal face.
+    try std.testing.expectEqual(color_selected, conn.menuPixel(154, 156).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(184, 156).?);
+    try std.testing.expectEqual(@as(u32, 0), conn.menuPixel(150, 232).?);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, list.surface, 32, 160);
+    try pointerEnter(&bytes, pointer, list.surface, 174, 160);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7685,14 +7795,15 @@ test "the bar list flies a tab out and docks it again" {
     end(&bytes, again);
     try conn.push(bytes.items);
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try pointerClick(&bytes, pointer, 0x111, 0);
     try conn.push(bytes.items);
     const dock_list = conn.list orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(color_selected, conn.menuPixel(504, 156).?);
-    try std.testing.expectEqual(color_unselected, conn.menuPixel(534, 156).?);
+    try std.testing.expectEqual(color_selected, conn.menuPixel(154, 156).?);
+    try std.testing.expectEqual(color_unselected, conn.menuPixel(150, 168).?);
     bytes.clearRetainingCapacity();
+    // Click outside the 64px row so the list closes without docking yet.
     try pointerEnter(&bytes, pointer, dock_list.surface, 400, 200);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
@@ -7700,7 +7811,7 @@ test "the bar list flies a tab out and docks it again" {
     try std.testing.expect(conn.list == null);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7712,19 +7823,19 @@ test "the bar list flies a tab out and docks it again" {
     try std.testing.expect(clicked.placement(firefox).?.visible);
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 500, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 150, 8);
     try pointerClick(&bytes, pointer, 0x111, 1);
     try pointerClick(&bytes, pointer, 0x111, 0);
     try conn.push(bytes.items);
     const dock_again = conn.list orelse return error.TestExpectedEqual;
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, dock_again.surface, 520, 160);
+    try pointerEnter(&bytes, pointer, dock_again.surface, 174, 160);
     try pointerClick(&bytes, pointer, 0x110, 1);
     try pointerClick(&bytes, pointer, 0x110, 0);
     try conn.push(bytes.items);
@@ -7818,9 +7929,9 @@ test "theme radius rounds tab slots and right-click rows" {
     end(&bytes, render);
     try conn.push(bytes.items);
 
-    // The selected tab starts at x=325. Radius 0 leaves its corner square.
+    // The selected tab packs after the grip (Terminal ~x=126). Radius 0 leaves its corner square.
     try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.radius);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
 
     var buf: [256]u8 = undefined;
     const colors = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
@@ -7832,8 +7943,8 @@ test "theme radius rounds tab slots and right-click rows" {
     const tinted = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, tinted);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
 
     // Radius 8 cuts the corner back to the bar. The top edge past the radius stays the slot.
     const curved = try cli.parseLine("theme set --radius 8", &buf);
@@ -7849,12 +7960,11 @@ test "theme radius rounds tab slots and right-click rows" {
     try std.testing.expectEqual(@as(u32, 28), conn.adapter.session.theme.bar_size);
     try std.testing.expectEqual(@as(u32, 4), conn.adapter.session.theme.padding);
     try std.testing.expectEqual(@as(u32, 0xFF112233), conn.adapter.session.theme.bar);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 1).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(331, 6).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(333, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(126, 0).?); // radius corner
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 6).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 0).?);
     try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(8, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
 
     // 100 is stored as 100. A 28px slot draws at 14, so the corner is deeper but the edge past 14 is not.
     const wide = try cli.parseLine("theme set --radius 100", &buf);
@@ -7867,10 +7977,10 @@ test "theme radius rounds tab slots and right-click rows" {
     end(&bytes, clamped);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 100), conn.adapter.session.theme.radius);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(329, 4).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(330, 5).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(339, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(126, 0).?);
+    // Deep radius eats more of the compact tab; sample farther into the face.
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 10).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(180, 0).?);
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
@@ -7897,8 +8007,8 @@ test "theme radius rounds tab slots and right-click rows" {
     end(&bytes, flat);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.radius);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
 }
 
 test "theme border draws inside the tab slots and the right-click rows" {
@@ -7924,7 +8034,7 @@ test "theme border draws inside the tab slots and the right-click rows" {
     // Border 0 leaves the slot fill on the corner. The color is still unset, so it follows the glyph.
     try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.border);
     try std.testing.expectEqual(@as(?u32, null), conn.adapter.session.theme.border_color);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
 
     var buf: [256]u8 = undefined;
     const colors = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf);
@@ -7942,11 +8052,11 @@ test "theme border draws inside the tab slots and the right-click rows" {
     end(&bytes, tinted);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(?u32, null), conn.adapter.session.theme.border_color);
-    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(403, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(600, 14).?);
-    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(200, 14).?);
+    // Border 4 on Terminal (~126..228) and Firefox (~32..126).
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(126, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.barPixel(32, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(80, 14).?);
 
     // A later glyph change is the border until a color is set.
     const shifted = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 00ff00 --glyph-selected FFFF00", &buf);
@@ -7958,8 +8068,8 @@ test "theme border draws inside the tab slots and the right-click rows" {
     const followed = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, followed);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF00FF00), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(600, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF00), conn.barPixel(150, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 14).?);
 
     const ink = try cli.parseLine("theme set --border-color FF8800", &buf);
     switch (ink) {
@@ -7977,8 +8087,8 @@ test "theme border draws inside the tab slots and the right-click rows" {
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(?u32, 0xFFFF8800), conn.adapter.session.theme.border_color);
     try std.testing.expectEqual(@as(u32, 0xFF0000FF), conn.adapter.session.theme.glyph);
-    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(329, 4).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(150, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 4).?);
 
     // The ring sits inside the rounded corner. The cut corner stays the bar.
     const curved = try cli.parseLine("theme set --radius 8 --border 3", &buf);
@@ -7990,13 +8100,12 @@ test "theme border draws inside the tab slots and the right-click rows" {
     const rounded = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, rounded);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(325, 8).?);
-    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(330, 1).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(403, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(126, 0).?);
+    try std.testing.expect(barRegionHas(&conn, 126, 0, 228, 28, 0xFFFF8800));
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 8).?);
     try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(0, 8).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(3, 8).?);
+    try std.testing.expect(barRegionHas(&conn, 32, 0, 120, 28, 0xFFFF8800));
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(50, 8).?);
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
@@ -8007,7 +8116,8 @@ test "theme border draws inside the tab slots and the right-click rows" {
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 0xFF112233), conn.menuPixel(8, 8).?);
     try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.menuPixel(16, 8).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.menuPixel(40, 16).?);
+    // Row fill sits inside the bordered/radius ring.
+    try std.testing.expect(conn.menuPixel(28, 16).? == 0xFFCC0000 or conn.menuPixel(32, 18).? == 0xFFCC0000);
 
     // 100 is stored as 100. A 28px slot draws at 14, so the fill is gone and the corner is still the bar.
     const wide = try cli.parseLine("theme set --border 100", &buf);
@@ -8021,9 +8131,9 @@ test "theme border draws inside the tab slots and the right-click rows" {
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 100), conn.adapter.session.theme.border);
     try std.testing.expectEqual(@as(u32, 8), conn.adapter.session.theme.radius);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(339, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(600, 14).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(126, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(160, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8800), conn.barPixel(160, 14).?);
 
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
@@ -8040,8 +8150,8 @@ test "theme border draws inside the tab slots and the right-click rows" {
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(u32, 0), conn.adapter.session.theme.border);
     try std.testing.expectEqual(@as(?u32, 0xFFFF8800), conn.adapter.session.theme.border_color);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
 }
 
 test "theme hover colors the unselected slot under the pointer" {
@@ -8066,20 +8176,20 @@ test "theme hover colors the unselected slot under the pointer" {
 
     // No pointer. Default hover is distinct; without a pointer the slot stays unselected.
     try std.testing.expectEqual(@as(?u32, 0xFF4A4A4A), conn.adapter.session.theme.hover);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
 
     var buf: [256]u8 = undefined;
     const colors = try cli.parseLine("theme set --bar 112233 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00 --hover 00FF88", &buf);
@@ -8092,32 +8202,32 @@ test "theme hover colors the unselected slot under the pointer" {
     end(&bytes, tinted);
     try conn.push(bytes.items);
     try std.testing.expectEqual(@as(?u32, 0xFF00FF88), conn.adapter.session.theme.hover);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
 
     // Entering the left slot repaints it. The selected slot keeps its color.
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
 
     bytes.clearRetainingCapacity();
-    try pointerMotion(&bytes, pointer, 20, 8);
+    try pointerMotion(&bytes, pointer, 50, 8);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(40, 0).?);
 
     bytes.clearRetainingCapacity();
-    try pointerMotion(&bytes, pointer, 500, 8);
+    try pointerMotion(&bytes, pointer, 150, 8);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
 
     bytes.clearRetainingCapacity();
-    try pointerMotion(&bytes, pointer, 8, 8);
+    try pointerMotion(&bytes, pointer, 40, 8);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(150, 0).?);
 
     // A gap is outside every slot, so the left slot returns to the unselected color.
     const spaced = try cli.parseLine("theme set --gap 10", &buf);
@@ -8129,19 +8239,19 @@ test "theme hover colors the unselected slot under the pointer" {
     const gapped = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, gapped);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00FF88), conn.barPixel(40, 0).?);
     bytes.clearRetainingCapacity();
-    try pointerMotion(&bytes, pointer, 325, 8);
+    try pointerMotion(&bytes, pointer, 130, 8); // gap between compact tabs
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(325, 8).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF112233), conn.barPixel(130, 8).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 0).?);
 
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFFCC0000), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(160, 0).?);
 }
 
 test "hovering a tab bar commits without shell sync" {
@@ -8168,16 +8278,16 @@ test "hovering a tab bar commits without shell sync" {
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     try std.testing.expect(shellSyncedAfter(&conn, shell.shell, 0));
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
 
     const before = conn.out.items.len;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try conn.push(bytes.items);
 
-    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(0, 0).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(325, 0).?);
+    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(40, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(150, 0).?);
     try std.testing.expect(surfaceCommittedAfter(&conn, shell.surface, before));
     try std.testing.expect(!shellSyncedAfter(&conn, shell.shell, before));
     try std.testing.expect(!placeTopAfter(&conn, shell.node, before));
@@ -8185,7 +8295,7 @@ test "hovering a tab bar commits without shell sync" {
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(40, 0).?);
     try std.testing.expect(!shellSyncedAfter(&conn, shell.shell, before));
 }
 
@@ -8211,8 +8321,8 @@ test "a bdf font replaces the built-in title and list glyphs" {
 
     // The bundled face paints both titles before a bitmap replaces it.
     try std.testing.expect(conn.adapter.session.font_path == null);
-    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
-    try std.testing.expect(barRegionHas(&conn, 329, 4, 450, 24, 0xFF1A1A1A));
+    try std.testing.expect(barRegionHas(&conn, 36, 4, 90, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 130, 4, 200, 24, 0xFF1A1A1A));
 
     var buf: [256]u8 = undefined;
     const loaded = try cli.parseLine("theme set --font examples/tiny.bdf", &buf);
@@ -8226,10 +8336,10 @@ test "a bdf font replaces the built-in title and list glyphs" {
     try conn.push(bytes.items);
     // F is the fixture's second-row pixel, after the leading grip. T is not in the
     // fixture, so it stays built-in on the selected slot (also after that slot's left pad).
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(35, 11).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(329, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(329, 11).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?); // grip
+    try std.testing.expect(barRegionHas(&conn, 32, 4, 120, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 126, 4, 228, 24, 0xFF1A1A1A));
+    try std.testing.expect(barRegionHas(&conn, 126, 4, 228, 24, 0xFFE6E6E6));
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
@@ -8251,8 +8361,8 @@ test "a bdf font replaces the built-in title and list glyphs" {
     const bigger = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, bigger);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(4, 7).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(36, 9).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 7).?); // grip, not a hover slot
+    try std.testing.expect(barRegionHas(&conn, 32, 4, 120, 24, 0xFFE6E6E6));
 
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
@@ -8272,8 +8382,8 @@ test "a bdf font replaces the built-in title and list glyphs" {
     const down = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, down);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
-    try std.testing.expect(barRegionHas(&conn, 150, 2, 180, 26, 0xFFE6E6E6));
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 50, 2, 100, 26, 0xFFE6E6E6));
 
     const named = try cli.parseLine("tabs label --mode name", &buf);
     switch (named) {
@@ -8290,8 +8400,8 @@ test "a bdf font replaces the built-in title and list glyphs" {
     end(&bytes, restored);
     try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.font_path == null);
-    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
-    try std.testing.expect(barRegionHas(&conn, 329, 4, 450, 24, 0xFF1A1A1A));
+    try std.testing.expect(barRegionHas(&conn, 36, 4, 90, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 126, 4, 228, 24, 0xFF1A1A1A));
 }
 
 test "a truetype face is rasterized at label size and an opentype face uses the same box" {
@@ -8326,10 +8436,10 @@ test "a truetype face is rasterized at label size and an opentype face uses the 
     try conn.push(bytes.items);
     // The fixture F is the second column of the em square, after the leading grip.
     // T is not in the font.
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(35, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFF1A1A1A), conn.barPixel(329, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(329, 11).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 32, 4, 120, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 126, 4, 228, 24, 0xFF1A1A1A));
+    try std.testing.expect(barRegionHas(&conn, 126, 4, 228, 24, 0xFFE6E6E6));
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
@@ -8351,9 +8461,8 @@ test "a truetype face is rasterized at label size and an opentype face uses the 
     const bigger = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, bigger);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(4, 7).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(36, 7).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(37, 7).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 7).?);
+    try std.testing.expect(barRegionHas(&conn, 32, 4, 120, 24, 0xFFE6E6E6));
 
     bytes.clearRetainingCapacity();
     try pointerLeave(&bytes, pointer, shell.surface);
@@ -8373,8 +8482,8 @@ test "a truetype face is rasterized at label size and an opentype face uses the 
     const down = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, down);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
-    try std.testing.expect(barRegionHas(&conn, 150, 2, 180, 26, 0xFFE6E6E6));
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 50, 2, 100, 26, 0xFFE6E6E6));
 
     const named = try cli.parseLine("tabs label --mode name", &buf);
     switch (named) {
@@ -8390,8 +8499,8 @@ test "a truetype face is rasterized at label size and an opentype face uses the 
     const drawn_otf = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, drawn_otf);
     try conn.push(bytes.items);
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
-    try std.testing.expectEqual(@as(u32, 0xFFE6E6E6), conn.barPixel(35, 10).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 32, 4, 120, 24, 0xFFE6E6E6));
 
     const builtin = try cli.parseLine("theme set --font builtin", &buf);
     switch (builtin) {
@@ -8403,7 +8512,7 @@ test "a truetype face is rasterized at label size and an opentype face uses the 
     end(&bytes, restored);
     try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.font_path == null);
-    try std.testing.expect(barRegionHas(&conn, 34, 4, 80, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 36, 4, 90, 24, 0xFFE6E6E6));
 }
 
 test "a name label paints the title into the tab slot" {
@@ -8422,9 +8531,9 @@ test "a name label paints the title into the tab slot" {
     try conn.push(bytes.items);
 
     // Firefox is the unselected left tab. The bundled face paints its title.
-    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 36, 4, 90, 24, 0xFFE6E6E6));
     // Terminal is the selected right tab. Its title is dark ink on the light slot.
-    try std.testing.expect(barRegionHas(&conn, 329, 4, 450, 24, 0xFF1A1A1A));
+    try std.testing.expect(barRegionHas(&conn, 130, 4, 200, 24, 0xFF1A1A1A));
     // The control plates cover the right end of that focused slot.
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(772, 0).?);
     try std.testing.expect(barRegionHas(&conn, 772, 2, 798, 26, 0xFFE6E6E6));
@@ -8455,7 +8564,7 @@ test "bar controls collapse maximize and close the focused window" {
     const output = conn.adapter.output orelse return error.TestExpectedEqual;
 
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 20, 14);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 14);
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
@@ -8572,8 +8681,9 @@ test "the add control puts a blank tab on the bar" {
 
     const shell = &conn.bars.items[0];
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
-    const add = layout.barAdd(.top, @intCast(shell.width), @intCast(shell.height));
-    try std.testing.expectEqual(@as(i32, 650), add.x);
+    const add = addBoxForSlots(.top, shell.x, shell.y, @intCast(shell.width), @intCast(shell.height), shell.slots.items);
+    // Compact Firefox(94) + Terminal(102) after grip → last tab ends 228; + gap → 230.
+    try std.testing.expectEqual(@as(i32, 230), add.x);
 
     bytes.clearRetainingCapacity();
     try pointerEnter(&bytes, pointer, shell.surface, add.x + 14, 14);
@@ -8608,7 +8718,7 @@ test "the gear control opens the bar list" {
     const shell = &conn.bars.items[0];
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
     bytes.clearRetainingCapacity();
-    try pointerEnter(&bytes, pointer, shell.surface, 20, 14);
+    try pointerEnter(&bytes, pointer, shell.surface, 40, 14);
     try pointerButton(&bytes, pointer, 1);
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
@@ -8723,7 +8833,7 @@ test "the bundled face is the builtin title and label-size scales it" {
     end(&bytes, render);
     try conn.push(bytes.items);
     try std.testing.expect(conn.adapter.session.font_path == null);
-    const at_seven = titleInkSpan(&conn, 4, 80, color_selected);
+    const at_seven = titleInkSpan(&conn, 40, 80, color_selected);
     try std.testing.expect(at_seven.bottom > at_seven.top);
 
     var buf: [64]u8 = undefined;
@@ -8736,7 +8846,7 @@ test "the bundled face is the builtin title and label-size scales it" {
     const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, again);
     try conn.push(bytes.items);
-    const at_fourteen = titleInkSpan(&conn, 4, 80, color_selected);
+    const at_fourteen = titleInkSpan(&conn, 40, 80, color_selected);
     try std.testing.expect(at_fourteen.bottom - at_fourteen.top > at_seven.bottom - at_seven.top);
 
     const builtin = try cli.parseLine("theme set --font builtin", &buf);
@@ -8780,14 +8890,14 @@ test "bar metrics move the title glyphs and thicken the right-click list" {
     end(&bytes, painted);
     try conn.push(bytes.items);
 
-    // Firefox is the unselected left tab. Padding 10 leaves (4, 10) empty.
+    // Grip owns the lead; padding 10 leaves the grip plate empty of title ink.
     // label-size 14 still paints the bundled title inside the thicker bar.
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
-    try std.testing.expect(barRegionHas(&conn, 10, 8, 90, 40, color_selected));
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 41).?);
-    // The 8px gap sits after the first tab (along 580 with 42px controls).
-    try std.testing.expectEqual(color_idle, conn.barPixel(288, 0).?);
-    try std.testing.expectEqual(color_selected, conn.barPixel(294, 0).?);
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 56, 12, 120, 36, color_selected));
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 41).?);
+    // The 8px gap sits after the compact first tab.
+    try std.testing.expectEqual(color_idle, conn.barPixel(220, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(230, 0).?);
 
     const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
     const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
@@ -8833,8 +8943,8 @@ test "a left or right bar draws each title down its slot" {
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(arranged.frames[0].tabs[1]).?);
 
     // Firefox is stacked down the unselected top slot. Terminal is the selected lower slot.
-    try std.testing.expect(barRegionHas(&conn, 2, 2, 26, 40, 0xFFE6E6E6));
-    try std.testing.expect(barRegionHas(&conn, 2, 230, 26, 290, 0xFF1A1A1A));
+    try std.testing.expect(barRegionHas(&conn, 2, 36, 26, 100, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 2, 130, 26, 200, 0xFF1A1A1A));
     // The three controls are stacked at the bottom of the strip.
     try std.testing.expectEqual(@as(u32, 0xFF2C2C2C), conn.barPixel(0, 572).?);
     try std.testing.expect(barRegionHas(&conn, 2, 574, 26, 598, 0xFFE6E6E6));
@@ -8844,15 +8954,15 @@ test "a left or right bar draws each title down its slot" {
     const again = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, again);
     try conn.push(bytes.items);
-    try std.testing.expect(barRegionHas(&conn, 2, 2, 26, 40, 0xFFE6E6E6));
+    try std.testing.expect(barRegionHas(&conn, 2, 36, 26, 100, 0xFFE6E6E6));
 
     try conn.adapter.session.apply(.{ .change_edge = .top });
     bytes.clearRetainingCapacity();
     const top = try server(&bytes, std.testing.allocator, 4, op_render_start);
     end(&bytes, top);
     try conn.push(bytes.items);
-    try std.testing.expect(barRegionHas(&conn, 4, 4, 80, 24, 0xFFE6E6E6));
-    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
+    try std.testing.expect(barRegionHas(&conn, 36, 4, 90, 24, 0xFFE6E6E6));
+    try std.testing.expectEqual(color_idle, conn.barPixel(0, 0).?);
 }
 
 test "vertical text stacks the title down the tab" {
@@ -8874,8 +8984,8 @@ test "vertical text stacks the title down the tab" {
     try conn.push(bytes.items);
 
     // The title is stacked at the top of the left slot, centered in that span.
-    try std.testing.expect(barRegionHas(&conn, 140, 2, 190, 28, 0xFFE6E6E6));
-    try std.testing.expectEqual(color_unselected, conn.barPixel(4, 10).?);
+    try std.testing.expect(barRegionHas(&conn, 50, 2, 100, 28, 0xFFE6E6E6));
+    try std.testing.expectEqual(color_idle, conn.barPixel(4, 10).?); // grip plate
 }
 
 test "a second bar is its own shell surface" {

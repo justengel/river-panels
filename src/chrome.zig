@@ -170,8 +170,10 @@ fn writeFrames(session: *const layout.Session, arranged: *const layout.Arrangeme
                 labelName(frame.label_mode),
                 @tagName(frame.name_orientation),
             });
-            for (frame.tabs, 0..) |tab, slot| {
-                const span = tabSpan(frame, slot, session.theme.gap);
+            var spans: [64]Slot = undefined;
+            const packed_n = packTabs(session, frame, spans[0..]);
+            for (frame.tabs[0..packed_n], 0..) |tab, slot| {
+                const span = spans[slot];
                 const title = session.windowTitle(tab) orelse "";
                 const selected: u8 = if (frame.selected == tab) 1 else 0;
                 try writer.print("tab {d} {s} {d} {d} {d} {d} {d} {d} {s}\n", .{
@@ -200,26 +202,73 @@ fn writeFrames(session: *const layout.Session, arranged: *const layout.Arrangeme
 
 const Slot = struct { x: i32, y: i32, width: u32, height: u32 };
 
-fn tabSpan(frame: layout.PaneFrame, slot: usize, gap: u32) Slot {
-    const count = frame.tabs.len;
-    // Leave the trailing end for `+` and gear/collapse/max/close.
-    const along = layout.barTabAlong(frame.edge, @intCast(frame.bar.width), @intCast(frame.bar.height));
-    const start = layout.slotStart(along, count, slot, gap);
-    const len = layout.slotLen(along, count, slot, gap);
-    return switch (frame.edge) {
-        .top, .bottom => .{
-            .x = frame.bar.x + @as(i32, @intCast(start)),
-            .y = frame.bar.y,
-            .width = len,
-            .height = frame.bar.height,
-        },
-        .left, .right => .{
-            .x = frame.bar.x,
-            .y = frame.bar.y + @as(i32, @intCast(start)),
-            .width = frame.bar.width,
-            .height = len,
-        },
-    };
+/// Pack tabs after the grip at natural name+X width. Leftover space stays empty
+/// before `+` and the trailing strip (Herdr). Shrinks evenly only when they overflow.
+fn packTabs(session: *const layout.Session, frame: layout.PaneFrame, out: []Slot) usize {
+    const count = @min(frame.tabs.len, out.len);
+    if (count == 0) return 0;
+    const room = layout.barTabRoom(frame.edge, @intCast(frame.bar.width), @intCast(frame.bar.height));
+    const horizontal = frame.edge == .top or frame.edge == .bottom;
+    const across: i32 = if (horizontal) @intCast(frame.bar.height) else @intCast(frame.bar.width);
+    const icon_rail = (frame.edge == .left or frame.edge == .right) and frame.label_mode == .icon;
+    const show_close = layout.showTabClose(frame.edge, icon_rail);
+    const gap = session.theme.gap;
+    var wants: [64]u32 = undefined;
+    var total: u32 = 0;
+    for (frame.tabs[0..count], 0..) |tab, index| {
+        const title = session.windowTitle(tab) orelse "";
+        const paint_len: usize = switch (frame.label_mode) {
+            .id => blk: {
+                var buf: [16]u8 = undefined;
+                const text = std.fmt.bufPrint(&buf, "{d}", .{tab}) catch "0";
+                break :blk text.len;
+            },
+            else => title.len,
+        };
+        wants[index] = layout.tabNaturalAlong(
+            paint_len,
+            frame.label_mode,
+            session.theme.label_size,
+            session.theme.padding,
+            across,
+            show_close,
+        );
+        total += wants[index];
+        if (index + 1 < count) total +|= gap;
+    }
+    const room_len: u32 = if (room.end > room.start) @intCast(room.end - room.start) else 0;
+    if (total > room_len and total > 0 and room_len > 0) {
+        // Shrink each face so the pack fits; keep at least a close-sized stub.
+        var left = room_len;
+        const gaps: u32 = if (count <= 1) 0 else gap * @as(u32, @intCast(count - 1));
+        const usable = if (room_len > gaps) room_len - gaps else 0;
+        for (0..count) |index| {
+            const share = if (index + 1 == count) left else @max((wants[index] * usable) / (total - gaps), 1);
+            wants[index] = @min(wants[index], share);
+            if (left > wants[index]) left -= wants[index] else left = 0;
+        }
+    }
+    var cursor: i32 = room.start;
+    for (0..count) |index| {
+        const len = wants[index];
+        out[index] = switch (frame.edge) {
+            .top, .bottom => .{
+                .x = frame.bar.x + cursor,
+                .y = frame.bar.y,
+                .width = len,
+                .height = frame.bar.height,
+            },
+            .left, .right => .{
+                .x = frame.bar.x,
+                .y = frame.bar.y + cursor,
+                .width = frame.bar.width,
+                .height = len,
+            },
+        };
+        cursor += @intCast(len);
+        if (index + 1 < count) cursor += @as(i32, @intCast(gap));
+    }
+    return count;
 }
 
 fn labelName(mode: layout.LabelMode) []const u8 {
@@ -254,7 +303,7 @@ test "bindings are the four session keys" {
     , text);
 }
 
-test "two tabs share the top bar and the content sits below it" {
+test "two tabs pack compact after the grip with empty space before trailing" {
     var session = try fresh();
     defer session.deinit();
     try session.apply(.{ .new_window = .{ .title = "Firefox" } });
@@ -263,8 +312,8 @@ test "two tabs share the top bar and the content sits below it" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 325 28 0 Firefox
-        \\tab 1 top 1 325 0 325 28 1 Terminal
+        \\tab 1 top 0 32 0 94 28 0 Firefox
+        \\tab 1 top 1 126 0 102 28 1 Terminal
         \\content 1 0 28 800 572
         \\
     , text);
@@ -280,9 +329,9 @@ test "one pane can draw a bar on the top and the left" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 650 28 0 Firefox
+        \\tab 1 top 0 32 0 94 28 0 Firefox
         \\shell 1 left 0 28 28 572 name horizontal
-        \\tab 1 left 0 0 28 28 422 1 Terminal
+        \\tab 1 left 0 0 60 28 102 1 Terminal
         \\content 1 28 28 772 572
         \\
     , text);
@@ -302,13 +351,13 @@ test "a pane can draw a bar on every edge" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 650 28 0 Firefox
+        \\tab 1 top 0 32 0 94 28 0 Firefox
         \\shell 1 bottom 0 572 800 28 name horizontal
-        \\tab 1 bottom 0 0 572 650 28 0 Notes
+        \\tab 1 bottom 0 32 572 78 28 0 Notes
         \\shell 1 left 0 28 28 544 name horizontal
-        \\tab 1 left 0 0 28 28 394 0 Terminal
+        \\tab 1 left 0 0 60 28 102 0 Terminal
         \\shell 1 right 772 28 28 544 name horizontal
-        \\tab 1 right 0 772 28 28 394 1 Mail
+        \\tab 1 right 0 772 60 28 70 1 Mail
         \\content 1 28 28 744 544
         \\
     , text);
@@ -323,7 +372,7 @@ test "label mode is name, icon, or vertical text" {
     defer std.testing.allocator.free(icon);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 icon horizontal
-        \\tab 1 top 0 0 0 650 28 1 Firefox
+        \\tab 1 top 0 32 0 45 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , icon);
@@ -334,7 +383,7 @@ test "label mode is name, icon, or vertical text" {
     defer std.testing.allocator.free(vertical);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 vertical-text vertical
-        \\tab 1 top 0 0 0 650 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , vertical);
@@ -348,7 +397,7 @@ test "shell coordinates include the output origin" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 100 40 800 28 name horizontal
-        \\tab 1 top 0 100 40 650 28 1 Firefox
+        \\tab 1 top 0 132 40 94 28 1 Firefox
         \\content 1 100 68 800 572
         \\
     , text);
@@ -363,7 +412,7 @@ test "an empty sibling pane still has a bar and its own content" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 400 28 name horizontal
-        \\tab 1 top 0 0 0 250 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 400 572
         \\shell 2 top 400 0 400 28 name horizontal
         \\content 2 400 28 400 572
@@ -381,7 +430,7 @@ test "a dialog is not a tab bar" {
     try std.testing.expect(std.mem.indexOf(u8, text, "Save") == null);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 650 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , text);
@@ -397,8 +446,8 @@ test "a collapsed pane has an empty content rectangle" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 325 28 0 Firefox
-        \\tab 1 top 1 325 0 325 28 1 Terminal
+        \\tab 1 top 0 32 0 94 28 0 Firefox
+        \\tab 1 top 1 126 0 102 28 1 Terminal
         \\content 1 0 0 0 0
         \\
     , text);
@@ -435,8 +484,8 @@ test "Alt+Tab and Shift+Alt+Tab cycle panels" {
     defer std.testing.allocator.free(next);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 325 28 1 Firefox
-        \\tab 1 top 1 325 0 325 28 0 Terminal
+        \\tab 1 top 0 32 0 94 28 1 Firefox
+        \\tab 1 top 1 126 0 102 28 0 Terminal
         \\content 1 0 28 800 572
         \\
     , next);
@@ -451,8 +500,8 @@ test "Alt+Tab and Shift+Alt+Tab cycle panels" {
     defer std.testing.allocator.free(back);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 325 28 0 Firefox
-        \\tab 1 top 1 325 0 325 28 1 Terminal
+        \\tab 1 top 0 32 0 94 28 0 Firefox
+        \\tab 1 top 1 126 0 102 28 1 Terminal
         \\content 1 0 28 800 572
         \\
     , back);
@@ -489,7 +538,7 @@ test "each output draws its own bars and an empty output draws none" {
     defer std.testing.allocator.free(alone);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 650 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , alone);
@@ -510,7 +559,7 @@ test "each output draws its own bars and an empty output draws none" {
     defer std.testing.allocator.free(right);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 1280 28 name horizontal
-        \\tab 1 top 0 0 0 1130 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 1280 692
         \\
     , right);

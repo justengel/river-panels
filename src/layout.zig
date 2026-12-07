@@ -72,8 +72,8 @@ pub const GripBox = struct {
     height: i32 = 0,
 };
 
-/// Leading grip mark on a panel bar. Paint-only: clicks still hit the slot under it so
-/// the title can drag. Empty when the bar is too small for the trailing strip plus grip.
+/// Leading grip control on a panel bar. Own hit/paint plate; tabs start after it.
+/// Empty when the bar is too small for the trailing strip plus grip and add.
 pub fn barGrip(edge: TabEdge, width: i32, height: i32) GripBox {
     if (width <= 0 or height <= 0) return .{};
     const trailing = barControls(edge, width, height);
@@ -82,11 +82,31 @@ pub fn barGrip(edge: TabEdge, width: i32, height: i32) GripBox {
     const across: i32 = if (horizontal) height else width;
     const size = if (horizontal) trailing[0].height else trailing[0].width;
     const trailing_start = if (horizontal) trailing[0].x else trailing[0].y;
-    if (bar_control_pad + size + bar_control_gap > trailing_start) return .{};
+    // Grip + gap + add + gap must still fit before the trailing strip.
+    const need = bar_control_pad + size + bar_control_gap + size + bar_control_gap;
+    if (need > trailing_start) return .{};
     if (horizontal) {
         return .{ .x = bar_control_pad, .y = 0, .width = size, .height = across };
     }
     return .{ .x = 0, .y = bar_control_pad, .width = across, .height = size };
+}
+
+/// End of the leading grip along the bar (0 when there is no grip).
+pub fn barLeadEnd(edge: TabEdge, width: i32, height: i32) i32 {
+    const grip = barGrip(edge, width, height);
+    if (grip.width <= 0 or grip.height <= 0) return 0;
+    const horizontal = edge == .top or edge == .bottom;
+    const end = if (horizontal) grip.x + grip.width else grip.y + grip.height;
+    return end + bar_control_gap;
+}
+
+/// Start of the trailing gear strip along the bar. Full length when empty.
+pub fn barTrailStart(edge: TabEdge, width: i32, height: i32) i32 {
+    const horizontal = edge == .top or edge == .bottom;
+    const full: i32 = if (horizontal) width else height;
+    const trailing = barControls(edge, width, height);
+    if (trailing[0].width <= 0 or trailing[0].height <= 0) return full;
+    return if (horizontal) trailing[0].x else trailing[0].y;
 }
 
 /// Four hit targets on the trailing end of a bar, in Herdr order: gear, collapse,
@@ -132,40 +152,79 @@ pub const AddBox = struct {
     height: i32 = 0,
 };
 
-/// Hit target for the `+` add-tab control, just before the trailing gear strip.
-/// Empty when the bar cannot hold the trailing strip plus this button.
-pub fn barAdd(edge: TabEdge, width: i32, height: i32) AddBox {
+/// Hit target for the `+` add-tab control, placed just after `after` along the bar
+/// (typically the end of the last tab). Empty when it would collide with the trailing strip.
+pub fn barAddAfter(edge: TabEdge, width: i32, height: i32, after: i32) AddBox {
     const trailing = barControls(edge, width, height);
     if (trailing[0].width <= 0 or trailing[0].height <= 0) return .{};
     const horizontal = edge == .top or edge == .bottom;
     const across: i32 = if (horizontal) height else width;
     const size: i32 = if (horizontal) trailing[0].width else trailing[0].height;
-    const trail_at: i32 = if (horizontal) trailing[0].x else trailing[0].y;
-    const start = trail_at - bar_control_gap - size;
-    if (start < bar_control_pad) return .{};
+    const trail_at = barTrailStart(edge, width, height);
+    const start = after + if (after > 0) bar_control_gap else 0;
+    if (start < barLeadEnd(edge, width, height)) return .{};
+    if (start + size + bar_control_gap > trail_at) return .{};
     if (horizontal) {
         return .{ .x = start, .y = 0, .width = size, .height = across };
     }
     return .{ .x = 0, .y = start, .width = across, .height = size };
 }
 
-/// How much of the bar's long axis is left for tab slots (before `+` and trailing).
-/// Zero when there is no room after reserving the add button and trailing strip.
-pub fn barTabAlong(edge: TabEdge, width: i32, height: i32) u32 {
-    if (width <= 0 or height <= 0) return 0;
-    const horizontal = edge == .top or edge == .bottom;
-    const full: i32 = if (horizontal) width else height;
-    const add = barAdd(edge, width, height);
-    if (add.width > 0 and add.height > 0) {
-        const at: i32 = if (horizontal) add.x else add.y;
-        if (at <= 0) return 0;
-        return @intCast(at);
-    }
+/// Room for packed tabs: after the grip, before a reserved add slot and the trailing strip.
+pub fn barTabRoom(edge: TabEdge, width: i32, height: i32) struct { start: i32, end: i32 } {
+    const lead = barLeadEnd(edge, width, height);
+    const trail = barTrailStart(edge, width, height);
     const trailing = barControls(edge, width, height);
-    if (trailing[0].width <= 0 or trailing[0].height <= 0) return @intCast(full);
-    const at: i32 = if (horizontal) trailing[0].x else trailing[0].y;
-    if (at <= 0) return 0;
-    return @intCast(at);
+    if (trailing[0].width <= 0 or trailing[0].height <= 0) return .{ .start = lead, .end = trail };
+    const size: i32 = if (edge == .top or edge == .bottom) trailing[0].width else trailing[0].height;
+    // Leave space for `+` and a gap before gear.
+    const end = trail - bar_control_gap - size;
+    if (end <= lead) return .{ .start = lead, .end = lead };
+    return .{ .start = lead, .end = end };
+}
+
+/// How much of the bar's long axis is left for tab packing (after grip, before add+trailing).
+pub fn barTabAlong(edge: TabEdge, width: i32, height: i32) u32 {
+    const room = barTabRoom(edge, width, height);
+    if (room.end <= room.start) return 0;
+    return @intCast(room.end - room.start);
+}
+
+/// Natural tab length along the bar: name (or icon/id) plus padding and per-tab X.
+/// Caps at Herdr's 200px face. `show_close` false skips the X pad (icon rail).
+pub fn tabNaturalAlong(
+    title_len: usize,
+    label: LabelMode,
+    label_size: u32,
+    padding: u32,
+    across: i32,
+    show_close: bool,
+) u32 {
+    const close: u32 = if (show_close) blk: {
+        const size: i32 = across;
+        if (size < 8) break :blk 0;
+        break :blk @intCast(size);
+    } else 0;
+    const pad = padding;
+    const face: u32 = switch (label) {
+        .icon => if (label_size == 0) 8 else label_size,
+        .id => blk: {
+            // One or two digits plus the step used when painting.
+            const step = if (label_size == 0) 2 else label_size + 1;
+            const digits: u32 = if (title_len == 0) 1 else @min(@as(u32, @intCast(title_len)), 3);
+            break :blk step * digits;
+        },
+        .name, .vertical_text => blk: {
+            if (title_len == 0) break :blk if (label_size == 0) 1 else label_size;
+            const step = if (label_size == 0) 2 else label_size + 1;
+            break :blk step * @as(u32, @intCast(title_len));
+        },
+    };
+    const gap_before_close: u32 = if (close > 0) 2 else 0;
+    const raw = pad + face + gap_before_close + close + pad;
+    const min_w = pad + (if (label_size == 0) @as(u32, 1) else label_size) + gap_before_close + close + pad;
+    const capped = @min(raw, 200);
+    return @max(capped, min_w);
 }
 
 /// Per-tab close hit box in local bar coordinates. Empty when the slot is too
@@ -6589,26 +6648,37 @@ test "bar controls sit on the trailing end" {
     try std.testing.expectEqual(@as(i32, 0), none[3].height);
 }
 
-test "add tab sits before the trailing gear strip" {
-    const add = barAdd(.top, 800, 28);
+test "grip lead and compact tab room leave space before trailing" {
+    const grip = barGrip(.top, 800, 28);
     const trail = barControls(.top, 800, 28);
+    try std.testing.expectEqual(@as(i32, 2), grip.x);
+    try std.testing.expectEqual(@as(i32, 28), grip.width);
+    try std.testing.expectEqual(@as(i32, 32), barLeadEnd(.top, 800, 28));
+    try std.testing.expectEqual(@as(i32, 680), barTrailStart(.top, 800, 28));
+    // Room ends before a reserved add slot in front of gear.
+    try std.testing.expectEqual(@as(i32, 650), barTabRoom(.top, 800, 28).end);
+    try std.testing.expectEqual(@as(u32, 618), barTabAlong(.top, 800, 28));
+
+    const after_tabs: i32 = 200;
+    const add = barAddAfter(.top, 800, 28, after_tabs);
     try std.testing.expectEqual(@as(i32, 28), add.width);
-    try std.testing.expectEqual(@as(i32, 28), add.height);
-    try std.testing.expectEqual(@as(i32, 650), add.x);
-    try std.testing.expect(add.x + add.width + 2 == trail[0].x);
-    try std.testing.expectEqual(@as(u32, 650), barTabAlong(.top, 800, 28));
+    try std.testing.expectEqual(@as(i32, 202), add.x);
+    try std.testing.expect(add.x + add.width < trail[0].x);
 
-    const side = barAdd(.left, 28, 600);
-    try std.testing.expectEqual(@as(i32, 28), side.width);
-    try std.testing.expectEqual(@as(i32, 450), side.y);
-    try std.testing.expectEqual(@as(u32, 450), barTabAlong(.left, 28, 600));
+    const side_room = barTabRoom(.left, 28, 600);
+    try std.testing.expectEqual(@as(i32, 32), side_room.start);
+    try std.testing.expectEqual(@as(i32, 450), side_room.end);
 
-    const close = tabCloseBox(.top, 0, 0, 325, 28, true);
-    try std.testing.expectEqual(@as(i32, 297), close.x);
+    const close = tabCloseBox(.top, 0, 0, 120, 28, true);
+    try std.testing.expectEqual(@as(i32, 92), close.x);
     try std.testing.expectEqual(@as(i32, 28), close.width);
     try std.testing.expect(showTabClose(.top, false));
     try std.testing.expect(!showTabClose(.left, true));
     try std.testing.expect(showTabClose(.left, false));
+
+    const natural = tabNaturalAlong(7, .name, 7, 4, 28, true);
+    try std.testing.expect(natural < 200);
+    try std.testing.expect(natural > 28);
 }
 
 test "add tab puts a blank window on that edge" {

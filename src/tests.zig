@@ -136,7 +136,7 @@ test "output scale lays a monitor out in logical pixels and one undo restores th
     defer std.testing.allocator.free(one_shell);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 650 28 1 Solo
+        \\tab 1 top 0 32 0 70 28 1 Solo
         \\content 1 0 28 800 572
         \\
     , one_shell);
@@ -173,7 +173,7 @@ test "output scale lays a monitor out in logical pixels and one undo restores th
     defer std.testing.allocator.free(shell);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 640 28 name horizontal
-        \\tab 1 top 0 0 0 490 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 640 332
         \\
     , shell);
@@ -513,8 +513,8 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     defer std.testing.allocator.free(opened);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 325 28 0 Firefox
-        \\tab 1 top 1 325 0 325 28 1 Terminal
+        \\tab 1 top 0 32 0 94 28 0 Firefox
+        \\tab 1 top 1 126 0 102 28 1 Terminal
         \\content 1 0 28 800 572
         \\
     , opened);
@@ -558,8 +558,8 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     defer std.testing.allocator.free(gapped);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 40 name horizontal
-        \\tab 1 top 0 0 0 290 40 0 Firefox
-        \\tab 1 top 1 300 0 290 40 1 Terminal
+        \\tab 1 top 0 44 0 159 40 0 Firefox
+        \\tab 1 top 1 213 0 174 40 1 Terminal
         \\content 1 0 40 800 560
         \\
     , gapped);
@@ -646,7 +646,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     defer std.testing.allocator.free(aged_shell);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 0 0 650 28 1 Firefox
+        \\tab 1 top 0 32 0 94 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , aged_shell);
@@ -661,7 +661,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     defer expect.deinit();
     try expect.writer.print(
         \\shell {d} top 80 60 480 40 name horizontal
-        \\tab {d} top 0 80 60 270 40 1 Note
+        \\tab {d} top 0 124 60 82 40 1 Note
         \\content {d} 80 100 480 280
         \\
     , .{ pane, pane, pane });
