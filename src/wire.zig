@@ -2815,7 +2815,11 @@ pub const Conn = struct {
         const found = self.adapter.session.seams(output, self.gpa) catch return;
         defer self.gpa.free(found);
         for (self.grips.items) |*grip| grip.seen = false;
+        // A maximized window owns the output; leftover split seams must not
+        // paint divider lines over it.
+        const hide_splits = self.adapter.session.hasMaximized();
         for (found) |seam| {
+            if (hide_splits) continue;
             const area = gripArea(seam, self.adapter.origin_x, self.adapter.origin_y, self.adapter.session.theme.bar_size) orelse continue;
             try self.showGrip(.{ .split = seam.node }, area);
         }

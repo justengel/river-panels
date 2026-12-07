@@ -1812,6 +1812,11 @@ pub const Session = struct {
         return maximized == id;
     }
 
+    /// True when any window on the focused workspace fills the output.
+    pub fn hasMaximized(self: *const Session) bool {
+        return self.workspaces.items[self.focused_workspace].maximized != null;
+    }
+
     /// The one Grants panel, found by its flag rather than its title.
     pub fn findGrants(self: *const Session) ?WindowId {
         for (self.windows.items) |window| {
