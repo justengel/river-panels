@@ -221,6 +221,12 @@ const Rubberband = struct {
     pixels: []u32,
 };
 
+/// Desired rubberband while a drag is live. Painted only inside manage/render.
+const RubberWant = struct {
+    rect: layout.Rect,
+    progress: u16,
+};
+
 const EdgeOffer = struct {
     toward: layout.SplitToward,
     inset: i32,
@@ -379,6 +385,8 @@ pub const Conn = struct {
     covers: std.ArrayList(Cover) = .empty,
     grips: std.ArrayList(Grip) = .empty,
     rubberband: ?Rubberband = null,
+    /// Pending preview from pointer motion; `syncRubberband` applies it in manage/render.
+    rubber_want: ?RubberWant = null,
     desk: ?Desk = null,
     maps: std.ArrayList(Map) = .empty,
     out_fds: std.ArrayList(OutFd) = .empty,
@@ -1684,7 +1692,7 @@ pub const Conn = struct {
     fn releaseTab(self: *Conn) void {
         const drag = self.drag orelse return;
         self.drag = null;
-        self.clearRubberband() catch {};
+        self.clearRubberband();
         if (drag.resize_window != null) {
             self.releaseResize(drag);
             return;
@@ -1723,22 +1731,22 @@ pub const Conn = struct {
         if (self.slotAt(point)) |hit| {
             if (hit.pane != drag.pane) {
                 if (self.paneContentGlobal(hit.pane)) |rect| {
-                    self.showRubberband(rect, 10_000) catch {};
+                    self.showRubberband(rect, 10_000);
                     return;
                 }
             }
         }
         if (drag.floating) {
-            self.clearRubberband() catch {};
+            self.clearRubberband();
             return;
         }
         const skip = if (self.barAt(point) != null) self.barAxis(point) else null;
         const offer = self.edgeOffer(point, skip) orelse {
-            self.clearRubberband() catch {};
+            self.clearRubberband();
             return;
         };
         const area = self.outputGlobal() orelse {
-            self.clearRubberband() catch {};
+            self.clearRubberband();
             return;
         };
         const band: i32 = @intCast(self.adapter.session.theme.bar_size);
@@ -1747,7 +1755,7 @@ pub const Conn = struct {
         var preview = layout.rubberbandRect(local, offer.toward, progress);
         preview.x += area.x;
         preview.y += area.y;
-        self.showRubberband(preview, progress) catch {};
+        self.showRubberband(preview, progress);
     }
 
     fn outputGlobal(self: *const Conn) ?layout.Rect {
@@ -2435,17 +2443,42 @@ pub const Conn = struct {
         }
         try self.paintDesk();
         try self.paintDrops(specs.items, contents.items);
+        try self.syncRubberband();
         try self.paintGrant();
         try self.raiseList();
         try self.paintCovers();
     }
 
-    fn showRubberband(self: *Conn, rect: layout.Rect, progress: u16) !void {
-        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+    /// Queue a preview; surfaces are created/updated in `syncRubberband` during manage/render.
+    fn showRubberband(self: *Conn, rect: layout.Rect, progress: u16) void {
         if (rect.width == 0 or rect.height == 0) {
-            try self.clearRubberband();
-            return;
+            self.rubber_want = null;
+        } else {
+            self.rubber_want = .{ .rect = rect, .progress = progress };
         }
+        self.markDirty();
+    }
+
+    fn clearRubberband(self: *Conn) void {
+        self.rubber_want = null;
+        self.markDirty();
+    }
+
+    fn syncRubberband(self: *Conn) !void {
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        const want = self.rubber_want orelse {
+            if (self.rubberband) |band| {
+                self.forgetSurface(band.surface);
+                try self.destroyObject(band.node);
+                try self.destroyObject(band.shell);
+                try self.destroyObject(band.surface);
+                self.gpa.free(band.pixels);
+                self.rubberband = null;
+            }
+            return;
+        };
+        const rect = want.rect;
+        const progress = want.progress;
         const band = try self.ensureRubberband();
         const moved = band.x != rect.x or band.y != rect.y or !band.placed;
         band.x = rect.x;
@@ -2465,16 +2498,6 @@ pub const Conn = struct {
         }
         const raised = try begin(&self.out, self.gpa, band.node, op_place_top);
         end(&self.out, raised);
-    }
-
-    fn clearRubberband(self: *Conn) !void {
-        const band = self.rubberband orelse return;
-        self.forgetSurface(band.surface);
-        try self.destroyObject(band.node);
-        try self.destroyObject(band.shell);
-        try self.destroyObject(band.surface);
-        self.gpa.free(band.pixels);
-        self.rubberband = null;
     }
 
     fn ensureRubberband(self: *Conn) !*Rubberband {
@@ -7189,11 +7212,14 @@ test "dragging a tab toward an edge shows a growing rubberband preview" {
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 400, 300);
     try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
     try std.testing.expect(conn.rubberband == null);
+    try std.testing.expect(conn.rubber_want == null);
 
     bytes.clearRetainingCapacity();
     try pointerMotion(&bytes, pointer, 790, 8);
     try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
     const band = conn.rubberband orelse return error.TestExpectedEqual;
     try std.testing.expect(band.width > 8);
     try std.testing.expect(band.width <= 400);
@@ -7206,6 +7232,7 @@ test "dragging a tab toward an edge shows a growing rubberband preview" {
     bytes.clearRetainingCapacity();
     try pointerMotion(&bytes, pointer, 799, 8);
     try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
     const deeper = conn.rubberband orelse return error.TestExpectedEqual;
     try std.testing.expect(deeper.width >= band.width);
     try std.testing.expect(deeper.progress >= band.progress);
@@ -7213,7 +7240,18 @@ test "dragging a tab toward an edge shows a growing rubberband preview" {
     bytes.clearRetainingCapacity();
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
     try std.testing.expect(conn.rubberband == null);
+    try std.testing.expect(conn.rubber_want == null);
+}
+
+fn paintAfterDrag(conn: *Conn, bytes: *std.ArrayList(u8)) !void {
+    bytes.clearRetainingCapacity();
+    const manage = try server(bytes, std.testing.allocator, 4, op_manage_start);
+    end(bytes, manage);
+    const render = try server(bytes, std.testing.allocator, 4, op_render_start);
+    end(bytes, render);
+    try conn.push(bytes.items);
 }
 
 test "dropping a tab on a screen edge splits that window out" {
