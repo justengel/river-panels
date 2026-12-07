@@ -298,8 +298,8 @@ test "the session admits two windows and emits proposals and shell geometry" {
         \\focus 11
         \\manage_finish
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 32 0 94 28 0 Firefox
-        \\tab 1 top 1 126 0 102 28 1 Terminal
+        \\tab 1 top 0 38 0 69 28 0 Firefox
+        \\tab 1 top 1 107 0 77 28 1 Terminal
         \\content 1 0 28 800 572
         \\
     , text);
@@ -337,7 +337,7 @@ test "Alt+Tab cycles panels and a release does not" {
     try std.testing.expectEqual(@as(usize, 5), count(text, "binding "));
     try std.testing.expectEqual(@as(usize, 1), count(text, "focus 11\n"));
     try std.testing.expectEqual(@as(usize, 2), count(text, "focus 10\n"));
-    try std.testing.expect(std.mem.indexOf(u8, lastAfter(text, "manage_finish\n"), "tab 1 top 0 32 0 94 28 1 Firefox\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastAfter(text, "manage_finish\n"), "tab 1 top 0 38 0 69 28 1 Firefox\n") != null);
 }
 
 test "Alt+Down moves to the other workspace" {

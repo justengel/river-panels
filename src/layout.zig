@@ -64,6 +64,16 @@ pub const ControlBox = struct {
 const bar_control_pad: i32 = 2;
 const bar_control_gap: i32 = 2;
 const bar_control_count: i32 = 4;
+/// Herdr `.grip` is 22px; `.panel-header` pads 8px before it and gaps 8px after.
+const bar_grip_along: i32 = 22;
+const bar_grip_pad: i32 = 8;
+const bar_lead_gap: i32 = 8;
+/// Herdr `.tab-x` is 18px; gap between label and X matches `.tab { gap: 6px }`.
+const tab_close_along: i32 = 18;
+const tab_label_close_gap: u32 = 6;
+/// Herdr `.tab` padding-left is 10px (right stays theme padding, usually 4).
+const tab_pad_lead: u32 = 10;
+const tab_pad_trail: i32 = 4;
 
 pub const GripBox = struct {
     x: i32 = 0,
@@ -80,15 +90,15 @@ pub fn barGrip(edge: TabEdge, width: i32, height: i32) GripBox {
     if (trailing[0].width <= 0 or trailing[0].height <= 0) return .{};
     const horizontal = edge == .top or edge == .bottom;
     const across: i32 = if (horizontal) height else width;
-    const size = if (horizontal) trailing[0].height else trailing[0].width;
+    const size = @min(across, bar_grip_along);
     const trailing_start = if (horizontal) trailing[0].x else trailing[0].y;
-    // Grip + gap + add + gap must still fit before the trailing strip.
-    const need = bar_control_pad + size + bar_control_gap + size + bar_control_gap;
+    const add_size = if (horizontal) trailing[0].width else trailing[0].height;
+    const need = bar_grip_pad + size + bar_lead_gap + add_size + bar_control_gap;
     if (need > trailing_start) return .{};
     if (horizontal) {
-        return .{ .x = bar_control_pad, .y = 0, .width = size, .height = across };
+        return .{ .x = bar_grip_pad, .y = 0, .width = size, .height = across };
     }
-    return .{ .x = 0, .y = bar_control_pad, .width = across, .height = size };
+    return .{ .x = 0, .y = bar_grip_pad, .width = across, .height = size };
 }
 
 /// End of the leading grip along the bar (0 when there is no grip).
@@ -97,7 +107,7 @@ pub fn barLeadEnd(edge: TabEdge, width: i32, height: i32) i32 {
     if (grip.width <= 0 or grip.height <= 0) return 0;
     const horizontal = edge == .top or edge == .bottom;
     const end = if (horizontal) grip.x + grip.width else grip.y + grip.height;
-    return end + bar_control_gap;
+    return end + bar_lead_gap;
 }
 
 /// Start of the trailing gear strip along the bar. Full length when empty.
@@ -190,41 +200,60 @@ pub fn barTabAlong(edge: TabEdge, width: i32, height: i32) u32 {
     return @intCast(room.end - room.start);
 }
 
-/// Natural tab length along the bar: name (or icon/id) plus padding and per-tab X.
-/// Caps at Herdr's 200px face. `show_close` false skips the X pad (icon rail).
+/// Glyph cell width used by the 5×7 paint path. Fallback when advances are unknown.
+pub fn tabGlyphWidth(label_size: u32) u32 {
+    if (label_size == 0) return 1;
+    return @max((label_size * 5) / 7, 1);
+}
+
+/// Advance per character for the fallback face estimate (glyph width + 1px tracking).
+pub fn tabFaceStep(label_size: u32) u32 {
+    if (label_size == 0) return 2;
+    return tabGlyphWidth(label_size) + 1;
+}
+
+/// Along-axis size of the per-tab X (Herdr `.tab-x` = 18).
+pub fn tabCloseAlong(across: i32) u32 {
+    if (across < 8) return 0;
+    return @intCast(@min(across, tab_close_along));
+}
+
+/// Natural tab length from an already-measured face width (Liberation advances or estimate).
+/// Caps at Herdr's 200px. `show_close` false skips the X pad (icon rail).
 pub fn tabNaturalAlong(
-    title_len: usize,
+    face_px: u32,
     label: LabelMode,
     label_size: u32,
     padding: u32,
     across: i32,
     show_close: bool,
 ) u32 {
-    const close: u32 = if (show_close) blk: {
-        const size: i32 = across;
-        if (size < 8) break :blk 0;
-        break :blk @intCast(size);
-    } else 0;
-    const pad = padding;
-    const face: u32 = switch (label) {
+    const close: u32 = if (show_close) tabCloseAlong(across) else 0;
+    const pad_right = padding;
+    const pad_left: u32 = switch (label) {
+        .name, .vertical_text => @max(padding, tab_pad_lead),
+        .icon, .id => padding,
+    };
+    const face = @max(face_px, if (label_size == 0) @as(u32, 1) else tabGlyphWidth(label_size));
+    const gap_before_close: u32 = if (close > 0) tab_label_close_gap else 0;
+    const raw = pad_left + face + gap_before_close + close + pad_right;
+    return @min(@max(raw, pad_left + gap_before_close + close + pad_right + 1), 200);
+}
+
+/// Estimate face width from character count when advances are not measured.
+pub fn tabFaceEstimate(title_len: usize, label: LabelMode, label_size: u32) u32 {
+    return switch (label) {
         .icon => if (label_size == 0) 8 else label_size,
         .id => blk: {
-            // One or two digits plus the step used when painting.
-            const step = if (label_size == 0) 2 else label_size + 1;
+            const step = tabFaceStep(label_size);
             const digits: u32 = if (title_len == 0) 1 else @min(@as(u32, @intCast(title_len)), 3);
             break :blk step * digits;
         },
         .name, .vertical_text => blk: {
-            if (title_len == 0) break :blk if (label_size == 0) 1 else label_size;
-            const step = if (label_size == 0) 2 else label_size + 1;
-            break :blk step * @as(u32, @intCast(title_len));
+            if (title_len == 0) break :blk if (label_size == 0) 1 else tabGlyphWidth(label_size);
+            break :blk tabFaceStep(label_size) * @as(u32, @intCast(title_len));
         },
     };
-    const gap_before_close: u32 = if (close > 0) 2 else 0;
-    const raw = pad + face + gap_before_close + close + pad;
-    const min_w = pad + (if (label_size == 0) @as(u32, 1) else label_size) + gap_before_close + close + pad;
-    const capped = @min(raw, 200);
-    return @max(capped, min_w);
 }
 
 /// Per-tab close hit box in local bar coordinates. Empty when the slot is too
@@ -235,13 +264,16 @@ pub fn tabCloseBox(edge: TabEdge, local_x: i32, local_y: i32, slot_w: u32, slot_
     const horizontal = edge == .top or edge == .bottom;
     const across: i32 = if (horizontal) @intCast(slot_h) else @intCast(slot_w);
     const along: i32 = if (horizontal) @intCast(slot_w) else @intCast(slot_h);
-    var size = across;
+    var size: i32 = @intCast(tabCloseAlong(across));
     if (size * 2 > along) size = @divFloor(along, 3);
     if (size < 8) return empty;
+    // Herdr keeps padding after the X (`padding: 0 4px 0 10px`); inset so the
+    // label↔X gap is only `tab_label_close_gap`, not pad+gap.
+    const trail: i32 = if (along > size + tab_pad_trail) tab_pad_trail else 0;
     if (horizontal) {
         return .{
             .kind = .close,
-            .x = local_x + @as(i32, @intCast(slot_w)) - size,
+            .x = local_x + @as(i32, @intCast(slot_w)) - size - trail,
             .y = local_y,
             .width = size,
             .height = across,
@@ -250,7 +282,7 @@ pub fn tabCloseBox(edge: TabEdge, local_x: i32, local_y: i32, slot_w: u32, slot_
     return .{
         .kind = .close,
         .x = local_x,
-        .y = local_y + @as(i32, @intCast(slot_h)) - size,
+        .y = local_y + @as(i32, @intCast(slot_h)) - size - trail,
         .width = across,
         .height = size,
     };
@@ -6627,10 +6659,10 @@ test "bar controls sit on the trailing end" {
     try std.testing.expect(top[3].x + top[3].width < 800);
 
     const grip = barGrip(.top, 800, 28);
-    try std.testing.expectEqual(@as(i32, 2), grip.x);
-    try std.testing.expectEqual(@as(i32, 28), grip.width);
+    try std.testing.expectEqual(@as(i32, 8), grip.x);
+    try std.testing.expectEqual(@as(i32, 22), grip.width);
     try std.testing.expectEqual(@as(i32, 28), grip.height);
-    try std.testing.expect(grip.x + grip.width < top[0].x);
+    try std.testing.expect(grip.x + grip.width + 8 <= top[0].x);
 
     const side = barControls(.left, 28, 600);
     try std.testing.expectEqual(BarControl.close, side[3].kind);
@@ -6651,13 +6683,13 @@ test "bar controls sit on the trailing end" {
 test "grip lead and compact tab room leave space before trailing" {
     const grip = barGrip(.top, 800, 28);
     const trail = barControls(.top, 800, 28);
-    try std.testing.expectEqual(@as(i32, 2), grip.x);
-    try std.testing.expectEqual(@as(i32, 28), grip.width);
-    try std.testing.expectEqual(@as(i32, 32), barLeadEnd(.top, 800, 28));
+    try std.testing.expectEqual(@as(i32, 8), grip.x);
+    try std.testing.expectEqual(@as(i32, 22), grip.width);
+    try std.testing.expectEqual(@as(i32, 38), barLeadEnd(.top, 800, 28));
     try std.testing.expectEqual(@as(i32, 680), barTrailStart(.top, 800, 28));
     // Room ends before a reserved add slot in front of gear.
     try std.testing.expectEqual(@as(i32, 650), barTabRoom(.top, 800, 28).end);
-    try std.testing.expectEqual(@as(u32, 618), barTabAlong(.top, 800, 28));
+    try std.testing.expectEqual(@as(u32, 612), barTabAlong(.top, 800, 28));
 
     const after_tabs: i32 = 200;
     const add = barAddAfter(.top, 800, 28, after_tabs);
@@ -6666,19 +6698,27 @@ test "grip lead and compact tab room leave space before trailing" {
     try std.testing.expect(add.x + add.width < trail[0].x);
 
     const side_room = barTabRoom(.left, 28, 600);
-    try std.testing.expectEqual(@as(i32, 32), side_room.start);
+    try std.testing.expectEqual(@as(i32, 38), side_room.start);
     try std.testing.expectEqual(@as(i32, 450), side_room.end);
 
     const close = tabCloseBox(.top, 0, 0, 120, 28, true);
-    try std.testing.expectEqual(@as(i32, 92), close.x);
-    try std.testing.expectEqual(@as(i32, 28), close.width);
+    try std.testing.expectEqual(@as(i32, 98), close.x);
+    try std.testing.expectEqual(@as(i32, 18), close.width);
     try std.testing.expect(showTabClose(.top, false));
     try std.testing.expect(!showTabClose(.left, true));
     try std.testing.expect(showTabClose(.left, false));
 
-    const natural = tabNaturalAlong(7, .name, 7, 4, 28, true);
-    try std.testing.expect(natural < 200);
-    try std.testing.expect(natural > 28);
+    // Firefox Liberation advances @7 ≈ 31 → pad10+31+gap6+close18+pad4 = 69.
+    try std.testing.expectEqual(@as(u32, 69), tabNaturalAlong(31, .name, 7, 4, 28, true));
+    // Flower @12 ≈ 50 → compact Herdr-sized face.
+    try std.testing.expectEqual(@as(u32, 88), tabNaturalAlong(50, .name, 12, 4, 28, true));
+}
+
+test "herdr compact tabs leave empty room before trailing" {
+    const faces = 88 + 50 + 135; // simple-shm/Flower/Wayland Terminal faces @12
+    const room = barTabAlong(.top, 1024, 28);
+    try std.testing.expect(faces + 3 * 38 < room); // pads+close budget
+    try std.testing.expectEqual(@as(i32, 38), barLeadEnd(.top, 1024, 28));
 }
 
 test "add tab puts a blank window on that edge" {
