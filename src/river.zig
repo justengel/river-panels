@@ -704,6 +704,27 @@ test "a floated window is placed above the tiled windows" {
     , adapter.proposals());
 }
 
+test "a maximized tiled window is raised above the split" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = screen.width, .height = screen.height } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.manage_start);
+    try adapter.apply(.{ .set_new_window_rule = .split });
+    try adapter.push(.{ .window = 11 });
+    try adapter.push(.{ .title = .{ .window = 11, .text = "Terminal" } });
+    try adapter.push(.manage_start);
+    try adapter.apply(.{ .maximize = .{ .title = "Terminal" } });
+    try adapter.push(.manage_start);
+    const text = adapter.proposals();
+    try expectHas(text, "show 11\n");
+    try expectHas(text, "hide 10\n");
+    try expectHas(text, "place_top 11\n");
+    try expectHas(text, "set_position 11 0 28\n");
+    try expectHas(text, "propose_dimensions 11 800 572\n");
+}
+
 test "a CSD-only tile tucks under the top shell bar" {
     var adapter = try fresh();
     defer adapter.deinit();

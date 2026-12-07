@@ -903,10 +903,19 @@ pub const Conn = struct {
         };
         if (self.floatOuter(pane)) |outer| {
             drag.floating = true;
-            drag.home_x = outer.x;
-            drag.home_y = outer.y;
-            drag.home_w = outer.width;
-            drag.home_h = outer.height;
+            if (self.adapter.session.restoreMaximizedFloat(id, bar.x, self.pointer_x)) |home| {
+                drag.home_x = home.x;
+                drag.home_y = home.y;
+                drag.home_w = home.width;
+                drag.home_h = home.height;
+                drag.press_x = bar.x + self.pointer_x - home.x;
+                drag.press_y = bar.y + self.pointer_y - home.y;
+            } else {
+                drag.home_x = outer.x;
+                drag.home_y = outer.y;
+                drag.home_w = outer.width;
+                drag.home_h = outer.height;
+            }
         }
         drag.title_len = @intCast(@min(title.len, drag.title.len));
         @memcpy(drag.title[0..drag.title_len], title[0..drag.title_len]);
@@ -1513,10 +1522,23 @@ pub const Conn = struct {
         };
         if (self.floatOuter(hit.pane)) |outer| {
             drag.floating = true;
-            drag.home_x = outer.x;
-            drag.home_y = outer.y;
-            drag.home_w = outer.width;
-            drag.home_h = outer.height;
+            // Dragging a maximized float restores normal size under the pointer,
+            // then moves. Parts may leave the output.
+            if (self.adapter.session.restoreMaximizedFloat(hit.window, bar.x, self.pointer_x)) |home| {
+                drag.home_x = home.x;
+                drag.home_y = home.y;
+                drag.home_w = home.width;
+                drag.home_h = home.height;
+                // Press was on the fullscreen bar; re-base so the first move
+                // does not jump relative to the restored geometry.
+                drag.press_x = bar.x + self.pointer_x - home.x;
+                drag.press_y = bar.y + self.pointer_y - home.y;
+            } else {
+                drag.home_x = outer.x;
+                drag.home_y = outer.y;
+                drag.home_w = outer.width;
+                drag.home_h = outer.height;
+            }
         }
         drag.title_len = hit.name_len;
         @memcpy(drag.title[0..hit.name_len], title);
@@ -7602,8 +7624,9 @@ test "the bar list maximizes the focused window and restores the layout" {
     try conn.push(bytes.items);
     var filled = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer filled.deinit();
-    try std.testing.expectEqual(output, filled.placement(terminal).?.rect);
+    try std.testing.expectEqual(content, filled.placement(terminal).?.rect);
     try std.testing.expect(filled.placement(terminal).?.visible);
+    try std.testing.expect(filled.placement(terminal).?.z >= 50);
     try std.testing.expect(!filled.placement(firefox).?.visible);
     try std.testing.expectEqual(firefox, filled.frames[0].tabs[0]);
     try std.testing.expectEqual(terminal, filled.frames[0].tabs[1]);
@@ -8816,6 +8839,66 @@ test "a float bar control does not drag and the title still does" {
     var moved = try conn.adapter.session.arrange(output, std.testing.allocator);
     defer moved.deinit();
     try std.testing.expectEqual(layout.Rect{ .x = 120, .y = 90, .width = 480, .height = 320 }, moved.frame(layout.floatBarPane(terminal)).?.outer);
+}
+
+test "dragging a maximized float bar restores normal size then moves" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+    const home = layout.Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    try conn.adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = home,
+    } });
+    bytes.clearRetainingCapacity();
+    const painted = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, painted);
+    try conn.push(bytes.items);
+
+    const terminal = titledId(&conn, "Terminal");
+    try conn.adapter.apply(.{ .maximize = .{ .id = terminal } });
+    bytes.clearRetainingCapacity();
+    const max_paint = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, max_paint);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isMaximized(terminal));
+
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    const floated = blk: {
+        for (conn.bars.items) |*bar| {
+            if (layout.floatBarWindow(bar.pane) != null) break :blk bar;
+        }
+        return error.TestExpectedEqual;
+    };
+    try std.testing.expectEqual(@as(u32, 800), floated.width);
+
+    // Grip is the float drag handle; trailing controls stay out of the way.
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, floated.surface, 12, 10);
+    try pointerButton(&bytes, pointer, 1);
+    try pointerMotion(&bytes, pointer, 52, 40);
+    try conn.push(bytes.items);
+    try std.testing.expect(!conn.adapter.session.isMaximized(terminal));
+    var live = try conn.adapter.session.arrange(conn.adapter.output.?, std.testing.allocator);
+    defer live.deinit();
+    const outer = live.frame(layout.floatBarPane(terminal)).?.outer;
+    try std.testing.expectEqual(@as(u32, 480), outer.width);
+    try std.testing.expectEqual(@as(u32, 320), outer.height);
 }
 
 test "the bundled face is the builtin title and label-size scales it" {

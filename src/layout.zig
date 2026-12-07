@@ -1908,9 +1908,32 @@ pub const Session = struct {
     }
 
     /// Move a float while a drag is in progress. The drag records one undo on release.
+    /// A maximized float is restored to normal first so the drag keeps that size.
     pub fn movePlace(self: *Session, id: WindowId, rect: Rect) void {
         if (self.windowIndex(id) == null) return;
+        self.clearMaximize(id);
         self.atMut(id).place = rect;
+    }
+
+    /// Restore a maximized parentless float to its normal size under the pointer.
+    /// Returns the drag-home rectangle. Parts may leave the output. No-op when
+    /// the window is not a maximized float; then `null`.
+    pub fn restoreMaximizedFloat(self: *Session, id: WindowId, bar_x: i32, pointer_x: i32) ?Rect {
+        if (!self.isMaximized(id)) return null;
+        const window = self.at(id) orelse return null;
+        if (window.pane != null or window.parent != null) return null;
+        const normal = window.place orelse default_float;
+        const max_off: i32 = if (normal.width <= 1) 0 else @intCast(normal.width - 1);
+        const offset = if (pointer_x < 0) 0 else @min(pointer_x, max_off);
+        const home = Rect{
+            .x = bar_x + pointer_x - offset,
+            .y = normal.y,
+            .width = normal.width,
+            .height = normal.height,
+        };
+        self.clearMaximize(id);
+        self.atMut(id).place = home;
+        return home;
     }
 
     /// Live ratio, with no undo entry. A drag writes this, then applies `set_ratio` once on release.
@@ -1978,21 +2001,11 @@ pub const Session = struct {
             const area = rootArea(self.nodes.items[root].?, output, self.theme.bar_size);
             try self.layoutNode(root, area, &placements, &built, &tabs, gpa, limit);
         }
+        try self.layoutFloats(ws, output, &placements, &built, &tabs, gpa, limit);
         if (ws.maximized) |maximized| {
             const applies = if (limit) |output_id| self.windowOn(maximized, output_id) else true;
-            if (applies) {
-                for (placements.items) |*item| {
-                    if (item.window == maximized) {
-                        item.rect = output;
-                        item.visible = true;
-                        item.collapsed = false;
-                    } else {
-                        item.visible = false;
-                    }
-                }
-            }
+            if (applies) try self.raiseMaximized(maximized, output, &placements, &built, tabs.items, gpa);
         }
-        try self.layoutFloats(ws, output, &placements, &built, &tabs, gpa, limit);
 
         const tab_storage = try tabs.toOwnedSlice(gpa);
         errdefer gpa.free(tab_storage);
@@ -2665,6 +2678,7 @@ pub const Session = struct {
     }
 
     fn cmdPlace(self: *Session, id: WindowId, rect: Rect) void {
+        self.clearMaximize(id);
         if (self.at(id).?.pane != null) self.detachFromPane(id);
         const window = self.atMut(id);
         window.place = rect;
@@ -2881,6 +2895,9 @@ pub const Session = struct {
     fn setCollapsed(self: *Session, id: WindowId, collapsed: bool) !void {
         self.focusWindow(id);
         if (collapsed) {
+            // Maximize must not leave a buried or unrecoverable panel. Clear it
+            // before docking or shrinking so expand / the dock strip can find it.
+            self.clearMaximize(id);
             if (self.at(id).?.float_docked) return;
             const window = self.at(id).?;
             // A parentless float joins a pane. A dialog still shrinks in place.
@@ -3837,6 +3854,64 @@ pub const Session = struct {
             return center(area, 400, 300);
         }
         return clampRect(default_float, output);
+    }
+
+    /// Keep only the maximized window's chrome, expand it to the output, raise its
+    /// stacking order, and hide every other surface. Sibling pane bars must not
+    /// cover a maximized panel (split + maximize used to bury it under the left bar).
+    fn raiseMaximized(
+        self: *const Session,
+        maximized: WindowId,
+        output: Rect,
+        placements: *std.ArrayList(Placement),
+        built: *std.ArrayList(BuiltFrame),
+        tabs: []const WindowId,
+        gpa: std.mem.Allocator,
+    ) !void {
+        var kept: std.ArrayList(BuiltFrame) = .empty;
+        errdefer kept.deinit(gpa);
+        const thick = self.theme.bar_size;
+        var present: [4]bool = @splat(false);
+        for (built.items) |frame| {
+            if (!frameOwnsWindow(frame, tabs, maximized)) continue;
+            present[edgeSlot(frame.edge)] = true;
+        }
+        if (!present[0] and !present[1] and !present[2] and !present[3]) {
+            present[edgeSlot(.top)] = true;
+        }
+        const bars = barRects(output, present, thick);
+        for (built.items) |frame| {
+            if (!frameOwnsWindow(frame, tabs, maximized)) continue;
+            var next = frame;
+            next.outer = output;
+            next.bar = bars.rects[edgeSlot(frame.edge)];
+            next.content = bars.content;
+            next.collapsed = false;
+            try kept.append(gpa, next);
+        }
+        const content = bars.content;
+        built.clearRetainingCapacity();
+        try built.appendSlice(gpa, kept.items);
+        kept.deinit(gpa);
+
+        for (placements.items) |*item| {
+            if (item.window == maximized) {
+                item.rect = content;
+                item.visible = true;
+                item.collapsed = false;
+                if (item.z < 50) item.z = 50;
+            } else if (!self.isDescendant(item.window, maximized)) {
+                item.visible = false;
+            }
+        }
+    }
+
+    fn frameOwnsWindow(frame: BuiltFrame, tabs: []const WindowId, id: WindowId) bool {
+        if (floatBarWindow(frame.pane)) |wid| return wid == id;
+        if (frame.tab_len == 0) return false;
+        const slice = tabs[frame.tab_start..][0..frame.tab_len];
+        for (slice) |tab| if (tab == id) return true;
+        return false;
     }
 
     fn floatVisible(self: *const Session, window: Window, maximized: ?WindowId) bool {
@@ -6911,14 +6986,115 @@ test "maximize fills the output and undo restores the split" {
     defer arranged.deinit();
     const firefox = arranged.placement(titled(&session, "Firefox")).?;
     const terminal = arranged.placement(titled(&session, "Terminal")).?;
-    try std.testing.expectEqual(screen, firefox.rect);
+    const content = Rect{ .x = 0, .y = 28, .width = 800, .height = 572 };
+    try std.testing.expectEqual(content, firefox.rect);
     try std.testing.expect(firefox.visible);
+    try std.testing.expect(firefox.z >= 50);
     try std.testing.expect(!terminal.visible);
 
     try session.apply(.undo);
     const after = try session.dump(screen);
     defer session.gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "maximized chrome drops sibling pane bars and raises above them" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .set_new_window_rule = .split });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    const firefox_pane = session.at(titled(&session, "Firefox")).?.pane.?;
+    const terminal_pane = session.at(titled(&session, "Terminal")).?.pane.?;
+    try session.apply(.{ .maximize = .{ .title = "Terminal" } });
+
+    var arranged = try session.arrange(screen, session.gpa);
+    defer arranged.deinit();
+    try std.testing.expect(arranged.frame(firefox_pane) == null);
+    const term_frame = arranged.frame(terminal_pane).?;
+    try std.testing.expectEqual(screen, term_frame.outer);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 800, .height = 28 }, term_frame.bar);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 28, .width = 800, .height = 572 }, term_frame.content);
+    const terminal = arranged.placement(titled(&session, "Terminal")).?;
+    try std.testing.expect(terminal.visible);
+    try std.testing.expect(terminal.z >= 50);
+    try std.testing.expectEqual(term_frame.content, terminal.rect);
+    try std.testing.expect(!arranged.placement(titled(&session, "Firefox")).?.visible);
+}
+
+test "dragging a maximized float restores normal size then moves" {
+    var session = try fresh();
+    defer session.deinit();
+    const home = Rect{ .x = 80, .y = 60, .width = 480, .height = 320 };
+    try session.apply(.{ .new_window = .{ .title = "Terminal", .floating = true } });
+    try session.apply(.{ .place = .{ .target = .{ .title = "Terminal" }, .rect = home } });
+    const terminal = titled(&session, "Terminal");
+    try session.apply(.{ .maximize = .{ .title = "Terminal" } });
+    try std.testing.expect(session.isMaximized(terminal));
+    var maxed = try session.arrange(screen, session.gpa);
+    defer maxed.deinit();
+    try std.testing.expectEqual(screen, maxed.frame(floatBarPane(terminal)).?.outer);
+
+    const restored = session.restoreMaximizedFloat(terminal, 0, 400).?;
+    try std.testing.expect(!session.isMaximized(terminal));
+    try std.testing.expectEqual(@as(u32, 480), restored.width);
+    try std.testing.expectEqual(@as(u32, 320), restored.height);
+    try std.testing.expectEqual(home.y, restored.y);
+    // Press x=400 clamps into the 480-wide bar, so the restored float starts at 0.
+    try std.testing.expectEqual(@as(i32, 0), restored.x);
+
+    session.movePlace(terminal, .{
+        .x = restored.x + 40,
+        .y = restored.y + 30,
+        .width = restored.width,
+        .height = restored.height,
+    });
+    var moved = try session.arrange(screen, session.gpa);
+    defer moved.deinit();
+    try std.testing.expectEqual(Rect{
+        .x = restored.x + 40,
+        .y = restored.y + 30,
+        .width = 480,
+        .height = 320,
+    }, moved.frame(floatBarPane(terminal)).?.outer);
+    try std.testing.expect(!session.isMaximized(terminal));
+}
+
+test "collapse after maximize docks or shrinks and stays recoverable" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .set_new_window_rule = .split });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .maximize = .{ .title = "Terminal" } });
+    try session.apply(.{ .collapse = .{ .title = "Terminal" } });
+
+    const terminal = titled(&session, "Terminal");
+    try std.testing.expect(!session.isMaximized(terminal));
+    try std.testing.expect(session.at(terminal) != null);
+    const pane = session.at(terminal).?.pane.?;
+    try std.testing.expect(session.nodes.items[pane].?.pane.collapsed);
+    var collapsed = try session.arrange(screen, session.gpa);
+    defer collapsed.deinit();
+    try std.testing.expect(collapsed.frame(pane) != null);
+    try std.testing.expect(collapsed.frame(pane).?.collapsed);
+
+    try session.apply(.{ .expand = .{ .title = "Terminal" } });
+    try std.testing.expect(!session.nodes.items[pane].?.pane.collapsed);
+    var opened = try session.arrange(screen, session.gpa);
+    defer opened.deinit();
+    try std.testing.expect(opened.placement(terminal).?.visible);
+
+    const float_home = Rect{ .x = 100, .y = 80, .width = 400, .height = 280 };
+    try session.apply(.{ .place = .{ .target = .{ .title = "Terminal" }, .rect = float_home } });
+    try session.apply(.{ .maximize = .{ .title = "Terminal" } });
+    try session.apply(.{ .collapse = .{ .title = "Terminal" } });
+    try std.testing.expect(!session.isMaximized(terminal));
+    try std.testing.expect(session.at(terminal).?.float_docked);
+    try std.testing.expect(session.at(terminal).?.pane != null);
+    try session.apply(.{ .expand = .{ .title = "Terminal" } });
+    try std.testing.expect(session.at(terminal).?.pane == null);
+    try std.testing.expectEqual(float_home, session.at(terminal).?.place.?);
 }
 
 test "undo restores a closed window and a move between workspaces" {
@@ -7435,7 +7611,8 @@ test "scene lists the chrome and the maximized rectangle" {
     allocating.clearRetainingCapacity();
     try session.writeScene(screen, &allocating.writer);
     var needle: [64]u8 = undefined;
-    const want = try std.fmt.bufPrint(&needle, "W {} 0 0 800 600 1 ", .{titled(&session, "Notes")});
+    // Notes pane uses a left bar, so maximized content is inset from the left.
+    const want = try std.fmt.bufPrint(&needle, "W {} 28 0 772 600 1 ", .{titled(&session, "Notes")});
     try std.testing.expect(std.mem.indexOf(u8, allocating.written(), want) != null);
 }
 
