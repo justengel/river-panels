@@ -468,6 +468,7 @@ pub const Conn = struct {
                 3 => try self.onAppId(object, &rest),
                 2 => try self.onDimensions(object, &rest),
                 5 => try self.onParent(object, &rest),
+                6 => try self.onDecorationHint(object, &rest),
                 0 => try self.forgetClosed(object),
                 else => {},
             }
@@ -714,6 +715,11 @@ pub const Conn = struct {
         const parent_id = try takeU32(rest);
         const parent: ?u32 = if (parent_id == 0) null else parent_id;
         self.adapter.push(.{ .parent = .{ .window = window, .parent = parent } }) catch {};
+    }
+
+    fn onDecorationHint(self: *Conn, window: u32, rest: *[]const u8) !void {
+        const hint = try takeU32(rest);
+        self.adapter.push(.{ .decoration_hint = .{ .window = window, .hint = hint } }) catch {};
     }
 
     fn onPointer(self: *Conn, opcode: u16, rest: *[]const u8) !void {

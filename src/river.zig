@@ -28,9 +28,14 @@ pub const Report = union(enum) {
     parent: struct { window: Id, parent: ?Id },
     closed: Id,
     dimensions: struct { window: Id, width: u32, height: u32 },
+    /// River `decoration_hint`. 0 = only CSD; see river_window_v1.decoration_hint.
+    decoration_hint: struct { window: Id, hint: u32 },
     manage_start,
     render_start,
 };
+
+/// River decoration_hint: client only draws CSD; use_ssd has no effect.
+const decoration_only_csd: u32 = 0;
 
 const OutputView = struct {
     arranged: layout.Arrangement,
@@ -69,6 +74,8 @@ const Tracked = struct {
     /// render shifts the buffer and the float looks empty while it moves.
     clip_w: u32 = 0,
     clip_h: u32 = 0,
+    /// Latest decoration_hint, if River sent one. Null until the first hint.
+    decoration_hint: ?u32 = null,
     close_requested: bool = false,
 };
 
@@ -197,6 +204,10 @@ pub const Adapter = struct {
                     self.windows.items[index].reproposed = false;
                 }
             },
+            .decoration_hint => |event| {
+                const index = self.indexOf(event.window) orelse return;
+                self.windows.items[index].decoration_hint = event.hint;
+            },
             .manage_start => try self.respond(true),
             .render_start => try self.respond(false),
         }
@@ -272,32 +283,37 @@ pub const Adapter = struct {
 
             if (placed) |p| {
                 if (!tiled_collapse and p.rect.width > 0 and p.rect.height > 0) {
-                    const asked = proposed_w == p.rect.width and proposed_h == p.rect.height;
+                    // CSD-only clients paint a titleband into the content surface.
+                    // Tuck that surface under our top shell bar so the opaque bar
+                    // covers the band. SSD-capable clients keep the content box.
+                    const box = self.csdCoverBox(views, layout_id, index, p) orelse p.rect;
+                    const asked = proposed_w == box.width and proposed_h == box.height;
                     const committed_differs = committed_w != null and committed_h != null and
-                        (committed_w != p.rect.width or committed_h != p.rect.height);
+                        (committed_w != box.width or committed_h != box.height);
                     if (manage and !asked) {
-                        try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, p.rect.width, p.rect.height });
-                        self.windows.items[index].proposed_w = p.rect.width;
-                        self.windows.items[index].proposed_h = p.rect.height;
+                        try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, box.width, box.height });
+                        self.windows.items[index].proposed_w = box.width;
+                        self.windows.items[index].proposed_h = box.height;
                         self.windows.items[index].reproposed = false;
                     } else if (manage and committed_differs and !reproposed) {
-                        try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, p.rect.width, p.rect.height });
+                        try self.write("propose_dimensions {d} {d} {d}\n", .{ protocol, box.width, box.height });
                         self.windows.items[index].reproposed = true;
                     }
                     const origin_x = if (found) |item| item.x else 0;
                     const origin_y = if (found) |item| item.y else 0;
                     try self.write("set_position {d} {d} {d}\n", .{
                         protocol,
-                        p.rect.x + origin_x,
-                        p.rect.y + origin_y,
+                        box.x + origin_x,
+                        box.y + origin_y,
                     });
-                    // The placement rect is the content box. A float that commits
-                    // a larger surface is clipped to that box. A tile is left alone.
-                    // A matching surface is left alone. The same clip box is not
+                    // The effective rect is the content box, or the CSD cover box
+                    // when tucked under the bar. A float that commits a larger
+                    // surface is clipped to that box. A tile is left alone. A
+                    // matching surface is left alone. The same clip box is not
                     // sent again: re-clipping on every render shifts the buffer
                     // and the window looks empty while its bar moves.
                     if (!manage) {
-                        try self.syncFloatClip(index, protocol, p);
+                        try self.syncFloatClip(index, protocol, p.floating, box);
                     }
                 }
             }
@@ -413,14 +429,15 @@ pub const Adapter = struct {
 
     /// Clip an oversized float once. Clear the clip when the surface matches
     /// or the window is no longer floating. The same box is not resent.
-    fn syncFloatClip(self: *Adapter, index: usize, protocol: Id, placed: layout.Placement) !void {
+    /// `box` is the effective placed rect (content, or CSD cover when tucked).
+    fn syncFloatClip(self: *Adapter, index: usize, protocol: Id, floating: bool, box: layout.Rect) !void {
         const committed_w = self.windows.items[index].committed_w;
         const committed_h = self.windows.items[index].committed_h;
-        const larger = placed.floating and committed_w != null and committed_h != null and
-            (committed_w.? > placed.rect.width or committed_h.? > placed.rect.height);
+        const larger = floating and committed_w != null and committed_h != null and
+            (committed_w.? > box.width or committed_h.? > box.height);
         if (larger) {
-            const want_w = placed.rect.width;
-            const want_h = placed.rect.height;
+            const want_w = box.width;
+            const want_h = box.height;
             const same = self.windows.items[index].clipped and
                 self.windows.items[index].clip_w == want_w and
                 self.windows.items[index].clip_h == want_h;
@@ -436,6 +453,56 @@ pub const Adapter = struct {
         self.windows.items[index].clipped = false;
         self.windows.items[index].clip_w = 0;
         self.windows.items[index].clip_h = 0;
+    }
+
+    /// True when River says this window only supports CSD (use_ssd is a no-op),
+    /// or when app_id is a known stubborn client (weston-terminal).
+    fn needsCsdCover(self: *const Adapter, index: usize) bool {
+        if (self.windows.items[index].decoration_hint) |hint| {
+            return hint == decoration_only_csd;
+        }
+        const app = self.windows.items[index].app_id orelse return false;
+        return std.mem.eql(u8, app, "weston-terminal") or
+            std.mem.eql(u8, app, "org.freedesktop.weston.wayland-terminal");
+    }
+
+    /// Expand the content box up under a top shell bar so our opaque bar covers
+    /// the client titleband. Returns null when there is no top bar to tuck into
+    /// or the window does not need cover.
+    fn csdCoverBox(
+        self: *const Adapter,
+        views: []const OutputView,
+        layout_id: layout.WindowId,
+        index: usize,
+        placed: layout.Placement,
+    ) ?layout.Rect {
+        if (!self.needsCsdCover(index)) return null;
+        const content = placed.rect;
+        for (views) |view| {
+            for (view.arranged.frames) |frame| {
+                var on_frame = false;
+                for (frame.tabs) |tab| {
+                    if (tab == layout_id) {
+                        on_frame = true;
+                        break;
+                    }
+                }
+                if (!on_frame) continue;
+                // Client CSD sits on the top of the surface. Only a top shell
+                // bar can cover it without inventing an overlay strip.
+                if (frame.edge != .top) return null;
+                if (frame.bar.height == 0) return null;
+                const thick = frame.bar.height;
+                if (content.height > std.math.maxInt(u32) - thick) return null;
+                return .{
+                    .x = content.x,
+                    .y = content.y - @as(i32, @intCast(thick)),
+                    .width = content.width,
+                    .height = content.height + thick,
+                };
+            }
+        }
+        return null;
     }
 
     /// A parent event can arrive before that parent is admitted. Remember it
@@ -635,6 +702,55 @@ test "a floated window is placed above the tiled windows" {
         \\manage_finish
         \\
     , adapter.proposals());
+}
+
+test "a CSD-only tile tucks under the top shell bar" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = screen.width, .height = screen.height } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.{ .window = 11 });
+    try adapter.push(.{ .title = .{ .window = 11, .text = "Terminal" } });
+    try adapter.push(.{ .decoration_hint = .{ .window = 11, .hint = decoration_only_csd } });
+    try adapter.push(.manage_start);
+    // Content was 800x572 at y=28; tuck adds the 28px bar strip at y=0.
+    try expectHas(adapter.proposals(), "propose_dimensions 11 800 600\n");
+    try expectHas(adapter.proposals(), "set_position 11 0 0\n");
+    // SSD-capable sibling stays on the content box.
+    try expectHas(adapter.proposals(), "propose_dimensions 10 800 572\n");
+    try expectHas(adapter.proposals(), "set_position 10 0 28\n");
+    try expectHas(adapter.proposals(), "use_ssd 11\n");
+}
+
+test "a CSD-only float tucks under its top bar" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try twoTabs(&adapter);
+    try adapter.apply(.{ .place = .{
+        .target = .{ .title = "Terminal" },
+        .rect = .{ .x = 80, .y = 60, .width = 480, .height = 320 },
+    } });
+    try adapter.push(.{ .decoration_hint = .{ .window = 11, .hint = decoration_only_csd } });
+    try adapter.push(.manage_start);
+    // Float content is 480x292 at (80,88); tuck back to outer 480x320 at (80,60).
+    try expectHas(adapter.proposals(), "propose_dimensions 11 480 320\n");
+    try expectHas(adapter.proposals(), "set_position 11 80 60\n");
+}
+
+test "weston-terminal app_id tucks without a decoration hint" {
+    var adapter = try fresh();
+    defer adapter.deinit();
+    try adapter.push(.{ .output = .{ .id = 1, .width = screen.width, .height = screen.height } });
+    try adapter.push(.{ .window = 10 });
+    try adapter.push(.{ .title = .{ .window = 10, .text = "Firefox" } });
+    try adapter.push(.{ .window = 11 });
+    try adapter.push(.{ .title = .{ .window = 11, .text = "Terminal" } });
+    try adapter.push(.{ .app_id = .{ .window = 11, .text = "weston-terminal" } });
+    try adapter.push(.manage_start);
+    try expectHas(adapter.proposals(), "propose_dimensions 11 800 600\n");
+    try expectHas(adapter.proposals(), "set_position 11 0 0\n");
+    try expectHas(adapter.proposals(), "set_position 10 0 28\n");
 }
 
 test "a larger float is clipped to the content box and a matching tile is not" {
