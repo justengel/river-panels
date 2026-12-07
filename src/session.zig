@@ -155,6 +155,9 @@ fn handle(
             .theme_background => |request| adapter.session.applyBackground(request) catch |err| {
                 try writer.print("{s}\n", .{@errorName(err)});
             },
+            .theme_preset => |name| adapter.session.applyPreset(name) catch |err| {
+                try writer.print("{s}\n", .{@errorName(err)});
+            },
             .layout => |cmd| adapter.apply(cmd) catch |err| switch (err) {
                 error.Pinned => try writer.writeAll("refused\n"),
                 else => |left| return left,

@@ -150,7 +150,17 @@ pub const NewWindowRule = enum { tab, split, float };
 pub const SplitToward = enum { left, right, above, below };
 pub const SplitAxis = enum { horizontal, vertical };
 
-/// Colors and sizes the session paints. The defaults are the bar we already draw.
+/// Desk fill from Herdr's `terminal` palette (`--bg`).
+pub const herdr_desk: u32 = 0xFF101114;
+
+/// Named theme presets. `herdr` copies cues from justengel/herdr-panels
+/// (`terminal`: elev bar, line slots, text glyphs, desk fill). `classic` is the
+/// flat greys `Theme{}` still defaults to for tests and old theme files.
+/// `theme set` still overrides any field afterward.
+pub const ThemePreset = enum { herdr, classic };
+
+/// Colors and sizes the session paints. The defaults are the classic grey bar.
+/// Prefer `theme preset herdr` for the product look.
 pub const Theme = struct {
     /// The bar around the slots.
     bar: u32 = 0xFF2C2C2C,
@@ -283,6 +293,32 @@ pub const ThemeEdit = struct {
     }
 };
 
+/// Full theme edit for a named preset.
+pub fn themePresetEdit(preset: ThemePreset) ThemeEdit {
+    return switch (preset) {
+        .herdr => .{
+            .bar = 0xFF181B20,
+            .selected = 0xFFE7E4DC,
+            .unselected = 0xFF2A2F38,
+            .glyph = 0xFFE7E4DC,
+            .glyph_selected = 0xFF101114,
+            .hover = 0xFF3C4451,
+            .label_size = 12,
+            .font = .builtin,
+        },
+        .classic => .{
+            .bar = 0xFF2C2C2C,
+            .selected = 0xFFE6E6E6,
+            .unselected = 0xFF3A3A3A,
+            .glyph = 0xFFE6E6E6,
+            .glyph_selected = 0xFF1A1A1A,
+            .hover = 0xFF4A4A4A,
+            .label_size = 7,
+            .font = .builtin,
+        },
+    };
+}
+
 /// A picture the session has already read. Pixels are `0xAARRGGBB`.
 pub const Wallpaper = struct {
     width: u32,
@@ -361,6 +397,7 @@ pub const Command = union(enum) {
     set_theme: ThemeEdit,
     /// Fill the output behind the windows. The image pixels are borrowed until applied.
     set_background: union(enum) {
+        none,
         color: u32,
         image: struct {
             width: u32,
@@ -1062,6 +1099,15 @@ pub const Session = struct {
                 } } });
             },
         }
+    }
+
+    /// Apply a named color preset and its desk fill. Two undo steps: theme, then background.
+    pub fn applyPreset(self: *Session, preset: ThemePreset) !void {
+        try self.apply(.{ .set_theme = themePresetEdit(preset) });
+        try self.apply(switch (preset) {
+            .herdr => .{ .set_background = .{ .color = herdr_desk } },
+            .classic => .{ .set_background = .none },
+        });
     }
 
     pub fn findTitle(self: *const Session, title: []const u8) ?WindowId {
@@ -2331,6 +2377,12 @@ pub const Session = struct {
                 try self.saveTheme();
             },
             .set_background => |spec| switch (spec) {
+                .none => {
+                    self.freeBackground(&self.background);
+                    self.freeBackgroundPath();
+                    self.background = .none;
+                    try self.saveTheme();
+                },
                 .color => |color| {
                     self.freeBackground(&self.background);
                     self.freeBackgroundPath();
@@ -6768,6 +6820,30 @@ test "split ratio sets one split and undo restores it" {
     var half = try session.arrange(screen, session.gpa);
     defer half.deinit();
     try std.testing.expectEqual(@as(u32, 400), half.placement(titled(&session, "Firefox")).?.rect.width);
+}
+
+test "theme preset herdr paints Herdr colors and the desk" {
+    var session = try fresh();
+    defer session.deinit();
+    const before = session.undoDepth();
+    try session.applyPreset(.herdr);
+    try std.testing.expectEqual(@as(u32, 0xFF181B20), session.theme.bar);
+    try std.testing.expectEqual(@as(u32, 0xFFE7E4DC), session.theme.selected);
+    try std.testing.expectEqual(@as(u32, 0xFF2A2F38), session.theme.unselected);
+    try std.testing.expectEqual(@as(u32, 0xFFE7E4DC), session.theme.glyph);
+    try std.testing.expectEqual(@as(u32, 0xFF101114), session.theme.glyph_selected);
+    try std.testing.expectEqual(@as(?u32, 0xFF3C4451), session.theme.hover);
+    try std.testing.expectEqual(@as(u32, 12), session.theme.label_size);
+    try std.testing.expectEqual(DeskBackground{ .color = herdr_desk }, session.background);
+    try std.testing.expectEqual(before + 2, session.undoDepth());
+
+    try session.applyPreset(.classic);
+    try std.testing.expectEqual(Theme{}, session.theme);
+    try std.testing.expect(session.background == .none);
+    try session.apply(.undo);
+    try session.apply(.undo);
+    try std.testing.expectEqual(@as(u32, 0xFF181B20), session.theme.bar);
+    try std.testing.expectEqual(DeskBackground{ .color = herdr_desk }, session.background);
 }
 
 test "theme set replaces the colors and undo restores them" {

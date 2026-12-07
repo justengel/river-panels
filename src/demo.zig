@@ -40,6 +40,7 @@ export fn demo_cmd(len: u32) i32 {
     switch (action) {
         .list, .theme_show => {},
         .theme_background => |request| session.applyBackground(request) catch |err| return code(err),
+        .theme_preset => |name| session.applyPreset(name) catch |err| return code(err),
         .grant, .startup, .bind, .screenshot, .idle => return 10,
         .share => |cmd| {
             const text = cli.runShare(&session, cmd, std.heap.wasm_allocator) catch |err| return code(err);

@@ -27,6 +27,8 @@ pub const Action = union(enum) {
     /// Print the colors. This is not a layout edit.
     theme_show,
     theme_background: layout.BackgroundRequest,
+    /// Named bar + desk colors. Still overridable with `theme set`.
+    theme_preset: layout.ThemePreset,
     /// Offer one whole output. Not saved and not an undo step.
     share: Share,
     /// Commands started with the session. Not an undo step.
@@ -193,6 +195,12 @@ fn parseTokens(toks: []const []const u8) error{ BadCommand, MissingFlag, BadFlag
         if (eql(toks[1], "show")) {
             try only(toks[2..], &.{});
             return .theme_show;
+        }
+        if (eql(toks[1], "preset")) {
+            if (toks.len != 3) return error.BadCommand;
+            if (eql(toks[2], "herdr")) return .{ .theme_preset = .herdr };
+            if (eql(toks[2], "classic")) return .{ .theme_preset = .classic };
+            return error.BadFlag;
         }
         if (eql(toks[1], "background")) {
             try only(toks[2..], &.{ "color", "image" });
@@ -724,6 +732,7 @@ fn applyLine(session: *layout.Session, line: []const u8) !void {
     switch (action) {
         .list, .theme_show => {},
         .theme_background => |request| try session.applyBackground(request),
+        .theme_preset => |name| try session.applyPreset(name),
         .layout => |cmd| try session.apply(cmd),
         .share => |cmd| {
             const text = try runShare(session, cmd, std.testing.allocator);
@@ -781,6 +790,11 @@ test "flags add, open, split, and place a tab" {
     try std.testing.expect(try parseLine("theme show", &buf) == .theme_show);
     try std.testing.expectError(error.BadFlag, parseLine("theme set --bar gg0000 --selected 00aa00 --unselected CC0000 --glyph 0000ff --glyph-selected FFFF00", &buf));
     try std.testing.expectError(error.MissingFlag, parseLine("theme set --bar 112233", &buf));
+    const herdr = try parseLine("theme preset herdr", &buf);
+    try std.testing.expectEqual(layout.ThemePreset.herdr, herdr.theme_preset);
+    const classic = try parseLine("theme preset classic", &buf);
+    try std.testing.expectEqual(layout.ThemePreset.classic, classic.theme_preset);
+    try std.testing.expectError(error.BadFlag, parseLine("theme preset neon", &buf));
 
     const fill = try parseLine("theme background --color ff00ff", &buf);
     try std.testing.expectEqual(@as(u32, 0xFFFF00FF), fill.theme_background.color);

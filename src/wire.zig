@@ -1696,6 +1696,19 @@ pub const Conn = struct {
                 }
                 try writeAll(fd, "ok\n");
             },
+            .theme_preset => |name| {
+                self.adapter.session.applyPreset(name) catch |err| {
+                    var note: [64]u8 = undefined;
+                    const text = std.fmt.bufPrint(&note, "{s}\n", .{@errorName(err)}) catch "error\n";
+                    try writeAll(fd, text);
+                    return;
+                };
+                if (self.manager != 0) {
+                    const at = try begin(&self.out, self.gpa, self.manager, op_manage_dirty);
+                    end(&self.out, at);
+                }
+                try writeAll(fd, "ok\n");
+            },
             .layout => |cmd| {
                 self.adapter.apply(cmd) catch |err| {
                     var note: [64]u8 = undefined;

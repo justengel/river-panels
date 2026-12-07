@@ -102,6 +102,10 @@ pub fn main(init: std.process.Init) !void {
             try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
             std.process.exit(1);
         },
+        .theme_preset => |name| session.applyPreset(name) catch |err| {
+            try report(init.io, init.gpa, "{s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        },
         .theme_show => {
             const text = try session.themeText(init.gpa);
             defer init.gpa.free(text);
@@ -222,6 +226,10 @@ fn applyScript(session: *layout.Session, text: []const u8, io: std.Io, gpa: std.
                 gpa.free(reply);
             },
             .theme_background => |request| session.applyBackground(request) catch |err| {
+                try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
+                return err;
+            },
+            .theme_preset => |name| session.applyPreset(name) catch |err| {
                 try report(io, gpa, "line {}: {s}: {s}\n", .{ current, @errorName(err), line });
                 return err;
             },
@@ -472,6 +480,7 @@ test "sample script keeps the pinned window and builds both workspaces" {
                 std.testing.allocator.free(reply);
             },
             .theme_background => |request| try session.applyBackground(request),
+            .theme_preset => |name| try session.applyPreset(name),
             .grant => |cmd| {
                 var allocating: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer allocating.deinit();
