@@ -1095,8 +1095,38 @@ pub const Conn = struct {
             self.openCloseAsk(pane);
             return;
         }
+        self.closePaneNow(pane);
+    }
+
+    /// Ask River to close each client, then drop them from the layout in one undo step.
+    fn closePaneNow(self: *Conn, pane: u32) void {
+        self.queuePaneCloses(pane);
         self.adapter.apply(.{ .close_pane = pane }) catch {};
         self.markDirty();
+    }
+
+    fn queuePaneCloses(self: *Conn, pane: u32) void {
+        if (layout.floatBarWindow(pane)) |id| {
+            self.queueLayoutClose(id);
+            return;
+        }
+        for (self.bars.items) |bar| {
+            if (bar.pane != pane) continue;
+            for (bar.slots.items) |tab| {
+                if (tab.window != 0) self.queueLayoutClose(tab.window);
+            }
+        }
+    }
+
+    fn queueLayoutClose(self: *Conn, layout_id: layout.WindowId) void {
+        for (self.adapter.windows.items) |item| {
+            if (item.layout_id) |held| {
+                if (held == layout_id) {
+                    self.adapter.requestClose(item.protocol) catch {};
+                    return;
+                }
+            }
+        }
     }
 
     fn openCloseAsk(self: *Conn, pane: u32) void {
@@ -1198,8 +1228,7 @@ pub const Conn = struct {
                     defer self.gpa.free(path);
                     layout.savePanelCloseAsk(path, keep_asking) catch {};
                 } else |_| {}
-                self.adapter.apply(.{ .close_pane = pane }) catch {};
-                self.markDirty();
+                self.closePaneNow(pane);
             },
             .elsewhere => {},
         }
@@ -1228,7 +1257,9 @@ pub const Conn = struct {
         try paintWord(self.gpa, pixels, width, height, detail, pad, pad + @as(i32, @intCast(box.h + 6)), theme.glyph, box, self.activeFace());
 
         const check = card.checkbox;
-        fillRaw(pixels, width, height, check.x, check.y, @intCast(check.width), @intCast(check.height), theme.selected);
+        // Empty plate on the bar color so a checked mark stays visible on Herdr
+        // (selected and glyph are both light there).
+        fillRaw(pixels, width, height, check.x, check.y, @intCast(check.width), @intCast(check.height), theme.bar);
         paintBorder(pixels, width, height, check.x, check.y, @intCast(check.width), @intCast(check.height), 0, 1, borderInk(theme));
         if (ask.ask_checked) {
             fillRaw(pixels, width, height, check.x + 3, check.y + 3, @intCast(check.width - 6), @intCast(check.height - 6), theme.glyph);

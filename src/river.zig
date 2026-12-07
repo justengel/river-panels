@@ -381,7 +381,10 @@ pub const Adapter = struct {
         while (index < self.windows.items.len) : (index += 1) {
             if (!self.windows.items[index].close_requested) continue;
             const layout_id = self.windows.items[index].layout_id orelse continue;
-            if (try self.session.closeRefused(.{ .id = layout_id })) {
+            // Layout may already have erased the window (close_pane). Still tell
+            // River to close the client; pin only blocks while the window exists.
+            const refused = self.session.closeRefused(.{ .id = layout_id }) catch false;
+            if (refused) {
                 self.windows.items[index].close_requested = false;
                 continue;
             }
