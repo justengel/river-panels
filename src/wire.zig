@@ -2062,7 +2062,9 @@ pub const Conn = struct {
                 self.gpa.free(painted);
                 continue;
             }
-            try self.commitBar(slot, spec.width, spec.height, painted);
+            // Hover runs outside a manage/render sequence. sync_next_commit
+            // there is a protocol error and drops the WM (and the bar).
+            try self.commitBar(slot, spec.width, spec.height, painted, false);
         }
     }
 
@@ -2112,7 +2114,7 @@ pub const Conn = struct {
                 if (slots_changed) try self.setInputRegion(slot, slot.width, slot.height);
                 continue;
             }
-            try self.commitBar(slot, spec.width, spec.height, painted);
+            try self.commitBar(slot, spec.width, spec.height, painted, true);
         }
         for (born.items) |node| {
             const raised = try begin(&self.out, self.gpa, node, op_place_top);
@@ -2841,7 +2843,7 @@ pub const Conn = struct {
         return &self.bars.items[self.bars.items.len - 1];
     }
 
-    fn commitBar(self: *Conn, slot: *Bar, width: u32, height: u32, painted: []u32) !void {
+    fn commitBar(self: *Conn, slot: *Bar, width: u32, height: u32, painted: []u32, sync: bool) !void {
         const stride = try std.math.mul(u32, width, 4);
         const nbytes = try std.math.mul(u32, stride, height);
         const created = linux.memfd_create("river-panels-bar", 1);
@@ -2883,8 +2885,12 @@ pub const Conn = struct {
         try putI32(&self.out, self.gpa, @intCast(width));
         try putI32(&self.out, self.gpa, @intCast(height));
         end(&self.out, damaged);
-        const synced = try begin(&self.out, self.gpa, slot.shell, op_shell_sync);
-        end(&self.out, synced);
+        // sync_next_commit is rendering state: only legal inside a manage/render
+        // sequence. Hover commits stay unsynced so the buffer applies now.
+        if (sync) {
+            const synced = try begin(&self.out, self.gpa, slot.shell, op_shell_sync);
+            end(&self.out, synced);
+        }
         const committed = try begin(&self.out, self.gpa, slot.surface, op_commit);
         end(&self.out, committed);
 
@@ -7836,6 +7842,51 @@ test "theme hover colors the unselected slot under the pointer" {
     try std.testing.expectEqual(@as(u32, 0xFF00AA00), conn.barPixel(500, 0).?);
 }
 
+test "hovering a tab bar commits without shell sync" {
+    // River forbids sync_next_commit outside a manage/render sequence. A hover
+    // that syncs kills the WM client and the bar vanishes on the nested desk.
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    const seat_global = try server(&bytes, std.testing.allocator, 2, 0);
+    try putU32(&bytes, std.testing.allocator, 5);
+    try putString(&bytes, std.testing.allocator, "wl_seat");
+    try putU32(&bytes, std.testing.allocator, 7);
+    end(&bytes, seat_global);
+    try compositorGlobals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    const render = try server(&bytes, std.testing.allocator, 4, op_render_start);
+    end(&bytes, render);
+    try conn.push(bytes.items);
+
+    const shell = shellSurface(&conn, 4) orelse return error.TestExpectedEqual;
+    try std.testing.expect(shellSyncedAfter(&conn, shell.shell, 0));
+    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
+
+    const before = conn.out.items.len;
+    const pointer = pointerObject(&conn) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    try pointerEnter(&bytes, pointer, shell.surface, 8, 8);
+    try conn.push(bytes.items);
+
+    try std.testing.expectEqual(@as(u32, 0xFF4A4A4A), conn.barPixel(0, 0).?);
+    try std.testing.expectEqual(color_selected, conn.barPixel(400, 0).?);
+    try std.testing.expect(surfaceCommittedAfter(&conn, shell.surface, before));
+    try std.testing.expect(!shellSyncedAfter(&conn, shell.shell, before));
+    try std.testing.expect(!placeTopAfter(&conn, shell.node, before));
+
+    bytes.clearRetainingCapacity();
+    try pointerLeave(&bytes, pointer, shell.surface);
+    try conn.push(bytes.items);
+    try std.testing.expectEqual(color_unselected, conn.barPixel(0, 0).?);
+    try std.testing.expect(!shellSyncedAfter(&conn, shell.shell, before));
+}
+
 test "a bdf font replaces the built-in title and list glyphs" {
     var conn = try Conn.init(std.testing.allocator);
     defer conn.deinit();
@@ -8950,6 +9001,28 @@ fn placeTopIndex(conn: *const Conn, node: u32, from: usize) ?usize {
         index = item.next;
     }
     return null;
+}
+
+fn placeTopAfter(conn: *const Conn, node: u32, from: usize) bool {
+    return placeTopIndex(conn, node, from) != null;
+}
+
+fn shellSyncedAfter(conn: *const Conn, shell: u32, from: usize) bool {
+    var index = from;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == shell and item.view.opcode == op_shell_sync and item.view.body.len == 0) return true;
+        index = item.next;
+    }
+    return false;
+}
+
+fn surfaceCommittedAfter(conn: *const Conn, surface: u32, from: usize) bool {
+    var index = from;
+    while (nextMessage(conn.out.items, index)) |item| {
+        if (item.view.object == surface and item.view.opcode == op_commit and item.view.body.len == 0) return true;
+        index = item.next;
+    }
+    return false;
 }
 
 fn cursorShapes(conn: *const Conn, shape: u32) bool {
