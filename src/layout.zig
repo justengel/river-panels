@@ -124,6 +124,85 @@ pub fn barControls(edge: TabEdge, width: i32, height: i32) [4]ControlBox {
     }
     return boxes;
 }
+
+pub const AddBox = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    width: i32 = 0,
+    height: i32 = 0,
+};
+
+/// Hit target for the `+` add-tab control, just before the trailing gear strip.
+/// Empty when the bar cannot hold the trailing strip plus this button.
+pub fn barAdd(edge: TabEdge, width: i32, height: i32) AddBox {
+    const trailing = barControls(edge, width, height);
+    if (trailing[0].width <= 0 or trailing[0].height <= 0) return .{};
+    const horizontal = edge == .top or edge == .bottom;
+    const across: i32 = if (horizontal) height else width;
+    const size: i32 = if (horizontal) trailing[0].width else trailing[0].height;
+    const trail_at: i32 = if (horizontal) trailing[0].x else trailing[0].y;
+    const start = trail_at - bar_control_gap - size;
+    if (start < bar_control_pad) return .{};
+    if (horizontal) {
+        return .{ .x = start, .y = 0, .width = size, .height = across };
+    }
+    return .{ .x = 0, .y = start, .width = across, .height = size };
+}
+
+/// How much of the bar's long axis is left for tab slots (before `+` and trailing).
+/// Zero when there is no room after reserving the add button and trailing strip.
+pub fn barTabAlong(edge: TabEdge, width: i32, height: i32) u32 {
+    if (width <= 0 or height <= 0) return 0;
+    const horizontal = edge == .top or edge == .bottom;
+    const full: i32 = if (horizontal) width else height;
+    const add = barAdd(edge, width, height);
+    if (add.width > 0 and add.height > 0) {
+        const at: i32 = if (horizontal) add.x else add.y;
+        if (at <= 0) return 0;
+        return @intCast(at);
+    }
+    const trailing = barControls(edge, width, height);
+    if (trailing[0].width <= 0 or trailing[0].height <= 0) return @intCast(full);
+    const at: i32 = if (horizontal) trailing[0].x else trailing[0].y;
+    if (at <= 0) return 0;
+    return @intCast(at);
+}
+
+/// Per-tab close hit box in local bar coordinates. Empty when the slot is too
+/// small or this edge is an icon rail (left/right with icon labels).
+pub fn tabCloseBox(edge: TabEdge, local_x: i32, local_y: i32, slot_w: u32, slot_h: u32, show: bool) ControlBox {
+    const empty = ControlBox{ .kind = .close, .x = 0, .y = 0, .width = 0, .height = 0 };
+    if (!show or slot_w == 0 or slot_h == 0) return empty;
+    const horizontal = edge == .top or edge == .bottom;
+    const across: i32 = if (horizontal) @intCast(slot_h) else @intCast(slot_w);
+    const along: i32 = if (horizontal) @intCast(slot_w) else @intCast(slot_h);
+    var size = across;
+    if (size * 2 > along) size = @divFloor(along, 3);
+    if (size < 8) return empty;
+    if (horizontal) {
+        return .{
+            .kind = .close,
+            .x = local_x + @as(i32, @intCast(slot_w)) - size,
+            .y = local_y,
+            .width = size,
+            .height = across,
+        };
+    }
+    return .{
+        .kind = .close,
+        .x = local_x,
+        .y = local_y + @as(i32, @intCast(slot_h)) - size,
+        .width = across,
+        .height = size,
+    };
+}
+
+/// Top and bottom always show a per-tab X. A narrow left/right icon rail does not.
+pub fn showTabClose(edge: TabEdge, icon_rail: bool) bool {
+    if (edge == .left or edge == .right) return !icon_rail;
+    return true;
+}
+
 pub const max_undo: usize = 64;
 
 pub const Rect = struct {
@@ -465,6 +544,11 @@ pub const Command = union(enum) {
     focus: Target,
     /// Zero-based index in the focused pane.
     select_tab: usize,
+    /// Add a blank tab on this pane edge (Herdr `+`). A float bar is retiled first.
+    add_tab: struct {
+        pane: NodeId,
+        edge: TabEdge,
+    },
     /// Next or previous panel in the current workspace.
     cycle_panel: Step,
     /// Next or previous workspace, by id.
@@ -2340,6 +2424,13 @@ pub const Session = struct {
                 const pane = self.workspaces.items[self.focused_workspace].focused_pane orelse return error.NoFocusedPane;
                 if (index >= self.tabCount(pane)) return error.BadTab;
             },
+            .add_tab => |spec| {
+                if (floatBarWindow(spec.pane) == null) {
+                    if (spec.pane >= self.nodes.items.len) return error.NoFocusedPane;
+                    const node = self.nodes.items[spec.pane] orelse return error.NoFocusedPane;
+                    if (node != .pane) return error.NoFocusedPane;
+                }
+            },
         }
     }
 
@@ -2433,6 +2524,7 @@ pub const Session = struct {
             },
             .focus => |target| self.focusWindow(try self.resolve(target)),
             .select_tab => |index| self.cmdSelect(index),
+            .add_tab => |spec| try self.cmdAddTab(spec.pane, spec.edge),
             .cycle_panel => |step| try self.cmdCyclePanel(step),
             .cycle_workspace => |step| try self.cmdCycleWorkspace(step),
         }
@@ -2544,6 +2636,36 @@ pub const Session = struct {
         const pane_id = self.workspaces.items[self.focused_workspace].focused_pane.?;
         const id = self.tabAt(pane_id, index) orelse return;
         self.focusWindow(id);
+    }
+
+    fn cmdAddTab(self: *Session, pane: NodeId, edge: TabEdge) !void {
+        var buf: [32]u8 = undefined;
+        const title = self.blankTabTitle(&buf);
+        const dest = if (floatBarWindow(pane)) |wid| blk: {
+            const home = self.usableHome(wid) orelse try self.ensureDockPane(wid);
+            if (self.at(wid).?.pane == null) {
+                self.clearMaximize(wid);
+                try self.addTab(home, wid, edge);
+                self.atMut(wid).floating = false;
+                self.atMut(wid).float_docked = false;
+                self.atMut(wid).place = null;
+            }
+            break :blk self.at(wid).?.pane orelse home;
+        } else pane;
+        const id = try self.createWindow(title, title, null);
+        try self.addTab(dest, id, edge);
+    }
+
+    fn blankTabTitle(self: *const Session, buf: *[32]u8) []const u8 {
+        var n: usize = 1;
+        while (n < 1000) : (n += 1) {
+            const name: []const u8 = if (n == 1)
+                "Tab"
+            else
+                std.fmt.bufPrint(buf, "Tab {d}", .{n}) catch "Tab";
+            if (self.findTitle(name) == null) return name;
+        }
+        return "Tab";
     }
 
     fn cmdChangeEdge(self: *Session, edge: TabEdge) !void {
@@ -5052,7 +5174,7 @@ fn writeStartupLines(gpa: std.mem.Allocator, path: []const u8, lines: []const []
 
 fn layoutPersists(cmd: Command) bool {
     return switch (cmd) {
-        .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .set_icon_image, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace => true,
+        .new_window, .close, .pin, .unpin, .collapse, .expand, .maximize, .unmaximize, .place, .place_tab, .retitle, .set_icon_image, .split, .set_ratio, .change_edge, .float_edge, .set_new_window_rule, .move_to_workspace, .move_to_output, .reparent, .visit, .visit_end, .flyout, .dock, .move_to_pane, .focus_workspace, .cycle_workspace, .add_tab => true,
         else => false,
     };
 }
@@ -6465,6 +6587,44 @@ test "bar controls sit on the trailing end" {
 
     const none = barControls(.right, 0, 28);
     try std.testing.expectEqual(@as(i32, 0), none[3].height);
+}
+
+test "add tab sits before the trailing gear strip" {
+    const add = barAdd(.top, 800, 28);
+    const trail = barControls(.top, 800, 28);
+    try std.testing.expectEqual(@as(i32, 28), add.width);
+    try std.testing.expectEqual(@as(i32, 28), add.height);
+    try std.testing.expectEqual(@as(i32, 650), add.x);
+    try std.testing.expect(add.x + add.width + 2 == trail[0].x);
+    try std.testing.expectEqual(@as(u32, 650), barTabAlong(.top, 800, 28));
+
+    const side = barAdd(.left, 28, 600);
+    try std.testing.expectEqual(@as(i32, 28), side.width);
+    try std.testing.expectEqual(@as(i32, 450), side.y);
+    try std.testing.expectEqual(@as(u32, 450), barTabAlong(.left, 28, 600));
+
+    const close = tabCloseBox(.top, 0, 0, 325, 28, true);
+    try std.testing.expectEqual(@as(i32, 297), close.x);
+    try std.testing.expectEqual(@as(i32, 28), close.width);
+    try std.testing.expect(showTabClose(.top, false));
+    try std.testing.expect(!showTabClose(.left, true));
+    try std.testing.expect(showTabClose(.left, false));
+}
+
+test "add tab puts a blank window on that edge" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    const pane = session.at(titled(&session, "Firefox")).?.pane.?;
+    try session.apply(.{ .add_tab = .{ .pane = pane, .edge = .top } });
+    try std.testing.expect(session.findTitle("Tab") != null);
+    try std.testing.expectEqual(@as(usize, 2), session.tabCount(pane));
+    try std.testing.expectEqualStrings("Tab", session.windowTitle(session.paneMut(pane).selected.?).?);
+
+    try session.apply(.{ .set_new_window_rule = .split });
+    try session.apply(.{ .add_tab = .{ .pane = pane, .edge = .top } });
+    try std.testing.expectEqual(@as(usize, 3), session.tabCount(pane));
+    try std.testing.expect(session.findTitle("Tab 2") != null);
 }
 
 test "a pinned dialog refuses to let its parent close" {
