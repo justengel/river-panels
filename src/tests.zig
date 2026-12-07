@@ -136,7 +136,7 @@ test "output scale lays a monitor out in logical pixels and one undo restores th
     defer std.testing.allocator.free(one_shell);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 38 0 59 28 1 Solo
+        \\tab 1 top 0 38 0 35 28 1 Solo
         \\content 1 0 28 800 572
         \\
     , one_shell);
@@ -173,7 +173,7 @@ test "output scale lays a monitor out in logical pixels and one undo restores th
     defer std.testing.allocator.free(shell);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 640 28 name horizontal
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 640 332
         \\
     , shell);
@@ -646,7 +646,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     defer std.testing.allocator.free(aged_shell);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , aged_shell);
@@ -661,7 +661,7 @@ test "theme metrics are saved with the colors and size the bars and a parentless
     defer expect.deinit();
     try expect.writer.print(
         \\shell {d} top 80 60 480 40 name horizontal
-        \\tab {d} top 0 118 60 60 40 1 Note
+        \\tab {d} top 0 118 60 36 40 1 Note
         \\content {d} 80 100 480 280
         \\
     , .{ pane, pane, pane });

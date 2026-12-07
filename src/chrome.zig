@@ -226,11 +226,14 @@ fn bundledTitleAlong(gpa: std.mem.Allocator, title: []const u8, label_size: u32)
 fn packTabs(session: *const layout.Session, gpa: std.mem.Allocator, frame: layout.PaneFrame, out: []Slot) !usize {
     const count = @min(frame.tabs.len, out.len);
     if (count == 0) return 0;
-    const room = layout.barTabRoom(frame.edge, @intCast(frame.bar.width), @intCast(frame.bar.height));
+    // Pane-wide count: one window on top + one on left is still a tabbed panel.
+    const pane_tabs = if (layout.floatBarWindow(frame.pane) != null) count else session.tabCount(frame.pane);
+    const tabbed = layout.showTabbedChrome(pane_tabs);
+    const room = layout.barTabRoom(frame.edge, @intCast(frame.bar.width), @intCast(frame.bar.height), tabbed);
     const horizontal = frame.edge == .top or frame.edge == .bottom;
     const across: i32 = if (horizontal) @intCast(frame.bar.height) else @intCast(frame.bar.width);
     const icon_rail = (frame.edge == .left or frame.edge == .right) and frame.label_mode == .icon;
-    const show_close = layout.showTabClose(frame.edge, icon_rail);
+    const show_close = layout.showTabClose(frame.edge, icon_rail, pane_tabs);
     const gap = session.theme.gap;
     var wants: [64]u32 = undefined;
     var total: u32 = 0;
@@ -392,7 +395,7 @@ test "label mode is name, icon, or vertical text" {
     defer std.testing.allocator.free(icon);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 icon horizontal
-        \\tab 1 top 0 38 0 39 28 1 Firefox
+        \\tab 1 top 0 38 0 15 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , icon);
@@ -403,7 +406,7 @@ test "label mode is name, icon, or vertical text" {
     defer std.testing.allocator.free(vertical);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 vertical-text vertical
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , vertical);
@@ -417,7 +420,7 @@ test "shell coordinates include the output origin" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 100 40 800 28 name horizontal
-        \\tab 1 top 0 138 40 69 28 1 Firefox
+        \\tab 1 top 0 138 40 45 28 1 Firefox
         \\content 1 100 68 800 572
         \\
     , text);
@@ -432,7 +435,7 @@ test "an empty sibling pane still has a bar and its own content" {
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 400 28 name horizontal
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 400 572
         \\shell 2 top 400 0 400 28 name horizontal
         \\content 2 400 28 400 572
@@ -450,7 +453,7 @@ test "a dialog is not a tab bar" {
     try std.testing.expect(std.mem.indexOf(u8, text, "Save") == null);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , text);
@@ -558,7 +561,7 @@ test "each output draws its own bars and an empty output draws none" {
     defer std.testing.allocator.free(alone);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 800 28 name horizontal
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 800 572
         \\
     , alone);
@@ -579,7 +582,7 @@ test "each output draws its own bars and an empty output draws none" {
     defer std.testing.allocator.free(right);
     try std.testing.expectEqualStrings(
         \\shell 1 top 0 0 1280 28 name horizontal
-        \\tab 1 top 0 38 0 69 28 1 Firefox
+        \\tab 1 top 0 38 0 45 28 1 Firefox
         \\content 1 0 28 1280 692
         \\
     , right);

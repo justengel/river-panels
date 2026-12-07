@@ -197,6 +197,10 @@ const Drag = struct {
     home_h: u32 = 0,
     /// A parentless float. Its rectangle follows the pointer.
     floating: bool = false,
+    /// Tiled drag has lifted the window into a live float (moving-window animation).
+    lifted: bool = false,
+    /// Pane the lifted window came from (kept empty until drop/cancel).
+    home_pane: ?u32 = null,
     /// The split under the pointer. Motion sets its ratio with no undo entry.
     ratio_node: ?layout.NodeId = null,
     ratio_bps: u16 = 5000,
@@ -978,7 +982,8 @@ pub const Conn = struct {
         for (self.bars.items) |*bar| {
             if (bar.slots.items.len == 0 or bar.width == 0 or bar.height == 0) continue;
             const edge = tabEdge(bar.edge[0..bar.edge_len]);
-            const box = addBoxForSlots(edge, bar.x, bar.y, @intCast(bar.width), @intCast(bar.height), bar.slots.items);
+            const pane_tabs = self.paneTabCount(bar.pane, bar.slots.items.len);
+            const box = addBoxForSlotsCounted(edge, bar.x, bar.y, @intCast(bar.width), @intCast(bar.height), bar.slots.items, pane_tabs);
             if (box.width <= 0 or box.height <= 0) continue;
             const left = bar.x + box.x;
             const top = bar.y + box.y;
@@ -994,7 +999,8 @@ pub const Conn = struct {
         for (self.bars.items) |*bar| {
             if (bar.slots.items.len == 0 or bar.width == 0 or bar.height == 0) continue;
             const edge = tabEdge(bar.edge[0..bar.edge_len]);
-            const show = layout.showTabClose(edge, self.barIsIconRail(bar));
+            const pane_tabs = self.paneTabCount(bar.pane, bar.slots.items.len);
+            const show = layout.showTabClose(edge, self.barIsIconRail(bar), pane_tabs);
             for (bar.slots.items) |tab| {
                 if (tab.window == 0) continue;
                 const local_x = tab.x - bar.x;
@@ -1019,6 +1025,11 @@ pub const Conn = struct {
         const edge = tabEdge(bar.edge[0..bar.edge_len]);
         if (edge != .left and edge != .right) return false;
         return std.mem.eql(u8, bar.label[0..bar.label_len], "icon");
+    }
+
+    fn paneTabCount(self: *const Conn, pane: u32, slot_fallback: usize) usize {
+        if (layout.floatBarWindow(pane) != null) return slot_fallback;
+        return self.adapter.session.tabCount(pane);
     }
 
     fn pressAdd(self: *Conn, pane: u32, edge: layout.TabEdge) void {
@@ -1703,15 +1714,17 @@ pub const Conn = struct {
         }
         const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
         const hit = self.slotAt(point);
+        if (drag.lifted) {
+            self.releaseLifted(drag, point, hit);
+            return;
+        }
         if (drag.floating) {
             self.releaseFloat(drag, hit);
             return;
         }
-        if (hit) |found| {
-            if (found.pane != drag.pane) {
-                self.dropOnBar(drag, found);
-                return;
-            }
+        if (self.dropPaneAt(point, drag)) |dest| {
+            self.dropOnPane(drag, dest, hit);
+            return;
         }
         if (self.pointer_x == drag.press_x and self.pointer_y == drag.press_y) return;
         // Skip the axis of the bar under the pointer, even on the add/control
@@ -1722,25 +1735,188 @@ pub const Conn = struct {
 
     /// Live rubberband while dragging a tiled tab toward a split edge or another pane.
     fn shiftTabDrag(self: *Conn, drag: Drag) void {
+        if (!drag.lifted and !drag.floating) {
+            const dx = self.pointer_x - drag.press_x;
+            const dy = self.pointer_y - drag.press_y;
+            if (dx * dx + dy * dy >= 16) {
+                self.liftTabDrag(drag);
+                return;
+            }
+        }
+        if (drag.lifted or drag.floating) self.shiftFloat(drag);
         self.shiftDropPreview(drag);
+    }
+
+    fn liftTabDrag(self: *Conn, drag: Drag) void {
+        const id = drag.window;
+        if (id == 0) return;
+        const output = self.adapter.output orelse return;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return;
+        defer arranged.deinit();
+        const placed = arranged.placement(id) orelse return;
+        const dx = self.pointer_x - drag.press_x;
+        const dy = self.pointer_y - drag.press_y;
+        const rect = layout.Rect{
+            .x = placed.rect.x + dx,
+            .y = placed.rect.y + dy,
+            .width = placed.rect.width,
+            .height = placed.rect.height,
+        };
+        const home = self.adapter.session.liftTileForDrag(id, rect) orelse return;
+        var next = drag;
+        next.lifted = true;
+        next.floating = true;
+        next.home_pane = home;
+        next.home_x = placed.rect.x;
+        next.home_y = placed.rect.y;
+        next.home_w = placed.rect.width;
+        next.home_h = placed.rect.height;
+        // Keep press/origin from the tiled bar so dx/dy stay continuous.
+        next.pane = layout.floatBarPane(id);
+        self.drag = next;
+        self.markDirty();
+        self.shiftDropPreview(next);
+    }
+
+    fn releaseLifted(self: *Conn, drag: Drag, point: Point, hit: ?Hit) void {
+        const id = drag.window;
+        if (self.dropPaneAt(point, drag)) |dest| {
+            self.dropOnPane(drag, dest, hit);
+            if (drag.home_pane) |home| self.adapter.session.pruneEmptyDragPane(home);
+            return;
+        }
+        // Ignore the moving float chrome; only a tiled bar under the pointer
+        // should suppress that axis of edge-split.
+        const skip = if (self.tiledBarAt(point, drag.pane)) |bar| self.axisOfBar(bar) else null;
+        if (self.edgeBand(point, skip)) |toward| {
+            self.splitLifted(drag, toward);
+            return;
+        }
+        self.adapter.session.restoreTileFromDrag(id) catch {};
+        self.markDirty();
+    }
+
+    fn splitLifted(self: *Conn, drag: Drag, toward: layout.SplitToward) void {
+        const id = drag.window;
+        // Seat the window back in its home pane, then split that pane so the
+        // dragged window moves into the new sibling (same as a non-lifted split).
+        self.adapter.session.restoreTileFromDrag(id) catch {};
+        self.adapter.apply(.{ .split = .{
+            .toward = toward,
+            .target = dragTarget(id, drag.title[0..drag.title_len]),
+        } }) catch {};
+        self.markDirty();
+    }
+
+    fn dropOnPane(self: *Conn, drag: Drag, dest: u32, hit: ?Hit) void {
+        if (hit) |found| {
+            if (found.pane == dest) {
+                self.dropOnBar(drag, found);
+                return;
+            }
+        }
+        // Content drop: focus destination pane, then move the dragged window in.
+        if (self.selectedIn(dest)) |anchor| {
+            const title = self.adapter.session.windowTitle(anchor) orelse "";
+            self.focusHit(anchor, title);
+        } else {
+            self.adapter.session.workspaces.items[self.adapter.session.focused_workspace].focused_pane = dest;
+        }
+        self.adapter.apply(.{ .move_to_pane = .{
+            .target = dragTarget(drag.window, drag.title[0..drag.title_len]),
+            .at = null,
+        } }) catch {};
+        self.markDirty();
+    }
+
+    /// Another pane's bar or content under the pointer (not the drag's home/source).
+    /// Ignores the lifted float chrome so the drop target under it still wins.
+    /// Single-tab bars pack a short name face; empty strip past the name still counts.
+    fn dropPaneAt(self: *Conn, point: Point, drag: Drag) ?u32 {
+        const source = drag.home_pane orelse drag.pane;
+        if (self.tiledSlotAt(point, drag.pane)) |hit| {
+            if (hit.pane != source) return hit.pane;
+        }
+        if (self.tiledBarAt(point, drag.pane)) |bar| {
+            if (bar.pane != source) return bar.pane;
+        }
+        if (self.paneContentAt(point)) |pane| {
+            if (pane != source and layout.floatBarWindow(pane) == null) return pane;
+        }
+        return null;
+    }
+
+    fn tiledSlotAt(self: *const Conn, point: Point, ignore_pane: u32) ?Hit {
+        for (self.bars.items) |*bar| {
+            if (bar.pane == ignore_pane) continue;
+            if (layout.floatBarWindow(bar.pane) != null) continue;
+            if (bar.slots.items.len == 0 or bar.width == 0 or bar.height == 0) continue;
+            for (bar.slots.items) |tab| {
+                if (point.x < tab.x or point.y < tab.y) continue;
+                if (point.x >= tab.x + @as(i32, @intCast(tab.width))) continue;
+                if (point.y >= tab.y + @as(i32, @intCast(tab.height))) continue;
+                var hit = Hit{ .pane = bar.pane, .window = tab.window };
+                hit.name_len = tab.name_len;
+                @memcpy(hit.name[0..tab.name_len], tab.name[0..tab.name_len]);
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    /// Tiled panel chrome under the pointer, ignoring a lifted float bar.
+    fn tiledBarAt(self: *const Conn, point: Point, ignore_pane: u32) ?*const Bar {
+        for (self.bars.items) |*bar| {
+            if (bar.pane == ignore_pane) continue;
+            if (layout.floatBarWindow(bar.pane) != null) continue;
+            if (bar.width == 0 or bar.height == 0) continue;
+            const right = bar.x + @as(i32, @intCast(bar.width));
+            const bottom = bar.y + @as(i32, @intCast(bar.height));
+            if (point.x < bar.x or point.y < bar.y) continue;
+            if (point.x >= right or point.y >= bottom) continue;
+            return bar;
+        }
+        return null;
+    }
+
+    fn paneContentAt(self: *Conn, point: Point) ?u32 {
+        const output = self.adapter.output orelse return null;
+        var arranged = self.adapter.session.arrange(output, self.gpa) catch return null;
+        defer arranged.deinit();
+        var best: ?u32 = null;
+        for (arranged.frames) |frame| {
+            if (layout.floatBarWindow(frame.pane) != null) continue;
+            const rect = layout.Rect{
+                .x = frame.content.x + self.adapter.origin_x,
+                .y = frame.content.y + self.adapter.origin_y,
+                .width = frame.content.width,
+                .height = frame.content.height,
+            };
+            if (point.x < rect.x or point.y < rect.y) continue;
+            if (point.x >= rect.x + @as(i32, @intCast(rect.width))) continue;
+            if (point.y >= rect.y + @as(i32, @intCast(rect.height))) continue;
+            best = frame.pane;
+        }
+        return best;
     }
 
     /// Show a growing edge rubberband or a pane-content tab-drop highlight.
     fn shiftDropPreview(self: *Conn, drag: Drag) void {
         const point = Point{ .x = drag.origin_x + self.pointer_x, .y = drag.origin_y + self.pointer_y };
-        if (self.slotAt(point)) |hit| {
-            if (hit.pane != drag.pane) {
-                if (self.paneContentGlobal(hit.pane)) |rect| {
-                    self.showRubberband(rect, 10_000);
-                    return;
-                }
+        if (self.dropPaneAt(point, drag)) |pane| {
+            if (self.paneContentGlobal(pane)) |rect| {
+                self.showRubberband(rect, 10_000);
+                return;
             }
         }
-        if (drag.floating) {
+        // Pure floats (not a tiled lift) only preview tab-drop onto another pane.
+        if (drag.floating and !drag.lifted) {
             self.clearRubberband();
             return;
         }
-        const skip = if (self.barAt(point) != null) self.barAxis(point) else null;
+        const skip = if (drag.lifted)
+            (if (self.tiledBarAt(point, drag.pane)) |bar| self.axisOfBar(bar) else null)
+        else if (self.barAt(point) != null) self.barAxis(point) else null;
         const offer = self.edgeOffer(point, skip) orelse {
             self.clearRubberband();
             return;
@@ -1785,6 +1961,10 @@ pub const Conn = struct {
 
     fn barAxis(self: *const Conn, point: Point) ?BarAxis {
         const bar = self.barAt(point) orelse return null;
+        return self.axisOfBar(bar);
+    }
+
+    fn axisOfBar(_: *const Conn, bar: *const Bar) BarAxis {
         const edge = bar.edge[0..bar.edge_len];
         if (std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right")) return .vertical;
         return .horizontal;
@@ -3352,7 +3532,8 @@ pub const Conn = struct {
             if (grip.width > 0 and grip.height > 0) {
                 try self.addRegionRect(region, grip.x, grip.y, grip.width, grip.height);
             }
-            const add = addBoxForSlots(edge, slot.x, slot.y, @intCast(width), @intCast(height), slot.slots.items);
+            const pane_tabs = self.paneTabCount(slot.pane, slot.slots.items.len);
+            const add = addBoxForSlotsCounted(edge, slot.x, slot.y, @intCast(width), @intCast(height), slot.slots.items, pane_tabs);
             if (add.width > 0 and add.height > 0) {
                 try self.addRegionRect(region, add.x, add.y, add.width, add.height);
             }
@@ -4039,7 +4220,8 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
     @memset(pixels, theme.bar);
     const edge = tabEdge(spec.edge[0..spec.edge_len]);
     const icon_rail = (edge == .left or edge == .right) and std.mem.eql(u8, spec.label[0..spec.label_len], "icon");
-    const show_close = layout.showTabClose(edge, icon_rail);
+    const pane_tabs = if (layout.floatBarWindow(spec.pane) != null) spec.slots.items.len else session.tabCount(spec.pane);
+    const show_close = layout.showTabClose(edge, icon_rail, pane_tabs);
     for (spec.slots.items) |slot| {
         const under = if (hover) |point| insideSlot(slot, point, theme.radius) else false;
         const color: u32 = if (slot.selected) theme.selected else if (under) hoverInk(theme) else theme.unselected;
@@ -4064,7 +4246,7 @@ fn paintSlots(gpa: std.mem.Allocator, spec: *const BarSpec, hover: ?Point, theme
             }
         } else {
             const ink: u32 = if (slot.selected) theme.glyph_selected else theme.glyph;
-            try paintTitle(gpa, pixels, spec, slot, ink, theme, face);
+            try paintTitle(gpa, pixels, spec, slot, ink, theme, face, pane_tabs);
         }
         paintBorder(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.border, borderInk(theme));
         coverCorners(pixels, spec.width, spec.height, local_x, local_y, slot.width, slot.height, theme.radius, theme.bar);
@@ -4094,9 +4276,9 @@ fn paintIconPicture(pixels: []u32, spec: *const BarSpec, local_x: i32, local_y: 
     }
 }
 
-fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme, face: ?*const layout.Face) !void {
+fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme, face: ?*const layout.Face, pane_tabs: usize) !void {
     if (face == null) {
-        try paintBundledTitle(gpa, pixels, spec, slot, ink, theme);
+        try paintBundledTitle(gpa, pixels, spec, slot, ink, theme, pane_tabs);
         return;
     }
     const edge = spec.edge[0..spec.edge_len];
@@ -4110,8 +4292,8 @@ fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot:
     const pad_lead: i32 = if (!stacked) @intCast(@max(theme.padding, 10)) else pad;
     const local_x = slot.x - spec.x;
     const local_y = slot.y - spec.y;
-    const strip = controlStrip(spec);
-    const title_at = slotTitleLimit(spec, slot);
+    const strip = controlStrip(spec, pane_tabs);
+    const title_at = slotTitleLimit(spec, slot, pane_tabs);
     const lead = if (strip.after > 0) strip.after + pad_lead else 0;
     // Grip reserves the leading end along the bar axis only.
     const origin_x: i32 = if (stacked)
@@ -4149,7 +4331,7 @@ fn paintTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot:
     }
 }
 
-fn paintBundledTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme) !void {
+fn paintBundledTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec, slot: Slot, ink: u32, theme: layout.Theme, pane_tabs: usize) !void {
     const edge = spec.edge[0..spec.edge_len];
     const side = std.mem.eql(u8, edge, "left") or std.mem.eql(u8, edge, "right");
     const stacked = side or
@@ -4161,8 +4343,8 @@ fn paintBundledTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec
     const pad_lead: i32 = if (!stacked) @intCast(@max(theme.padding, 10)) else pad;
     const local_x = slot.x - spec.x;
     const local_y = slot.y - spec.y;
-    const strip = controlStrip(spec);
-    const title_at = slotTitleLimit(spec, slot);
+    const strip = controlStrip(spec, pane_tabs);
+    const title_at = slotTitleLimit(spec, slot, pane_tabs);
     const lead = if (strip.after > 0) strip.after + pad_lead else 0;
     const origin_y: i32 = if (stacked)
         @max(local_y + pad, if (!strip.horizontal) lead else 0)
@@ -4234,7 +4416,7 @@ fn paintBundledTitle(gpa: std.mem.Allocator, pixels: []u32, spec: *const BarSpec
 
 const Strip = struct { horizontal: bool, at: i32, after: i32 };
 
-fn controlStrip(spec: *const BarSpec) Strip {
+fn controlStrip(spec: *const BarSpec, pane_tabs: usize) Strip {
     const edge = tabEdge(spec.edge[0..spec.edge_len]);
     const horizontal = edge == .top or edge == .bottom;
     const limit: i32 = if (horizontal) @intCast(spec.width) else @intCast(spec.height);
@@ -4253,7 +4435,7 @@ fn controlStrip(spec: *const BarSpec) Strip {
     else
         grip.y + grip.height;
     // Titles stop before the add button when present, else before gear.
-    const add = addBoxForSlots(edge, spec.x, spec.y, @intCast(spec.width), @intCast(spec.height), spec.slots.items);
+    const add = addBoxForSlotsCounted(edge, spec.x, spec.y, @intCast(spec.width), @intCast(spec.height), spec.slots.items, pane_tabs);
     const at: i32 = if (add.width > 0 and add.height > 0)
         (if (horizontal) add.x else add.y)
     else if (horizontal)
@@ -4269,6 +4451,12 @@ fn controlStrip(spec: *const BarSpec) Strip {
 
 /// `+` sits just after the last packed tab (or the grip when tabs are empty of size).
 fn addBoxForSlots(edge: layout.TabEdge, bar_x: i32, bar_y: i32, width: i32, height: i32, slots: []const Slot) layout.AddBox {
+    return addBoxForSlotsCounted(edge, bar_x, bar_y, width, height, slots, slots.len);
+}
+
+fn addBoxForSlotsCounted(edge: layout.TabEdge, bar_x: i32, bar_y: i32, width: i32, height: i32, slots: []const Slot, pane_tabs: usize) layout.AddBox {
+    // Single-window panel chrome has no `+`.
+    if (!layout.showTabbedChrome(pane_tabs)) return .{};
     const horizontal = edge == .top or edge == .bottom;
     var after = layout.barLeadEnd(edge, width, height);
     for (slots) |tab| {
@@ -4282,17 +4470,17 @@ fn addBoxForSlots(edge: layout.TabEdge, bar_x: i32, bar_y: i32, width: i32, heig
     return layout.barAddAfter(edge, width, height, after);
 }
 
-fn slotTitleLimit(spec: *const BarSpec, slot: Slot) i32 {
+fn slotTitleLimit(spec: *const BarSpec, slot: Slot, pane_tabs: usize) i32 {
     const edge = tabEdge(spec.edge[0..spec.edge_len]);
     const horizontal = edge == .top or edge == .bottom;
     const local_x = slot.x - spec.x;
     const local_y = slot.y - spec.y;
     const icon_rail = (edge == .left or edge == .right) and std.mem.eql(u8, spec.label[0..spec.label_len], "icon");
-    const close = layout.tabCloseBox(edge, local_x, local_y, slot.width, slot.height, layout.showTabClose(edge, icon_rail));
+    const close = layout.tabCloseBox(edge, local_x, local_y, slot.width, slot.height, layout.showTabClose(edge, icon_rail, pane_tabs));
     if (close.width > 0 and close.height > 0) {
         return if (horizontal) close.x else close.y;
     }
-    const strip = controlStrip(spec);
+    const strip = controlStrip(spec, pane_tabs);
     const slot_end: i32 = if (horizontal)
         local_x + @as(i32, @intCast(slot.width))
     else
@@ -4321,7 +4509,8 @@ fn paintBarControls(pixels: []u32, spec: *const BarSpec, theme: layout.Theme, se
         fillRect(pixels, spec, grip.x, grip.y, @intCast(grip.width), @intCast(grip.height), theme.bar);
         paintGripMark(pixels, spec, grip, theme.glyph);
     }
-    const add = addBoxForSlots(edge, spec.x, spec.y, @intCast(spec.width), @intCast(spec.height), spec.slots.items);
+    const pane_tabs = if (layout.floatBarWindow(spec.pane) != null) spec.slots.items.len else session.tabCount(spec.pane);
+    const add = addBoxForSlotsCounted(edge, spec.x, spec.y, @intCast(spec.width), @intCast(spec.height), spec.slots.items, pane_tabs);
     if (add.width > 0 and add.height > 0) {
         fillRect(pixels, spec, add.x, add.y, @intCast(add.width), @intCast(add.height), theme.bar);
         paintAddMark(pixels, spec, add, theme.glyph, theme.unselected);
@@ -7062,14 +7251,21 @@ test "dragging a tab onto another bar tabs the windows" {
     try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 500, 8);
+    try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
+    try std.testing.expect(conn.drag != null);
+    try std.testing.expect(conn.drag.?.lifted);
+    bytes.clearRetainingCapacity();
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
     try std.testing.expectEqual(@as(usize, 1), paneCount(&conn));
     try std.testing.expectEqual(@as(usize, 2), tabCount(&conn));
 
     bytes.clearRetainingCapacity();
     // Re-enter a packed tab face (not the empty strip) before the no-op drag.
-    try pointerEnter(&bytes, pointer, shell.surface, 40, 8);
+    const bar = &conn.bars.items[0];
+    try pointerEnter(&bytes, pointer, bar.surface, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 80, 8);
     try pointerButton(&bytes, pointer, 0);
@@ -7341,8 +7537,12 @@ test "dropping a tab on a screen edge splits that window out" {
     try pointerEnter(&bytes, pointer, bottom, 40, 8);
     try pointerButton(&bytes, pointer, 1);
     try pointerMotion(&bytes, pointer, 400, -568);
+    try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
+    bytes.clearRetainingCapacity();
     try pointerButton(&bytes, pointer, 0);
     try conn.push(bytes.items);
+    try paintAfterDrag(&conn, &bytes);
     try expectSplit(&conn, output, null, 28);
 }
 

@@ -180,10 +180,20 @@ pub fn barAddAfter(edge: TabEdge, width: i32, height: i32, after: i32) AddBox {
     return .{ .x = 0, .y = start, .width = across, .height = size };
 }
 
-/// Room for packed tabs: after the grip, before a reserved add slot and the trailing strip.
-pub fn barTabRoom(edge: TabEdge, width: i32, height: i32) struct { start: i32, end: i32 } {
+/// True when the pane has two or more windows and should show tab chrome (`+`, per-tab X).
+pub fn showTabbedChrome(tab_count: usize) bool {
+    return tab_count >= 2;
+}
+
+/// Room for packed tabs: after the grip, before trailing controls.
+/// Tabbed bars also reserve an add (`+`) slot before gear; single-window panel bars do not.
+pub fn barTabRoom(edge: TabEdge, width: i32, height: i32, tabbed: bool) struct { start: i32, end: i32 } {
     const lead = barLeadEnd(edge, width, height);
     const trail = barTrailStart(edge, width, height);
+    if (!tabbed) {
+        if (trail <= lead) return .{ .start = lead, .end = lead };
+        return .{ .start = lead, .end = trail };
+    }
     const trailing = barControls(edge, width, height);
     if (trailing[0].width <= 0 or trailing[0].height <= 0) return .{ .start = lead, .end = trail };
     const size: i32 = if (edge == .top or edge == .bottom) trailing[0].width else trailing[0].height;
@@ -194,8 +204,8 @@ pub fn barTabRoom(edge: TabEdge, width: i32, height: i32) struct { start: i32, e
 }
 
 /// How much of the bar's long axis is left for tab packing (after grip, before add+trailing).
-pub fn barTabAlong(edge: TabEdge, width: i32, height: i32) u32 {
-    const room = barTabRoom(edge, width, height);
+pub fn barTabAlong(edge: TabEdge, width: i32, height: i32, tabbed: bool) u32 {
+    const room = barTabRoom(edge, width, height, tabbed);
     if (room.end <= room.start) return 0;
     return @intCast(room.end - room.start);
 }
@@ -288,8 +298,9 @@ pub fn tabCloseBox(edge: TabEdge, local_x: i32, local_y: i32, slot_w: u32, slot_
     };
 }
 
-/// Top and bottom always show a per-tab X. A narrow left/right icon rail does not.
-pub fn showTabClose(edge: TabEdge, icon_rail: bool) bool {
+/// Per-tab X only on tabbed bars (2+ windows). A narrow left/right icon rail never shows it.
+pub fn showTabClose(edge: TabEdge, icon_rail: bool, tab_count: usize) bool {
+    if (!showTabbedChrome(tab_count)) return false;
     if (edge == .left or edge == .right) return !icon_rail;
     return true;
 }
@@ -782,6 +793,9 @@ const Window = struct {
     pane: ?NodeId,
     /// Pane this float returns to when it is collapsed. Set when it leaves a pane.
     home_pane: ?NodeId = null,
+    /// Tab slot on `home_pane` so a drag lift can restore without reordering.
+    home_tab_edge: TabEdge = .top,
+    home_tab_index: usize = 0,
     /// Collapsed float sitting as a tab. Expand restores `place`.
     float_docked: bool = false,
     place: ?Rect,
@@ -1918,6 +1932,56 @@ pub const Session = struct {
         if (self.windowIndex(id) == null) return;
         self.clearMaximize(id);
         self.atMut(id).place = rect;
+    }
+
+    /// Lift a tiled window into a live float for drag. Keeps the source pane (even if
+    /// empty) so cancel can restore and drop does not invent a duplicate client.
+    /// Returns the source pane id.
+    pub fn liftTileForDrag(self: *Session, id: WindowId, rect: Rect) ?NodeId {
+        if (self.windowIndex(id) == null) return null;
+        const pane_id = self.at(id).?.pane orelse return null;
+        const slot = self.tabPlace(id) orelse return null;
+        self.clearMaximize(id);
+        self.removeFromBar(pane_id, id);
+        const pane = self.paneMut(pane_id);
+        if (pane.selected == id) pane.selected = self.firstTab(pane_id);
+        const window = self.atMut(id);
+        window.home_pane = pane_id;
+        window.home_tab_edge = slot.edge;
+        window.home_tab_index = slot.index;
+        window.pane = null;
+        window.floating = true;
+        window.flyout = false;
+        window.float_docked = false;
+        window.place = rect;
+        self.focusWindow(id);
+        return pane_id;
+    }
+
+    /// Put a drag-lifted window back into its home pane. No-op when already tiled.
+    pub fn restoreTileFromDrag(self: *Session, id: WindowId) !void {
+        if (self.windowIndex(id) == null) return;
+        const window = self.at(id).?;
+        if (window.pane != null) return;
+        const pane_id = window.home_pane orelse return;
+        if (pane_id >= self.nodes.items.len or self.nodes.items[pane_id] == null) return;
+        if (self.nodes.items[pane_id].? != .pane) return;
+        const edge = window.home_tab_edge;
+        const index = window.home_tab_index;
+        self.atMut(id).floating = false;
+        self.atMut(id).place = null;
+        self.atMut(id).float_docked = false;
+        try self.insertTab(pane_id, id, edge, index);
+        self.atMut(id).home_pane = null;
+    }
+
+    /// Drop an empty pane left behind by a drag lift once the window settled elsewhere.
+    pub fn pruneEmptyDragPane(self: *Session, pane_id: NodeId) void {
+        if (pane_id >= self.nodes.items.len) return;
+        if (self.nodes.items[pane_id] == null) return;
+        if (self.nodes.items[pane_id].? != .pane) return;
+        if (self.tabCount(pane_id) != 0) return;
+        self.destroyPane(pane_id);
     }
 
     /// Restore a maximized parentless float to its normal size under the pointer.
@@ -3506,7 +3570,7 @@ pub const Session = struct {
         return null;
     }
 
-    fn tabCount(self: *const Session, pane: NodeId) usize {
+    pub fn tabCount(self: *const Session, pane: NodeId) usize {
         const node = self.nodes.items[pane] orelse return 0;
         return switch (node) {
             .pane => |item| tabTotal(item),
@@ -4040,6 +4104,8 @@ pub const Session = struct {
                 .floating = window.floating,
                 .pane = window.pane,
                 .home_pane = window.home_pane,
+                .home_tab_edge = window.home_tab_edge,
+                .home_tab_index = window.home_tab_index,
                 .float_docked = window.float_docked,
                 .place = window.place,
                 .workspace = window.workspace,
@@ -6833,9 +6899,13 @@ test "grip lead and compact tab room leave space before trailing" {
     try std.testing.expectEqual(@as(i32, 22), grip.width);
     try std.testing.expectEqual(@as(i32, 38), barLeadEnd(.top, 800, 28));
     try std.testing.expectEqual(@as(i32, 680), barTrailStart(.top, 800, 28));
-    // Room ends before a reserved add slot in front of gear.
-    try std.testing.expectEqual(@as(i32, 650), barTabRoom(.top, 800, 28).end);
-    try std.testing.expectEqual(@as(u32, 612), barTabAlong(.top, 800, 28));
+    // Tabbed room ends before a reserved add slot in front of gear.
+    try std.testing.expectEqual(@as(i32, 650), barTabRoom(.top, 800, 28, true).end);
+    try std.testing.expectEqual(@as(u32, 612), barTabAlong(.top, 800, 28, true));
+    // Single-window panel chrome uses the full stretch to the trailing strip.
+    try std.testing.expectEqual(@as(i32, 680), barTabRoom(.top, 800, 28, false).end);
+    try std.testing.expect(!showTabbedChrome(1));
+    try std.testing.expect(showTabbedChrome(2));
 
     const after_tabs: i32 = 200;
     const add = barAddAfter(.top, 800, 28, after_tabs);
@@ -6843,16 +6913,17 @@ test "grip lead and compact tab room leave space before trailing" {
     try std.testing.expectEqual(@as(i32, 202), add.x);
     try std.testing.expect(add.x + add.width < trail[0].x);
 
-    const side_room = barTabRoom(.left, 28, 600);
+    const side_room = barTabRoom(.left, 28, 600, true);
     try std.testing.expectEqual(@as(i32, 38), side_room.start);
     try std.testing.expectEqual(@as(i32, 450), side_room.end);
 
     const close = tabCloseBox(.top, 0, 0, 120, 28, true);
     try std.testing.expectEqual(@as(i32, 98), close.x);
     try std.testing.expectEqual(@as(i32, 18), close.width);
-    try std.testing.expect(showTabClose(.top, false));
-    try std.testing.expect(!showTabClose(.left, true));
-    try std.testing.expect(showTabClose(.left, false));
+    try std.testing.expect(showTabClose(.top, false, 2));
+    try std.testing.expect(!showTabClose(.top, false, 1));
+    try std.testing.expect(!showTabClose(.left, true, 2));
+    try std.testing.expect(showTabClose(.left, false, 2));
 
     // Firefox Liberation advances @7 ≈ 31 → pad10+31+gap6+close18+pad4 = 69.
     try std.testing.expectEqual(@as(u32, 69), tabNaturalAlong(31, .name, 7, 4, 28, true));
@@ -6862,9 +6933,59 @@ test "grip lead and compact tab room leave space before trailing" {
 
 test "herdr compact tabs leave empty room before trailing" {
     const faces = 88 + 50 + 135; // simple-shm/Flower/Wayland Terminal faces @12
-    const room = barTabAlong(.top, 1024, 28);
+    const room = barTabAlong(.top, 1024, 28, true);
     try std.testing.expect(faces + 3 * 38 < room); // pads+close budget
     try std.testing.expectEqual(@as(i32, 38), barLeadEnd(.top, 1024, 28));
+}
+
+test "lift tile drag moves the window and prune drops the empty pane" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try session.apply(.{ .move_to_pane = .{ .target = .{ .title = "Firefox" } } });
+    const firefox = titled(&session, "Firefox");
+    const terminal = titled(&session, "Terminal");
+    const left = session.at(terminal).?.pane.?;
+    const right = session.at(firefox).?.pane.?;
+    try std.testing.expect(left != right);
+
+    const home = session.liftTileForDrag(terminal, .{ .x = 100, .y = 80, .width = 200, .height = 150 }).?;
+    try std.testing.expectEqual(left, home);
+    try std.testing.expect(session.at(terminal).?.floating);
+    try std.testing.expect(session.at(terminal).?.pane == null);
+    try std.testing.expectEqual(@as(usize, 0), session.tabCount(left));
+    try std.testing.expectEqual(@as(usize, 1), session.tabCount(right));
+
+    session.workspaces.items[0].focused_pane = right;
+    try session.apply(.{ .move_to_pane = .{ .target = .{ .title = "Terminal" } } });
+    try std.testing.expectEqual(right, session.at(terminal).?.pane.?);
+    try std.testing.expectEqual(@as(usize, 2), session.tabCount(right));
+    session.pruneEmptyDragPane(left);
+    try std.testing.expect(session.nodes.items[left] == null);
+    try std.testing.expectEqual(right, session.workspaces.items[0].root.?);
+}
+
+test "lift restore puts the tab back at its old index" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .new_window = .{ .title = "Notes" } });
+    const firefox = titled(&session, "Firefox");
+    const terminal = titled(&session, "Terminal");
+    const notes = titled(&session, "Notes");
+    const pane = session.at(terminal).?.pane.?;
+    try std.testing.expectEqual(@as(usize, 1), session.tabPlace(terminal).?.index);
+
+    _ = session.liftTileForDrag(terminal, .{ .x = 40, .y = 40, .width = 200, .height = 150 }).?;
+    try session.restoreTileFromDrag(terminal);
+    try std.testing.expectEqual(pane, session.at(terminal).?.pane.?);
+    try std.testing.expectEqual(@as(usize, 1), session.tabPlace(terminal).?.index);
+    try std.testing.expectEqual(firefox, session.tabAt(pane, 0).?);
+    try std.testing.expectEqual(terminal, session.tabAt(pane, 1).?);
+    try std.testing.expectEqual(notes, session.tabAt(pane, 2).?);
 }
 
 test "add tab puts a blank window on that edge" {
