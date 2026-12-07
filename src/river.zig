@@ -367,7 +367,8 @@ pub const Adapter = struct {
         if (focus_protocol == null) focus_protocol = fallback;
 
         if (manage) {
-            if (self.session.isLocked()) {
+            // Lock and overview both steal typing from clients.
+            if (self.session.isLocked() or self.session.isOverviewOpen()) {
                 try self.write("clear_focus\n", .{});
             } else if (focus_protocol) |id| try self.write("focus {d}\n", .{id});
             try self.write("manage_finish\n", .{});

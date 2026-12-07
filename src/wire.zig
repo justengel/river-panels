@@ -406,6 +406,8 @@ pub const Conn = struct {
     sheet: ?GrantSheet = null,
     close_ask: ?CloseAsk = null,
     overview_ui: ?OverviewUi = null,
+    /// Seat bindings currently include overview type-to-search keys.
+    overview_keys_bound: bool = false,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     outputs: std.ArrayList(OutputSlot) = .empty,
@@ -2650,6 +2652,15 @@ pub const Conn = struct {
         switch (opcode) {
             0 => {
                 const was_open = self.adapter.session.isOverviewOpen();
+                if (was_open and slot.modifiers == 0 and chrome.overviewSearchKey(slot.keysym)) {
+                    if (slot.keysym == chrome.Keysym.ret) {
+                        self.activateOverviewSelected();
+                    } else {
+                        self.adapter.session.typeOverview(slot.keysym);
+                        self.markDirty();
+                    }
+                    return;
+                }
                 chrome.press(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
                     error.NoFocusedWindow, error.Unbound, error.Locked => {},
                     else => |left| return left,
@@ -2830,7 +2841,14 @@ pub const Conn = struct {
     }
 
     fn answer(self: *Conn, manage: bool) !void {
-        if (manage) try self.ensureBindings();
+        if (manage) {
+            const want_overview = self.adapter.session.isOverviewOpen();
+            if (self.bindings_sent and self.overview_keys_bound != want_overview) {
+                try self.rebindSeat();
+            } else {
+                try self.ensureBindings();
+            }
+        }
         try self.adapter.push(if (manage) .manage_start else .render_start);
         var cursor: usize = 0;
         const text = self.adapter.proposals();
@@ -2846,7 +2864,9 @@ pub const Conn = struct {
     fn ensureBindings(self: *Conn) !void {
         if (self.bindings_sent or self.xkb == 0 or self.seat == 0) return;
         const binds = self.adapter.session.binds;
-        var specs: [7]layout.KeyBind = undefined;
+        const overview_open = self.adapter.session.isOverviewOpen();
+        // Session binds + optional lock + overview type-to-search (Escape..z).
+        var specs: [64]layout.KeyBind = undefined;
         specs[0] = binds.panel_next;
         specs[1] = binds.panel_previous;
         specs[2] = binds.workspace_next;
@@ -2857,6 +2877,30 @@ pub const Conn = struct {
         if (binds.lock) |key| {
             specs[count] = key;
             count += 1;
+        }
+        if (overview_open) {
+            const search = [_]u32{
+                chrome.Keysym.escape,
+                chrome.Keysym.backspace,
+                chrome.Keysym.ret,
+                chrome.Keysym.up,
+                chrome.Keysym.down,
+                0x20,
+            };
+            for (search) |sym| {
+                specs[count] = .{ .keysym = sym, .modifiers = 0 };
+                count += 1;
+            }
+            var digit: u32 = 0x30;
+            while (digit <= 0x39) : (digit += 1) {
+                specs[count] = .{ .keysym = digit, .modifiers = 0 };
+                count += 1;
+            }
+            var letter: u32 = 0x61;
+            while (letter <= 0x7a) : (letter += 1) {
+                specs[count] = .{ .keysym = letter, .modifiers = 0 };
+                count += 1;
+            }
         }
         for (specs[0..count]) |spec| {
             const id = self.allocId();
@@ -2871,6 +2915,7 @@ pub const Conn = struct {
             end(&self.out, enable);
         }
         self.bindings_sent = true;
+        self.overview_keys_bound = overview_open;
     }
 
     pub fn rebindSeat(self: *Conn) !void {
@@ -11480,6 +11525,53 @@ test "a lock bind is not a seat key until it is set" {
     try conn.rebindSeat();
     try std.testing.expect(!sentBinding(&conn, cleared, 'l', 8));
     try std.testing.expect(conn.adapter.session.binds.lock == null);
+}
+
+test "overview binds type-to-search keys and filters the query" {
+    var conn = try Conn.init(std.testing.allocator);
+    defer conn.deinit();
+    try conn.start();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try globals(&bytes);
+    try outputAndWindows(&bytes);
+    const manage = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, manage);
+    try conn.push(bytes.items);
+    try std.testing.expect(!sentBinding(&conn, 0, 't', 0));
+    try std.testing.expect(keyId(&conn, 0xffeb, 0) != null);
+
+    const super = keyId(&conn, 0xffeb, 0) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    const open = try server(&bytes, std.testing.allocator, super, 0);
+    end(&bytes, open);
+    const after_open = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, after_open);
+    try conn.push(bytes.items);
+    try std.testing.expect(conn.adapter.session.isOverviewOpen());
+    try std.testing.expect(conn.overview_keys_bound);
+    try std.testing.expect(keyId(&conn, 't', 0) != null);
+    try std.testing.expect(keyId(&conn, chrome.Keysym.escape, 0) != null);
+
+    const tee = keyId(&conn, 't', 0) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    const type_t = try server(&bytes, std.testing.allocator, tee, 0);
+    end(&bytes, type_t);
+    const after_t = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, after_t);
+    try conn.push(bytes.items);
+    try std.testing.expectEqualStrings("t", conn.adapter.session.overview.?.querySlice());
+
+    const esc = keyId(&conn, chrome.Keysym.escape, 0) orelse return error.TestExpectedEqual;
+    bytes.clearRetainingCapacity();
+    const close = try server(&bytes, std.testing.allocator, esc, 0);
+    end(&bytes, close);
+    const after_close = try server(&bytes, std.testing.allocator, 4, op_manage_start);
+    end(&bytes, after_close);
+    try conn.push(bytes.items);
+    try std.testing.expect(!conn.adapter.session.isOverviewOpen());
+    try std.testing.expect(!conn.overview_keys_bound);
+    try std.testing.expect(keyId(&conn, 't', 0) == null);
 }
 
 test "pointer and keyboard activity reset the idle lock" {

@@ -18,13 +18,24 @@ const grants = @import("grants.zig");
 const outline = @import("outline.zig");
 const builtin_face = @import("builtin_face").bytes;
 
-/// xkbcommon keysyms. Tab, Up, Down, and Return.
+/// xkbcommon keysyms. Tab, Up, Down, Return, Escape, BackSpace.
 pub const Keysym = struct {
     pub const tab: u32 = 0xff09;
     pub const up: u32 = 0xff52;
     pub const down: u32 = 0xff54;
     pub const ret: u32 = 0xff0d;
+    pub const escape: u32 = 0xff1b;
+    pub const backspace: u32 = 0xff08;
 };
+
+/// True when this unbound keysym is used for overview type-to-search (mod 0).
+pub fn overviewSearchKey(keysym: u32) bool {
+    return switch (keysym) {
+        Keysym.escape, Keysym.backspace, Keysym.ret, Keysym.up, Keysym.down => true,
+        0x20, 0x30...0x39, 0x61...0x7a => true,
+        else => false,
+    };
+}
 
 /// `river_seat_v1.modifiers`. Alt is mod1.
 pub const Mod = struct {
