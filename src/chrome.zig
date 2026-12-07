@@ -37,6 +37,7 @@ const Action = enum {
     panel_previous,
     workspace_next,
     workspace_previous,
+    overview,
     confirm,
     lock,
 };
@@ -49,6 +50,7 @@ pub fn bindingText(gpa: std.mem.Allocator, binds: layout.Binds) ![]u8 {
         .{ binds.panel_previous.keysym, binds.panel_previous.modifiers, "panel previous" },
         .{ binds.workspace_next.keysym, binds.workspace_next.modifiers, "workspace next" },
         .{ binds.workspace_previous.keysym, binds.workspace_previous.modifiers, "workspace previous" },
+        .{ binds.overview.keysym, binds.overview.modifiers, "overview" },
         .{ Keysym.ret, Mod.alt, "grant confirm" },
     };
     for (rows) |row| {
@@ -68,6 +70,7 @@ pub fn press(session: *layout.Session, keysym: u32, modifiers: u32) !void {
         .panel_previous => try session.apply(.{ .cycle_panel = .previous }),
         .workspace_next => try session.apply(.{ .cycle_workspace = .next }),
         .workspace_previous => try session.apply(.{ .cycle_workspace = .previous }),
+        .overview => session.overviewToggle(),
         .confirm => try grants.confirm(session),
         .lock => try session.apply(.lock_screen),
     }
@@ -83,6 +86,7 @@ fn resolve(session: *const layout.Session, keysym: u32, modifiers: u32) ?Action 
     if (same(binds.panel_previous, keysym, modifiers)) return .panel_previous;
     if (same(binds.workspace_next, keysym, modifiers)) return .workspace_next;
     if (same(binds.workspace_previous, keysym, modifiers)) return .workspace_previous;
+    if (same(binds.overview, keysym, modifiers)) return .overview;
     if (binds.lock) |key| if (same(key, keysym, modifiers)) return .lock;
     if (keysym == Keysym.ret and modifiers == Mod.alt) return .confirm;
     return null;
@@ -313,7 +317,7 @@ fn shellOf(session: *const layout.Session, origin_x: i32, origin_y: i32) ![]u8 {
     return writeShell(session, screen, origin_x, origin_y, std.testing.allocator);
 }
 
-test "bindings are the four session keys" {
+test "bindings are the session keys including overview" {
     const text = try bindingText(std.testing.allocator, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
@@ -321,6 +325,7 @@ test "bindings are the four session keys" {
         \\binding 65289 9 panel previous
         \\binding 65364 8 workspace next
         \\binding 65362 8 workspace previous
+        \\binding 65515 0 overview
         \\binding 65293 8 grant confirm
         \\
     , text);

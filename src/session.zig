@@ -284,6 +284,7 @@ test "the session admits two windows and emits proposals and shell geometry" {
         \\binding 65289 9 panel previous
         \\binding 65364 8 workspace next
         \\binding 65362 8 workspace previous
+        \\binding 65515 0 overview
         \\binding 65293 8 grant confirm
         \\propose_dimensions 10 800 572
         \\set_position 10 0 28
@@ -334,7 +335,7 @@ test "Alt+Tab cycles panels and a release does not" {
         \\
     );
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqual(@as(usize, 5), count(text, "binding "));
+    try std.testing.expectEqual(@as(usize, 6), count(text, "binding "));
     try std.testing.expectEqual(@as(usize, 1), count(text, "focus 11\n"));
     try std.testing.expectEqual(@as(usize, 2), count(text, "focus 10\n"));
     try std.testing.expect(std.mem.indexOf(u8, lastAfter(text, "manage_finish\n"), "tab 1 top 0 38 0 69 28 1 Firefox\n") != null);

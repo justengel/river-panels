@@ -364,6 +364,20 @@ const CloseAsk = struct {
     pixels: []u32,
 };
 
+/// Full-output Super-key overview overlay (RP-85).
+const OverviewUi = struct {
+    surface: u32,
+    shell: u32,
+    node: u32,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    placed: bool = false,
+    pixels: []u32,
+    entries: []layout.OverviewEntry = &.{},
+};
+
 pub const Conn = struct {
     gpa: std.mem.Allocator,
     adapter: river.Adapter,
@@ -391,6 +405,7 @@ pub const Conn = struct {
     list: ?EdgeList = null,
     sheet: ?GrantSheet = null,
     close_ask: ?CloseAsk = null,
+    overview_ui: ?OverviewUi = null,
     nodes: std.ArrayList(NodeSlot) = .empty,
     keys: std.ArrayList(KeySlot) = .empty,
     outputs: std.ArrayList(OutputSlot) = .empty,
@@ -436,6 +451,10 @@ pub const Conn = struct {
         if (self.list) |list| self.gpa.free(list.pixels);
         if (self.sheet) |sheet| self.gpa.free(sheet.pixels);
         if (self.close_ask) |ask| self.gpa.free(ask.pixels);
+        if (self.overview_ui) |ui| {
+            self.gpa.free(ui.pixels);
+            self.gpa.free(ui.entries);
+        }
         for (self.maps.items) |map| {
             _ = linux.munmap(map.ptr, map.len);
             _ = linux.close(map.fd);
@@ -507,14 +526,6 @@ pub const Conn = struct {
             try self.onManager(opcode, &rest);
             return;
         }
-        if (self.outputIndex(object)) |index| {
-            try self.onOutput(index, opcode, &rest);
-            return;
-        }
-        if (self.wlOutputIndex(object)) |index| {
-            try self.onWlOutput(index, opcode, &rest);
-            return;
-        }
         if (self.nodeOf(object) != null) {
             switch (opcode) {
                 4 => try self.onTitle(object, &rest),
@@ -527,7 +538,20 @@ pub const Conn = struct {
             }
             return;
         }
-        if (self.keyOf(object) != null) try self.onKey(object, opcode);
+        // Seat keys before outputs: fixture servers use low ids (output 20)
+        // while allocId walks the same range, so an extra bind can share an id.
+        if (self.keyOf(object) != null) {
+            try self.onKey(object, opcode);
+            return;
+        }
+        if (self.outputIndex(object)) |index| {
+            try self.onOutput(index, opcode, &rest);
+            return;
+        }
+        if (self.wlOutputIndex(object)) |index| {
+            try self.onWlOutput(index, opcode, &rest);
+            return;
+        }
         if (self.keyboard != 0 and object == self.keyboard) try self.onKeyboard(opcode, &rest);
         if (self.pointer != 0 and object == self.pointer) try self.onPointer(opcode, &rest);
     }
@@ -547,10 +571,20 @@ pub const Conn = struct {
                 const key = try takeU32(rest);
                 const state = try takeU32(rest);
                 if (state != 1) return;
-                if (!self.adapter.session.isLocked()) return;
                 const sym = evdevKeysym(key, self.keyboard_mods) orelse return;
-                self.adapter.session.typeLock(sym);
-                try self.paintCovers();
+                if (self.adapter.session.isLocked()) {
+                    self.adapter.session.typeLock(sym);
+                    try self.paintCovers();
+                    return;
+                }
+                if (self.adapter.session.isOverviewOpen()) {
+                    if (sym == 0xff0d) {
+                        self.activateOverviewSelected();
+                        return;
+                    }
+                    self.adapter.session.typeOverview(sym);
+                    self.markDirty();
+                }
             },
             else => {},
         }
@@ -887,6 +921,10 @@ pub const Conn = struct {
         }
         if (self.close_ask != null) {
             self.pressCloseAsk();
+            return;
+        }
+        if (self.adapter.session.isOverviewOpen()) {
+            self.pressOverview();
             return;
         }
         if (self.list != null) {
@@ -1344,6 +1382,257 @@ pub const Conn = struct {
 
         self.gpa.free(ask.pixels);
         ask.pixels = painted;
+    }
+
+    fn syncOverview(self: *Conn) !void {
+        if (!self.adapter.session.isOverviewOpen()) {
+            self.dropOverview();
+            return;
+        }
+        if (self.adapter.output == null) return;
+        if (self.compositor == 0 or self.shm == 0 or self.manager == 0) return;
+        if (self.overview_ui == null) try self.createOverview();
+        try self.reloadOverviewEntries();
+        try self.paintOverview();
+        try self.placeOverview();
+    }
+
+    fn createOverview(self: *Conn) !void {
+        const surface = self.allocId();
+        const created = try begin(&self.out, self.gpa, self.compositor, op_create_surface);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, created);
+        const shell = self.allocId();
+        const role = try begin(&self.out, self.gpa, self.manager, op_get_shell);
+        try putU32(&self.out, self.gpa, shell);
+        try putU32(&self.out, self.gpa, surface);
+        end(&self.out, role);
+        const node = self.allocId();
+        const got = try begin(&self.out, self.gpa, shell, op_shell_node);
+        try putU32(&self.out, self.gpa, node);
+        end(&self.out, got);
+        self.overview_ui = .{
+            .surface = surface,
+            .shell = shell,
+            .node = node,
+            .pixels = try self.gpa.alloc(u32, 1),
+        };
+        self.overview_ui.?.pixels[0] = 0;
+    }
+
+    fn dropOverview(self: *Conn) void {
+        const ui = self.overview_ui orelse return;
+        self.forgetSurface(ui.surface);
+        self.destroyObject(ui.node) catch {};
+        self.destroyObject(ui.shell) catch {};
+        self.destroyObject(ui.surface) catch {};
+        self.gpa.free(ui.pixels);
+        self.gpa.free(ui.entries);
+        self.overview_ui = null;
+    }
+
+    fn reloadOverviewEntries(self: *Conn) !void {
+        const ui = &self.overview_ui.?;
+        const output = self.adapter.output orelse return;
+        const query = if (self.adapter.session.overview) |state| state.querySlice() else "";
+        var apps: []const []const u8 = &.{};
+        var owned: [][]u8 = &.{};
+        defer if (owned.len != 0) layout.freeStartupLinesPublic(self.gpa, owned);
+        if (layout.startupStoreFromEnv(self.gpa)) |path| {
+            defer self.gpa.free(path);
+            owned = layout.readStartupLinesPublic(self.gpa, path) catch &.{};
+            apps = owned;
+        } else |_| {}
+        const next = try layout.buildOverview(&self.adapter.session, output, self.gpa, query, apps);
+        self.gpa.free(ui.entries);
+        ui.entries = next;
+        self.adapter.session.overviewClampSelected(ui.entries.len);
+    }
+
+    fn placeOverview(self: *Conn) !void {
+        const ui = &self.overview_ui.?;
+        const output = self.adapter.output orelse return;
+        ui.x = output.x + self.adapter.origin_x;
+        ui.y = output.y + self.adapter.origin_y;
+        ui.width = output.width;
+        ui.height = output.height;
+        const at = try begin(&self.out, self.gpa, ui.node, op_set_position);
+        try putI32(&self.out, self.gpa, ui.x);
+        try putI32(&self.out, self.gpa, ui.y);
+        end(&self.out, at);
+        const raised = try begin(&self.out, self.gpa, ui.node, op_place_top);
+        end(&self.out, raised);
+        ui.placed = true;
+    }
+
+    fn paintOverview(self: *Conn) !void {
+        const ui = &self.overview_ui.?;
+        const output = self.adapter.output orelse return;
+        const theme = self.adapter.session.theme;
+        const width = output.width;
+        const height = output.height;
+        const count = try std.math.mul(u32, width, height);
+        const pixels = try self.gpa.alloc(u32, count);
+        errdefer self.gpa.free(pixels);
+        @memset(pixels, 0);
+        // Dim desk behind the overlay.
+        const dim = (theme.bar & 0x00ffffff) | 0xcc000000;
+        fillRaw(pixels, width, height, 0, 0, width, height, dim);
+        const box = glyphBox(theme.label_size);
+        const pad: i32 = @intCast(@max(theme.padding, 8));
+        const search = layout.overviewSearchBox(.{ .x = 0, .y = 0, .width = width, .height = height }, theme);
+        fillRaw(pixels, width, height, search.x, search.y, @intCast(search.width), @intCast(search.height), theme.unselected);
+        paintBorder(pixels, width, height, search.x, search.y, @intCast(search.width), @intCast(search.height), theme.radius, theme.border, borderInk(theme));
+        const query = if (self.adapter.session.overview) |state| state.querySlice() else "";
+        const prompt = if (query.len == 0) "Type to search…" else query;
+        try paintWord(self.gpa, pixels, width, height, prompt, search.x + pad, search.y + glyphInset(@intCast(search.height), box.h), theme.glyph, box, self.activeFace());
+
+        const selected = if (self.adapter.session.overview) |state| state.selected else 0;
+        for (ui.entries, 0..) |entry, index| {
+            const row = layout.overviewRowBox(.{ .x = 0, .y = 0, .width = width, .height = height }, index, theme);
+            if (row.y + row.height > @as(i32, @intCast(height)) - pad) break;
+            const fill = if (index == selected) theme.selected else theme.unselected;
+            const ink = if (index == selected) theme.glyph_selected else theme.glyph;
+            fillRaw(pixels, width, height, row.x, row.y, @intCast(row.width), @intCast(row.height), fill);
+            paintBorder(pixels, width, height, row.x, row.y, @intCast(row.width), @intCast(row.height), theme.radius, 1, borderInk(theme));
+            var label_buf: [80]u8 = undefined;
+            const label = switch (entry.kind) {
+                .app => try std.fmt.bufPrint(&label_buf, "app  {s}", .{entry.titleSlice()}),
+                .window => blk: {
+                    if (entry.collapsed) break :blk try std.fmt.bufPrint(&label_buf, "win* {s}", .{entry.titleSlice()});
+                    break :blk try std.fmt.bufPrint(&label_buf, "win  {s}", .{entry.titleSlice()});
+                },
+            };
+            try paintWord(self.gpa, pixels, width, height, label, row.x + pad, row.y + glyphInset(@intCast(row.height), box.h), ink, box, self.activeFace());
+        }
+        try self.commitOverview(pixels);
+    }
+
+    fn commitOverview(self: *Conn, painted: []u32) !void {
+        const ui = &self.overview_ui.?;
+        errdefer self.gpa.free(painted);
+        const width = ui.width;
+        const height = ui.height;
+        if (width == 0 or height == 0) {
+            // placeOverview may not have run yet; size from output.
+            const output = self.adapter.output orelse return;
+            ui.width = output.width;
+            ui.height = output.height;
+        }
+        const w = ui.width;
+        const h = ui.height;
+        const stride = try std.math.mul(u32, w, 4);
+        const nbytes = try std.math.mul(u32, stride, h);
+        const created = linux.memfd_create("river-panels-overview", 1);
+        if (linux.errno(created) != .SUCCESS) return error.Shm;
+        const fd: i32 = @intCast(created);
+        if (linux.errno(linux.ftruncate(fd, nbytes)) != .SUCCESS) return error.Shm;
+        const mapped = linux.mmap(null, nbytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(mapped) != .SUCCESS) return error.Shm;
+        const ptr: [*]u8 = @ptrFromInt(mapped);
+        @memcpy(ptr[0..nbytes], std.mem.sliceAsBytes(painted));
+        try self.maps.append(self.gpa, .{ .ptr = ptr, .len = nbytes, .fd = fd });
+
+        const pool = self.allocId();
+        const pooled = try begin(&self.out, self.gpa, self.shm, op_create_pool);
+        try putU32(&self.out, self.gpa, pool);
+        try putI32(&self.out, self.gpa, @intCast(nbytes));
+        end(&self.out, pooled);
+        try self.out_fds.append(self.gpa, .{ .at = pooled, .len = self.out.items.len - pooled, .fd = fd });
+
+        const buffer = self.allocId();
+        const made = try begin(&self.out, self.gpa, pool, op_create_buffer);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(w));
+        try putI32(&self.out, self.gpa, @intCast(h));
+        try putI32(&self.out, self.gpa, @intCast(stride));
+        try putU32(&self.out, self.gpa, shm_argb8888);
+        end(&self.out, made);
+
+        const attached = try begin(&self.out, self.gpa, ui.surface, op_attach);
+        try putU32(&self.out, self.gpa, buffer);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        end(&self.out, attached);
+        const damaged = try begin(&self.out, self.gpa, ui.surface, op_damage);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(w));
+        try putI32(&self.out, self.gpa, @intCast(h));
+        end(&self.out, damaged);
+        const region = self.allocId();
+        const made_region = try begin(&self.out, self.gpa, self.compositor, op_create_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, made_region);
+        const added = try begin(&self.out, self.gpa, region, op_region_add);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, 0);
+        try putI32(&self.out, self.gpa, @intCast(w));
+        try putI32(&self.out, self.gpa, @intCast(h));
+        end(&self.out, added);
+        const input = try begin(&self.out, self.gpa, ui.surface, op_set_input_region);
+        try putU32(&self.out, self.gpa, region);
+        end(&self.out, input);
+        const drop = try begin(&self.out, self.gpa, region, 0);
+        end(&self.out, drop);
+        const sync = try begin(&self.out, self.gpa, ui.shell, op_shell_sync);
+        end(&self.out, sync);
+        const committed = try begin(&self.out, self.gpa, ui.surface, op_commit);
+        end(&self.out, committed);
+
+        self.gpa.free(ui.pixels);
+        ui.pixels = painted;
+    }
+
+    fn pressOverview(self: *Conn) void {
+        const ui = self.overview_ui orelse {
+            self.adapter.session.overviewClose();
+            self.markDirty();
+            return;
+        };
+        if (self.pointer_surface != ui.surface) {
+            self.adapter.session.overviewClose();
+            self.markDirty();
+            return;
+        }
+        const output = self.adapter.output orelse return;
+        const theme = self.adapter.session.theme;
+        for (ui.entries, 0..) |entry, index| {
+            const row = layout.overviewRowBox(.{ .x = 0, .y = 0, .width = output.width, .height = output.height }, index, theme);
+            if (self.pointer_x < row.x or self.pointer_y < row.y) continue;
+            if (self.pointer_x >= row.x + row.width or self.pointer_y >= row.y + row.height) continue;
+            if (self.adapter.session.overview) |*state| state.selected = index;
+            self.activateOverviewEntry(entry);
+            return;
+        }
+    }
+
+    fn activateOverviewSelected(self: *Conn) void {
+        const ui = self.overview_ui orelse return;
+        const state = self.adapter.session.overview orelse return;
+        if (ui.entries.len == 0 or state.selected >= ui.entries.len) {
+            self.adapter.session.overviewClose();
+            self.markDirty();
+            return;
+        }
+        self.activateOverviewEntry(ui.entries[state.selected]);
+    }
+
+    fn activateOverviewEntry(self: *Conn, entry: layout.OverviewEntry) void {
+        switch (entry.kind) {
+            .app => {
+                var ignored: u8 = 0;
+                layout.spawnStartupLine(&ignored, entry.cmdSlice()) catch {};
+            },
+            .window => {
+                const id = entry.window orelse return;
+                if (entry.collapsed) self.adapter.apply(.{ .expand = .{ .id = id } }) catch {};
+                self.adapter.apply(.{ .focus = .{ .id = id } }) catch {};
+            },
+        }
+        self.adapter.session.overviewClose();
+        self.markDirty();
     }
 
     fn overSheet(self: *const Conn) bool {
@@ -2359,9 +2648,13 @@ pub const Conn = struct {
         const slot = self.keyOf(object) orelse return;
         self.adapter.session.noteActivity();
         switch (opcode) {
-            0 => chrome.press(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
-                error.NoFocusedWindow, error.Unbound, error.Locked => {},
-                else => |left| return left,
+            0 => {
+                const was_open = self.adapter.session.isOverviewOpen();
+                chrome.press(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
+                    error.NoFocusedWindow, error.Unbound, error.Locked => {},
+                    else => |left| return left,
+                };
+                if (was_open != self.adapter.session.isOverviewOpen()) self.markDirty();
             },
             1 => chrome.release(&self.adapter.session, slot.keysym, slot.modifiers) catch |err| switch (err) {
                 error.Unbound => {},
@@ -2553,13 +2846,14 @@ pub const Conn = struct {
     fn ensureBindings(self: *Conn) !void {
         if (self.bindings_sent or self.xkb == 0 or self.seat == 0) return;
         const binds = self.adapter.session.binds;
-        var specs: [6]layout.KeyBind = undefined;
+        var specs: [7]layout.KeyBind = undefined;
         specs[0] = binds.panel_next;
         specs[1] = binds.panel_previous;
         specs[2] = binds.workspace_next;
         specs[3] = binds.workspace_previous;
-        specs[4] = .{ .keysym = chrome.Keysym.ret, .modifiers = chrome.Mod.alt };
-        var count: usize = 5;
+        specs[4] = binds.overview;
+        specs[5] = .{ .keysym = chrome.Keysym.ret, .modifiers = chrome.Mod.alt };
+        var count: usize = 6;
         if (binds.lock) |key| {
             specs[count] = key;
             count += 1;
@@ -2916,6 +3210,7 @@ pub const Conn = struct {
         try self.paintGrant();
         try self.raiseList();
         try self.raiseCloseAsk();
+        try self.syncOverview();
         try self.paintCovers();
     }
 
@@ -5562,7 +5857,7 @@ test "two windows become propose, position, hide, and show" {
         index = item.next;
     }
     try std.testing.expect(proposed_firefox and proposed_terminal and hid and showed and saw_position and focused and finished);
-    try std.testing.expectEqual(@as(usize, 5), enabled);
+    try std.testing.expectEqual(@as(usize, 6), enabled);
     const focused_id = conn.adapter.session.focusedId().?;
     try std.testing.expectEqualStrings("Terminal", conn.adapter.session.windowTitle(focused_id).?);
 }

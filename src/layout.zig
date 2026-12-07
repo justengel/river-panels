@@ -126,6 +126,39 @@ pub fn barTrailStart(edge: TabEdge, width: i32, height: i32) i32 {
 /// Hit regions for the panel-close confirm dialog, in output-local pixels.
 pub const CloseAskHit = enum { checkbox, cancel, accept, elsewhere };
 
+/// Super-key overview (RP-85). Not an undo step; chrome UI only.
+pub const OverviewState = struct {
+    query: [64]u8 = @splat(0),
+    query_len: u8 = 0,
+    /// Index into the filtered entry list from `buildOverview`.
+    selected: usize = 0,
+
+    pub fn querySlice(self: *const OverviewState) []const u8 {
+        return self.query[0..self.query_len];
+    }
+};
+
+pub const OverviewKind = enum { window, app };
+
+pub const OverviewEntry = struct {
+    kind: OverviewKind,
+    pane: ?NodeId = null,
+    window: ?WindowId = null,
+    collapsed: bool = false,
+    title: [64]u8 = @splat(0),
+    title_len: u8 = 0,
+    cmd: [128]u8 = @splat(0),
+    cmd_len: u8 = 0,
+
+    pub fn titleSlice(self: *const OverviewEntry) []const u8 {
+        return self.title[0..self.title_len];
+    }
+
+    pub fn cmdSlice(self: *const OverviewEntry) []const u8 {
+        return self.cmd[0..self.cmd_len];
+    }
+};
+
 pub const CloseAskBox = struct {
     x: i32,
     y: i32,
@@ -180,6 +213,122 @@ pub fn closeAskHit(box: CloseAskBox, x: i32, y: i32) CloseAskHit {
     if (insideBox(box.cancel, x, y)) return .cancel;
     if (insideBox(box.accept, x, y)) return .accept;
     return .elsewhere;
+}
+
+fn asciiLower(c: u8) u8 {
+    if (c >= 'A' and c <= 'Z') return c + 32;
+    return c;
+}
+
+fn asciiContainsInsensitive(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > hay.len) return false;
+    var start: usize = 0;
+    while (start + needle.len <= hay.len) : (start += 1) {
+        var ok = true;
+        for (needle, 0..) |n, i| {
+            if (asciiLower(hay[start + i]) != asciiLower(n)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+fn fillOverviewTitle(entry: *OverviewEntry, text: []const u8) void {
+    const n: u8 = @intCast(@min(text.len, entry.title.len));
+    entry.title_len = n;
+    @memcpy(entry.title[0..n], text[0..n]);
+}
+
+fn fillOverviewCmd(entry: *OverviewEntry, text: []const u8) void {
+    const n: u8 = @intCast(@min(text.len, entry.cmd.len));
+    entry.cmd_len = n;
+    @memcpy(entry.cmd[0..n], text[0..n]);
+}
+
+/// Filtered overview rows: startup apps first (matching query), then windows
+/// grouped by pane (tabs stay together). Caller frees the slice.
+pub fn buildOverview(
+    session: *const Session,
+    output: Rect,
+    gpa: std.mem.Allocator,
+    query: []const u8,
+    startup_lines: []const []const u8,
+) ![]OverviewEntry {
+    var list: std.ArrayList(OverviewEntry) = .empty;
+    errdefer list.deinit(gpa);
+    for (startup_lines) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (!asciiContainsInsensitive(trimmed, query)) continue;
+        var entry = OverviewEntry{ .kind = .app };
+        fillOverviewTitle(&entry, trimmed);
+        fillOverviewCmd(&entry, trimmed);
+        try list.append(gpa, entry);
+    }
+    var arranged = try session.arrange(output, gpa);
+    defer arranged.deinit();
+    for (arranged.frames) |frame| {
+        if (floatBarWindow(frame.pane) != null) continue;
+        for (frame.tabs) |id| {
+            const title = session.windowTitle(id) orelse continue;
+            if (!asciiContainsInsensitive(title, query)) continue;
+            const window = session.at(id) orelse continue;
+            var entry = OverviewEntry{
+                .kind = .window,
+                .pane = frame.pane,
+                .window = id,
+                .collapsed = window.collapsed or frame.content.width == 0,
+            };
+            fillOverviewTitle(&entry, title);
+            try list.append(gpa, entry);
+        }
+    }
+    // Parentless floats (not already listed as a pane tab).
+    for (session.windows.items) |window| {
+        if (window.pane != null) continue;
+        if (window.desk_grants) continue;
+        const title = window.title;
+        if (!asciiContainsInsensitive(title, query)) continue;
+        var entry = OverviewEntry{
+            .kind = .window,
+            .pane = null,
+            .window = window.id,
+            .collapsed = window.collapsed,
+        };
+        fillOverviewTitle(&entry, title);
+        try list.append(gpa, entry);
+    }
+    return try list.toOwnedSlice(gpa);
+}
+
+/// Hit regions for overview rows under the search strip. `row` is 0-based in the entry list.
+pub fn overviewRowBox(output: Rect, row: usize, theme: Theme) ControlBox {
+    const pad: i32 = @intCast(@max(theme.padding, 8));
+    const search_h: i32 = 36;
+    const row_h: i32 = @intCast(@max(theme.bar_size + 4, 28));
+    const y = output.y + pad + search_h + pad + @as(i32, @intCast(row)) * (row_h + 4);
+    return .{
+        .kind = .close,
+        .x = output.x + pad,
+        .y = y,
+        .width = @as(i32, @intCast(output.width)) - pad * 2,
+        .height = row_h,
+    };
+}
+
+pub fn overviewSearchBox(output: Rect, theme: Theme) ControlBox {
+    const pad: i32 = @intCast(@max(theme.padding, 8));
+    return .{
+        .kind = .close,
+        .x = output.x + pad,
+        .y = output.y + pad,
+        .width = @as(i32, @intCast(output.width)) - pad * 2,
+        .height = 36,
+    };
 }
 
 fn insideBox(box: ControlBox, x: i32, y: i32) bool {
@@ -1089,6 +1238,8 @@ pub const Session = struct {
     idle_seconds: u32 = 0,
     /// Trailing panel-bar X asks before closing every tab. Not an undo step.
     ask_panel_close: bool = true,
+    /// Super-key overview overlay. Null when closed. Not an undo step.
+    overview: ?OverviewState = null,
     /// Monotonic seconds supplied by the caller. Tests move this instead of sleeping.
     idle_now: i64 = 0,
     /// Last pointer, keyboard, or unlock, on that same clock.
@@ -1805,6 +1956,62 @@ pub const Session = struct {
             },
             else => {},
         }
+    }
+
+    pub fn overviewOpen(self: *Session) void {
+        if (self.locked) return;
+        self.overview = .{};
+    }
+
+    pub fn overviewClose(self: *Session) void {
+        self.overview = null;
+    }
+
+    pub fn overviewToggle(self: *Session) void {
+        if (self.overview != null) {
+            self.overviewClose();
+        } else {
+            self.overviewOpen();
+        }
+    }
+
+    pub fn isOverviewOpen(self: *const Session) bool {
+        return self.overview != null;
+    }
+
+    /// Type into the overview search box. Escape closes. Return is handled by the caller.
+    pub fn typeOverview(self: *Session, keysym: u32) void {
+        const state = if (self.overview) |*held| held else return;
+        switch (keysym) {
+            0xff08 => {
+                if (state.query_len == 0) return;
+                state.query_len -= 1;
+                state.query[state.query_len] = 0;
+                state.selected = 0;
+            },
+            0xff1b => self.overviewClose(),
+            0xff52 => if (state.selected > 0) {
+                state.selected -= 1;
+            },
+            0xff54 => state.selected +|= 1,
+            0x20...0x7e => {
+                if (state.query_len >= state.query.len) return;
+                state.query[state.query_len] = @intCast(keysym);
+                state.query_len += 1;
+                state.selected = 0;
+            },
+            else => {},
+        }
+    }
+
+    /// Clamp selected into `len` entries (0 when empty).
+    pub fn overviewClampSelected(self: *Session, len: usize) void {
+        const state = if (self.overview) |*held| held else return;
+        if (len == 0) {
+            state.selected = 0;
+            return;
+        }
+        if (state.selected >= len) state.selected = len - 1;
     }
 
     fn clearLockEntry(self: *Session) void {
@@ -5032,6 +5239,7 @@ pub const BindAction = enum {
     panel_previous,
     workspace_next,
     workspace_previous,
+    overview,
     lock,
 
     fn label(self: BindAction) []const u8 {
@@ -5040,6 +5248,7 @@ pub const BindAction = enum {
             .panel_previous => "panel-previous",
             .workspace_next => "workspace-next",
             .workspace_previous => "workspace-previous",
+            .overview => "overview",
             .lock => "lock",
         };
     }
@@ -5050,12 +5259,14 @@ pub const KeyBind = struct {
     modifiers: u32,
 };
 
-/// Alt+Tab, Shift+Alt+Tab, Alt+Down, and Alt+Up. Lock starts unset.
+/// Alt+Tab, Shift+Alt+Tab, Alt+Down, Alt+Up, and Super (overview). Lock starts unset.
 pub const Binds = struct {
     panel_next: KeyBind = .{ .keysym = 0xff09, .modifiers = 8 },
     panel_previous: KeyBind = .{ .keysym = 0xff09, .modifiers = 9 },
     workspace_next: KeyBind = .{ .keysym = 0xff54, .modifiers = 8 },
     workspace_previous: KeyBind = .{ .keysym = 0xff52, .modifiers = 8 },
+    /// Super_L opens the Windows-key overview.
+    overview: KeyBind = .{ .keysym = 0xffeb, .modifiers = 0 },
     /// Null sends no seat key and prints `lock none`.
     lock: ?KeyBind = null,
 
@@ -5065,6 +5276,7 @@ pub const Binds = struct {
             .panel_previous => self.panel_previous,
             .workspace_next => self.workspace_next,
             .workspace_previous => self.workspace_previous,
+            .overview => self.overview,
             .lock => self.lock orelse .{ .keysym = 0, .modifiers = 0 },
         };
     }
@@ -5075,6 +5287,7 @@ pub const Binds = struct {
             .panel_previous => self.panel_previous = key,
             .workspace_next => self.workspace_next = key,
             .workspace_previous => self.workspace_previous = key,
+            .overview => self.overview = key,
             .lock => self.lock = key,
         }
     }
@@ -5167,8 +5380,8 @@ fn saveIdle(path: []const u8, seconds: u32) !void {
     try writePrivate(path, text);
 }
 
-/// A missing file, or a file that is not the four session keys, leaves the current keys.
-/// A lock line is optional. `lock none` stays unbound.
+/// A missing file, or a file that is not the session keys, leaves the current keys.
+/// A lock line is optional. `lock none` stays unbound. Older four-key files keep defaults for overview.
 pub fn loadBinds(session: *Session, path: []const u8) void {
     const bytes = readWhole(session.gpa, path) catch return;
     defer session.gpa.free(bytes);
@@ -5199,6 +5412,7 @@ pub fn bindActionOf(name: []const u8) ?BindAction {
     if (std.mem.eql(u8, name, "panel-previous")) return .panel_previous;
     if (std.mem.eql(u8, name, "workspace-next")) return .workspace_next;
     if (std.mem.eql(u8, name, "workspace-previous")) return .workspace_previous;
+    if (std.mem.eql(u8, name, "overview")) return .overview;
     if (std.mem.eql(u8, name, "lock")) return .lock;
     return null;
 }
@@ -5224,6 +5438,8 @@ pub fn keysymOf(name: []const u8) ?u32 {
         .{ "Page_Up", 0xff55 },
         .{ "Page_Down", 0xff56 },
         .{ "End", 0xff57 },
+        .{ "Super_L", 0xffeb },
+        .{ "Super_R", 0xffec },
     };
     for (named) |item| if (std.mem.eql(u8, item[0], name)) return item[1];
     if (name.len >= 2 and name[0] == 'F') {
@@ -5250,12 +5466,14 @@ fn keysymName(sym: u32) ?[]const u8 {
         0xff55 => "Page_Up",
         0xff56 => "Page_Down",
         0xff57 => "End",
+        0xffeb => "Super_L",
+        0xffec => "Super_R",
         else => null,
     };
 }
 
 fn writeBinds(binds: Binds, writer: *std.Io.Writer) !void {
-    const actions = [_]BindAction{ .panel_next, .panel_previous, .workspace_next, .workspace_previous };
+    const actions = [_]BindAction{ .panel_next, .panel_previous, .workspace_next, .workspace_previous, .overview };
     for (actions) |action| try writeBindLine(writer, action, binds.get(action));
     if (binds.lock) |key| {
         try writeBindLine(writer, .lock, key);
@@ -5302,7 +5520,7 @@ fn saveBinds(gpa: std.mem.Allocator, path: []const u8, binds: Binds) !void {
 
 fn parseBindsText(text: []const u8) !Binds {
     var binds: Binds = .{};
-    var seen = [4]bool{ false, false, false, false };
+    var seen = [5]bool{ false, false, false, false, false };
     var saw_lock = false;
     var start: usize = 0;
     while (start < text.len) {
@@ -5582,6 +5800,14 @@ pub fn spawnStartupLine(_: *anyopaque, line: []const u8) anyerror!void {
     };
     _ = linux.execve("/bin/sh", &argv, envp[0..count :null].ptr);
     linux.exit(127);
+}
+
+pub fn readStartupLinesPublic(gpa: std.mem.Allocator, path: []const u8) ![][]u8 {
+    return readStartupLines(gpa, path);
+}
+
+pub fn freeStartupLinesPublic(gpa: std.mem.Allocator, lines: [][]u8) void {
+    freeStartupLines(gpa, lines);
 }
 
 fn readStartupLines(gpa: std.mem.Allocator, path: []const u8) ![][]u8 {
@@ -7058,6 +7284,42 @@ test "release after close_pane is a no-op" {
     try std.testing.expect(session.findTitle("Firefox") == null);
 }
 
+test "overview groups windows by pane and filters by query" {
+    var session = try fresh();
+    defer session.deinit();
+    try session.apply(.{ .new_window = .{ .title = "Firefox" } });
+    try session.apply(.{ .new_window = .{ .title = "Terminal" } });
+    try session.apply(.{ .split = .{ .toward = .right } });
+    try session.apply(.{ .move_to_pane = .{ .target = .{ .title = "Firefox" } } });
+    const area = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+    const apps = [_][]const u8{ "weston-terminal", "kitty" };
+    const all = try buildOverview(&session, area, std.testing.allocator, "", &apps);
+    defer std.testing.allocator.free(all);
+    try std.testing.expectEqual(@as(usize, 4), all.len);
+    try std.testing.expectEqual(OverviewKind.app, all[0].kind);
+    try std.testing.expectEqualStrings("weston-terminal", all[0].titleSlice());
+    try std.testing.expectEqual(OverviewKind.app, all[1].kind);
+    // Window rows keep pane mates adjacent.
+    try std.testing.expectEqual(OverviewKind.window, all[2].kind);
+    try std.testing.expectEqual(OverviewKind.window, all[3].kind);
+    try std.testing.expect(all[2].pane != null);
+    try std.testing.expect(all[3].pane != null);
+    try std.testing.expect(all[2].pane.? != all[3].pane.?);
+
+    const filtered = try buildOverview(&session, area, std.testing.allocator, "term", &apps);
+    defer std.testing.allocator.free(filtered);
+    try std.testing.expectEqual(@as(usize, 2), filtered.len);
+    try std.testing.expectEqualStrings("weston-terminal", filtered[0].titleSlice());
+    try std.testing.expectEqualStrings("Terminal", filtered[1].titleSlice());
+
+    session.overviewToggle();
+    try std.testing.expect(session.isOverviewOpen());
+    session.typeOverview('f');
+    try std.testing.expectEqualStrings("f", session.overview.?.querySlice());
+    session.typeOverview(0xff1b);
+    try std.testing.expect(!session.isOverviewOpen());
+}
+
 test "panel close ask stores 0 and 1" {
     const store = "/tmp/river-panels-panel-close-ask/panel-close-ask";
     _ = std.os.linux.unlink(store);
@@ -8494,6 +8756,7 @@ const default_binds =
     \\panel-previous shift mod1 Tab
     \\workspace-next mod1 Down
     \\workspace-previous mod1 Up
+    \\overview Super_L
     \\lock none
     \\
 ;
@@ -8544,6 +8807,7 @@ test "bind set replaces one key and undo leaves the file" {
         \\panel-previous shift mod1 Tab
         \\workspace-next mod1 Down
         \\workspace-previous mod1 Up
+        \\overview Super_L
         \\lock none
         \\
     , shown.written());
