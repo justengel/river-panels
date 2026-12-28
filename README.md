@@ -1,3 +1,35 @@
+# 🚧 WORK IN PROGRESS 🚧
+
+> **River Panels is an unfinished, experimental project. It is not ready for use as a daily desktop. Expect bugs, incomplete features, and breaking changes.**
+
+# River Panels
+
+River Panels is a window manager written in Zig for the River Wayland compositor. It arranges existing Linux applications into panels that can be split, tabbed on any edge, floated, pinned, collapsed, and moved between workspaces.
+
+## Why this project exists
+
+The goal is a Linux desktop where an application is a panel, rather than a floating window. The same layout changes made by dragging should also be possible through commands, and undo should restore the previous layout.
+
+Windows and macOS do not let you replace their window managers, while a Linux session does. An earlier browser-based mockup, Ply, could only arrange its own content and could not take over a real application's window. River Panels works with the windows that existing GTK, Qt, Electron, and other applications already provide, so those applications do not need to be rewritten.
+
+River separates the compositor from the window manager. Building on River's `river-window-management-v1` protocol makes it possible to create a custom panel layout without forking and maintaining a whole display server.
+
+## Current state
+
+The repository contains the layout engine, a River session that communicates over Wayland, tab and panel controls, and a standalone HTML demo. Some parts of the documentation below are the original design notes and may describe earlier stages of development.
+
+With Zig 0.17.1 installed:
+
+```sh
+zig build test
+zig build run -- run examples/desk.panels
+zig build demo
+```
+
+The last command writes `zig-out/river-panels.html`, which can be opened in a browser to try the panel layout without starting River. To run the actual session with River, build the project and start River with `river -c "river-panels session"`, with the `river-panels` binary on your `PATH`.
+
+---
+
 # Panels instead of windows
 
 Notes from November 2026. This is the River plan, and how it fits on Ubuntu.
